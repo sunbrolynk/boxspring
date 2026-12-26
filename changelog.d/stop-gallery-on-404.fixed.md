@@ -1,0 +1,1 @@
+- **A gallery whose page data is out of date now stops at the first missing page** instead of asking the image servers for every page, which nhentai treats as abuse and answers with a ban. Pages already downloaded are kept; fetch the gallery's metadata again and rerun it.

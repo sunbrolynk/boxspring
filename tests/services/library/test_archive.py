@@ -300,16 +300,19 @@ def test_a_missing_page_fails_the_gallery_with_no_cbz_and_keeps_the_good_pages(
     env: Env, cdn: FakeCdn
 ) -> None:
     cdn.broken["/galleries/1563073/3.jpg"] = 404
-    with pytest.raises(LibraryError, match="1 of 8 pages missing"):
-        env.archive()
+    # One worker: pages 1 and 2 are saved, the 404 on page 3 stops the rest unrequested.
+    with pytest.raises(LibraryError, match="6 of 8 pages missing"):
+        env.archive(download_workers=1)
     assert sorted(p.name for p in env.library.iterdir()) == ["300000"]
     kept = sorted(p.name for p in (env.library / "300000").iterdir())
-    assert kept == [f"300000-{n:05d}.jpg" for n in (1, 2, 4, 5, 6, 7, 8)]
+    assert kept == [f"300000-{n:05d}.jpg" for n in (1, 2)]
 
     cdn.broken.clear()
     cdn.requests.clear()
-    assert env.archive() is Outcome.SAVED
-    assert [r.url.path for r in cdn.requests] == ["/galleries/1563073/3.jpg"]
+    assert env.archive(download_workers=1) is Outcome.SAVED
+    assert [r.url.path for r in cdn.requests] == [
+        f"/galleries/1563073/{n}.jpg" for n in range(3, 9)
+    ]
 
 
 def test_split_1_puts_the_cbz_in_the_work_folder_and_cleanup_keeps_it(env: Env) -> None:
@@ -472,9 +475,10 @@ def test_a_cbz_in_the_library_is_skipped_before_any_metadata_call(
 
 def test_galleries_not_saved_create_no_split_folder(env: Env, cdn: FakeCdn) -> None:
     assert env.archive(123, library_split=100) is Outcome.NOT_FOUND
-    cdn.broken["/galleries/1563073/1.jpg"] = 404
+    # The 404 on the last page with one worker: pages 1 to 7 keep the work folder.
+    cdn.broken["/galleries/1563073/8.jpg"] = 404
     with pytest.raises(LibraryError):
-        env.archive(library_split=100)
+        env.archive(library_split=100, download_workers=1)
     assert sorted(p.name for p in env.library.iterdir()) == ["300000"]
 
 
@@ -538,11 +542,11 @@ def test_a_work_folder_linked_outside_the_library_gets_the_pages_and_the_link_st
     env: Env, cdn: FakeCdn, linked_folder: Path
 ) -> None:
     cdn.broken["/galleries/1563073/3.jpg"] = 404
-    with pytest.raises(LibraryError, match="1 of 8 pages missing"):
-        env.archive()
+    with pytest.raises(LibraryError, match="6 of 8 pages missing"):
+        env.archive(download_workers=1)
     # The good pages wait in the linked folder; the user's link is never removed.
     assert sorted(p.name for p in linked_folder.iterdir()) == [
-        f"300000-{n:05d}.jpg" for n in (1, 2, 4, 5, 6, 7, 8)
+        f"300000-{n:05d}.jpg" for n in (1, 2)
     ]
     cdn.broken.clear()
     assert env.archive() is Outcome.SAVED
