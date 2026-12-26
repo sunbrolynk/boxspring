@@ -10,7 +10,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import cycle, islice
 from pathlib import Path
 
@@ -131,6 +131,10 @@ class Pause:
                     return
 
 
+class PageGoneError(LibraryError):
+    """A page answered 404; the gallery's other page URLs are stale the same way."""
+
+
 def _fetch_page(
     images: ImageClient,
     servers: list[str],
@@ -138,16 +142,29 @@ def _fetch_page(
     dest: Path,
     ext: str,
     pause: Pause,
-) -> None:
-    """Up to TRIES_PER_PAGE tries across servers; a 404 ends it at once, being gone everywhere."""
+    gone: threading.Event,
+) -> bool:
+    """Up to TRIES_PER_PAGE tries across servers; False when the gallery was stopped first.
+
+    A 404 ends the page at once, being gone everywhere, and sets gone; every page checks
+    gone before each try, so after it no page of the gallery makes another request:
+    nhentai bans clients that keep requesting invalid page URLs.
+    """
     error: ImageError | None = None
     for server in islice(cycle(servers), TRIES_PER_PAGE):
+        # Checked on both sides of the wait: a stopped page never sits out a pause, and a
+        # stop that lands during the pause still prevents the request.
+        if gone.is_set():
+            return False
         pause.wait()
+        if gone.is_set():
+            return False
         try:
             images.download(server, url_path, dest, header_ok(ext))
-            return
+            return True
         except ImageNotFoundError:
-            raise LibraryError(
+            gone.set()
+            raise PageGoneError(
                 f"page {dest.name} is not on the image servers (HTTP 404); the gallery's page "
                 "data in the database may be stale, fetch its metadata again"
             ) from None
@@ -173,8 +190,10 @@ def download_pages(
 ) -> list[str]:
     """Every page in work under its page name, reusing good leftovers; returns the names.
 
-    Raises LibraryError when any page is still missing, after every page had its tries;
-    any other error from a worker, a programming error, comes out unchanged.
+    Raises LibraryError when any page is still missing, after every page had its tries, or
+    at the first 404, after which no page makes another request; downloads already under
+    way finish. Any other error from a worker, a programming error, comes
+    out unchanged.
     """
     names = [page_name(gallery_id, n, ext) for n, ext in enumerate(page_exts, 1)]
     missing = [
@@ -186,6 +205,7 @@ def download_pages(
         len(names),
         len(names) - len(missing),
     )
+    gone = threading.Event()
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="page")
     try:
         futures = [
@@ -197,23 +217,37 @@ def download_pages(
                 work / names[n - 1],
                 ext,
                 pause,
+                gone,
             )
             for n, ext in missing
         ]
-        wait(futures)
+        for future in as_completed(futures):
+            if not future.cancelled() and isinstance(future.exception(), PageGoneError):
+                break
     finally:
-        # On Ctrl+C the queued pages are dropped; only the downloads already running finish.
+        # After a 404 or on Ctrl+C the queued pages are dropped; only the downloads already
+        # running finish.
         pool.shutdown(wait=True, cancel_futures=True)
-    failed = [error for error in (f.exception() for f in futures) if error is not None]
+    ran = [future for future in futures if not future.cancelled()]
+    failed = [error for error in (f.exception() for f in ran) if error is not None]
     for error in failed:
         if not isinstance(error, LibraryError | OSError):
             raise error
     for error in failed:
         log_failure(log, "page failed", error, id=gallery_id)
-    if failed:
+    fetched = sum(1 for f in ran if f.exception() is None and f.result())
+    if gone.is_set():
+        log.warning(
+            "pages stopped after a 404, the page data is stale id=%d stopped=%d",
+            gallery_id,
+            len(missing) - fetched - len(failed),
+        )
+    if fetched < len(missing):
+        first = next((e for e in failed if isinstance(e, PageGoneError)), failed[0])
         disk_error = next((error for error in failed if isinstance(error, OSError)), None)
         raise LibraryError(
-            f"gallery {gallery_id}: {len(failed)} of {len(names)} pages missing; first: {failed[0]}"
+            f"gallery {gallery_id}: {len(missing) - fetched} of {len(names)} pages missing; "
+            f"first: {first}"
         ) from disk_error
     log.info("pages download done id=%d pages=%d fetched=%d", gallery_id, len(names), len(missing))
     return names
