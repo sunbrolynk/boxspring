@@ -86,14 +86,26 @@ def split_folder(library: Path, gallery_id: int, split: int) -> Path:
     return library / f"{low}~{low + split - 1}"
 
 
-def check_contained(library: Path, folder: Path) -> None:
-    """Refuse folder when its path, as built, leaves the library, or it hits a symlink loop.
+def check_contained(library: Path, folder: Path, *, follow_symlinks: bool = True) -> None:
+    """Refuse folder when its path leaves the library, or it hits a symlink loop.
 
-    Folders inside the library may be symlinks the user made, to another disk for example,
-    so the path is normalised without following them. Files are never written through one,
-    and a cbz is built in its own folder, so the final move never crosses disks.
+    With follow_symlinks, folders inside the library may be symlinks the user made, to another
+    disk for example, so the path is normalised without following them. Without it, the
+    symlinks are followed and the real folder must be inside the real library. Files are never
+    written through one, and a cbz is built in its own folder, so the final move never crosses
+    disks.
     """
-    if not Path(os.path.normpath(folder)).is_relative_to(library):
+    try:
+        inside = (
+            Path(os.path.normpath(folder)).is_relative_to(library)
+            if follow_symlinks
+            else folder.resolve().is_relative_to(library.resolve())
+        )
+    except RuntimeError:
+        raise LibraryError(
+            f"{folder} goes through a symlink loop; refusing to write there"
+        ) from None
+    if not inside:
         raise LibraryError(f"{folder} leads outside the library {library}; refusing to write there")
     try:
         folder.stat()
@@ -107,19 +119,19 @@ def check_contained(library: Path, folder: Path) -> None:
         raise
 
 
-def contained_folder(library: Path, folder: Path) -> Path:
+def contained_folder(library: Path, folder: Path, *, follow_symlinks: bool = True) -> Path:
     """Create folder, also through symlinked folders; a folder or a symlink to one is accepted.
 
     A file, a symlink to a file or a dangling symlink in its place raises FileExistsError.
     """
-    check_contained(library, folder)
+    check_contained(library, folder, follow_symlinks=follow_symlinks)
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
-def work_folder(library: Path, gallery_id: int) -> Path:
+def work_folder(library: Path, gallery_id: int, *, follow_symlinks: bool = True) -> Path:
     """`{library}/{id}`, where pages are written; may be a symlinked folder."""
-    return contained_folder(library, library / str(gallery_id))
+    return contained_folder(library, library / str(gallery_id), follow_symlinks=follow_symlinks)
 
 
 def existing_cbz(folder: Path, gallery_id: int) -> Path | None:

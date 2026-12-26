@@ -1,0 +1,1 @@
+- **With an API key set, the higher rate limits only apply once nhentai accepts the key.** Each run checks it first; until then requests are paced at the anonymous limits. When nhentai answers 429, every request waits out the pause together, honouring nhentai's Retry-After up to 5 minutes, and after a block all requests stop for 30 minutes.

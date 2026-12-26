@@ -1,0 +1,333 @@
+"""Run history in app_run and app_run_item: one short write transaction per change.
+
+No transaction is held across a network request or a gallery build; each gallery's state is
+committed as it changes, so a crash loses at most the gallery in progress. A run's
+options_json holds the overrides it was queued with and the effective options it ran with.
+"""
+
+# Standard library
+import json
+import logging
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
+
+# Third party
+from sqlalchemy import Engine, Row, delete, func, insert, select, update
+
+# Internal
+from app.core.config import ConfigError, Settings, parse_setting
+from app.core.files import remove_regular
+from app.core.logging import log_failure
+from app.core.text import encodes_as_utf8
+from app.db.app_models import AppRun, AppRunItem, utc_now
+from app.db.session import write
+from app.services.library.paths import split_folder
+from app.services.nhentai.validation import is_gallery_id
+from app.services.runs.logs import remove_run_log
+from app.services.runs.spec import RunKind, RunSpec, snapshot
+
+log = logging.getLogger(__name__)
+
+# The loop's outcome words to app_run_item.status.
+ITEM_STATUS = {"saved": "saved", "skipped": "skipped", "not found": "not_found"}
+FINISHED = ("succeeded", "failed", "cancelled", "interrupted")
+
+
+def _options(spec: RunSpec, effective: Settings) -> str:
+    return json.dumps({"overrides": dict(spec.overrides), "effective": snapshot(effective)})
+
+
+def _json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def create_run(engine: Engine, spec: RunSpec, effective: Settings, trigger: str) -> int:
+    """A queued run with its source and options; returns its id."""
+    with write(engine) as connection:
+        run_id: int = connection.execute(
+            insert(AppRun)
+            .values(
+                trigger=trigger,
+                kind=spec.kind,
+                status="queued",
+                options_json=_options(spec, effective),
+                source_json=json.dumps(spec.source()),
+                ids_total=0,
+                saved=0,
+                skipped=0,
+                not_found=0,
+                failed=0,
+                truncated=False,
+                queued_at=utc_now(),
+            )
+            .returning(AppRun.id)
+        ).scalar_one()
+    log.info("run queued run_id=%d kind=%s trigger=%s", run_id, spec.kind, trigger)
+    return run_id
+
+
+def begin_run(engine: Engine, run_id: int, spec: RunSpec, effective: Settings) -> None:
+    """Mark the run running with the options it really runs with."""
+    with write(engine) as connection:
+        connection.execute(
+            update(AppRun)
+            .where(AppRun.id == run_id)
+            .values(status="running", started_at=utc_now(), options_json=_options(spec, effective))
+        )
+
+
+def add_items(engine: Engine, run_id: int, ids: list[int], truncated: bool) -> None:
+    with write(engine) as connection:
+        connection.execute(
+            update(AppRun)
+            .where(AppRun.id == run_id)
+            .values(ids_total=len(ids), truncated=truncated)
+        )
+        if ids:
+            connection.execute(
+                insert(AppRunItem),
+                [
+                    {"run_id": run_id, "gallery_id": gid, "position": n, "status": "pending"}
+                    for n, gid in enumerate(ids)
+                ],
+            )
+
+
+def set_item(
+    engine: Engine, run_id: int, gallery_id: int, status: str, error: str | None = None
+) -> None:
+    finished = None if status == "started" else utc_now()
+    with write(engine) as connection:
+        connection.execute(
+            update(AppRunItem)
+            .where(AppRunItem.run_id == run_id, AppRunItem.gallery_id == gallery_id)
+            .values(status=status, error=error, finished_at=finished)
+        )
+
+
+def finish_run(
+    engine: Engine, run_id: int, status: str, counts: Counter[str], error: str | None
+) -> None:
+    with write(engine) as connection:
+        connection.execute(
+            update(AppRun)
+            .where(AppRun.id == run_id)
+            .values(
+                status=status,
+                saved=counts["saved"],
+                skipped=counts["skipped"],
+                not_found=counts["not found"],
+                failed=counts["failed"],
+                finished_at=utc_now(),
+                error=error,
+            )
+        )
+
+
+def spec_from_row(kind: str, source_json: str, options_json: str) -> RunSpec:
+    """Rebuild a queued run's spec, checking every stored value; ConfigError when unusable."""
+    source, options = _json(source_json), _json(options_json)
+    if kind not in ("metadata", "download") or not isinstance(source, dict):
+        raise ConfigError("stored run kind or source is unusable")
+    overrides = options.get("overrides") if isinstance(options, dict) else None
+    if not isinstance(overrides, dict):
+        raise ConfigError("stored run options are unusable")
+    run_kind = cast(RunKind, kind)
+    ids, tags = source.get("ids"), source.get("tags")
+    if isinstance(ids, list) and all(is_gallery_id(gid) for gid in ids):
+        return RunSpec(run_kind, ids=tuple(ids), overrides=overrides)
+    if (
+        isinstance(tags, list)
+        and tags
+        and all(isinstance(tag, str) and encodes_as_utf8(tag) for tag in tags)
+    ):
+        return RunSpec(run_kind, tags=tuple(tags), overrides=overrides)
+    raise ConfigError("stored run source has no usable ids or tags")
+
+
+def claim_next(engine: Engine) -> tuple[int, str, str, str] | None:
+    """Mark the oldest queued run running and return its id, kind, source and options."""
+    with write(engine) as connection:
+        row = connection.execute(
+            select(AppRun.id, AppRun.kind, AppRun.source_json, AppRun.options_json)
+            .where(AppRun.status == "queued")
+            .order_by(AppRun.id)
+            .limit(1)
+        ).first()
+        if row is None:
+            return None
+        connection.execute(
+            update(AppRun).where(AppRun.id == row.id).values(status="running", started_at=utc_now())
+        )
+    return row.id, row.kind, row.source_json, row.options_json
+
+
+def count_queued(engine: Engine) -> int:
+    with engine.connect() as connection:
+        return int(
+            connection.execute(
+                select(func.count()).select_from(AppRun).where(AppRun.status == "queued")
+            ).scalar_one()
+        )
+
+
+def cancel_queued(engine: Engine, run_id: int) -> bool:
+    """Cancel a run that has not started; False when it is not queued."""
+    with write(engine) as connection:
+        changed = connection.execute(
+            update(AppRun)
+            .where(AppRun.id == run_id, AppRun.status == "queued")
+            .values(status="cancelled", finished_at=utc_now(), error="cancelled before it started")
+        ).rowcount
+    return bool(changed)
+
+
+def _public(row: Row[Any]) -> dict[str, Any]:
+    options = _json(row.options_json)
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "trigger": row.trigger,
+        "status": row.status,
+        "source": _json(row.source_json),
+        "options": options.get("effective") if isinstance(options, dict) else None,
+        "ids_total": row.ids_total,
+        "saved": row.saved,
+        "skipped": row.skipped,
+        "not_found": row.not_found,
+        "failed": row.failed,
+        "truncated": bool(row.truncated),
+        "queued_at": row.queued_at,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+        "error": row.error,
+    }
+
+
+def get_run(engine: Engine, run_id: int) -> dict[str, Any] | None:
+    with engine.connect() as connection:
+        row = connection.execute(select(AppRun).where(AppRun.id == run_id)).first()
+    return None if row is None else _public(row)
+
+
+def list_runs(engine: Engine, limit: int, before: int | None) -> list[dict[str, Any]]:
+    """Newest first; before pages back from a run id."""
+    query = select(AppRun).order_by(AppRun.id.desc()).limit(limit)
+    if before is not None:
+        query = query.where(AppRun.id < before)
+    with engine.connect() as connection:
+        return [_public(row) for row in connection.execute(query)]
+
+
+def _temp_folder(options_json: str, gallery_id: int) -> Path:
+    """The split folder a run's cbz temp went into, read back through the setting parsers."""
+    options = _json(options_json)
+    effective = options.get("effective") if isinstance(options, dict) else None
+    if not isinstance(effective, dict):
+        raise ConfigError("stored run options are unusable")
+    library = parse_setting("LIBRARY_PATH", effective.get("library_path"))
+    split = parse_setting("LIBRARY_SPLIT", effective.get("library_split"))
+    if library is None or split is None:
+        raise ConfigError("stored run options lack the library path or split")
+    return split_folder(library, gallery_id, split)
+
+
+def recover_runs(engine: Engine) -> list[int]:
+    """Mark runs left running by a process that is gone as interrupted; returns their ids.
+
+    Only call this while holding the instance lock, which proves no live process owns them.
+    Each gallery that was being built loses its `{id}.temp`, the only file a build leaves
+    under a name of its own; its pages stay for the next run to reuse. The run's counts are
+    rebuilt from its galleries.
+    """
+    with engine.connect() as connection:
+        runs = connection.execute(
+            select(AppRun.id, AppRun.options_json).where(AppRun.status == "running")
+        ).all()
+        started = connection.execute(
+            select(AppRunItem.run_id, AppRunItem.gallery_id).where(
+                AppRunItem.run_id.in_([run_id for run_id, _ in runs]),
+                AppRunItem.status == "started",
+            )
+        ).all()
+    options = dict(runs)
+    for run_id, gallery_id in started:
+        try:
+            temp = _temp_folder(options[run_id], gallery_id) / f"{gallery_id}.temp"
+            remove_regular(temp)
+        except (ConfigError, OSError) as error:
+            log_failure(
+                log,
+                "leftover temp not removed",
+                error,
+                level=logging.WARNING,
+                run_id=run_id,
+                id=gallery_id,
+            )
+        else:
+            log.info("leftover temp removed run_id=%d path=%s", run_id, temp)
+    ids = [run_id for run_id, _ in runs]
+    if not ids:
+        return ids
+    now = utc_now()
+    with write(engine) as connection:
+        connection.execute(
+            update(AppRunItem)
+            .where(AppRunItem.run_id.in_(ids), AppRunItem.status == "started")
+            .values(status="interrupted", finished_at=now)
+        )
+        for run_id in ids:
+            counts = dict(
+                connection.execute(
+                    select(AppRunItem.status, func.count())
+                    .where(AppRunItem.run_id == run_id)
+                    .group_by(AppRunItem.status)
+                ).all()
+            )
+            connection.execute(
+                update(AppRun)
+                .where(AppRun.id == run_id)
+                .values(
+                    status="interrupted",
+                    finished_at=now,
+                    error="the app stopped during this run",
+                    saved=counts.get("saved", 0),
+                    skipped=counts.get("skipped", 0),
+                    not_found=counts.get("not_found", 0),
+                    failed=counts.get("failed", 0),
+                )
+            )
+    for run_id in ids:
+        log.warning("run marked interrupted run_id=%d", run_id)
+    return ids
+
+
+def prune(engine: Engine, keep_days: int, keep_runs: int, log_dir: Path) -> list[int]:
+    """Delete finished runs that are both older than keep_days and past the newest keep_runs.
+
+    Whichever rule keeps more wins. Items and runs go in one transaction, then the log files
+    named by the deleted ids; queued and running runs are never touched.
+    """
+    cutoff = (datetime.now(UTC) - timedelta(days=keep_days)).isoformat(timespec="seconds")
+    finished = AppRun.status.in_(FINISHED)
+    newest = select(AppRun.id).where(finished).order_by(AppRun.id.desc()).limit(keep_runs)
+    prunable = select(AppRun.id).where(
+        finished, AppRun.finished_at < cutoff, AppRun.id.not_in(newest)
+    )
+    with write(engine) as connection:
+        ids = list(connection.execute(prunable).scalars())
+        if ids:
+            connection.execute(delete(AppRunItem).where(AppRunItem.run_id.in_(prunable)))
+            connection.execute(delete(AppRun).where(AppRun.id.in_(prunable)))
+    for run_id in ids:
+        try:
+            remove_run_log(log_dir, run_id)
+        except OSError as error:
+            log_failure(log, "run log not removed", error, level=logging.WARNING, run_id=run_id)
+    log.info("run history pruned runs=%d", len(ids))
+    return ids

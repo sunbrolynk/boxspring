@@ -167,7 +167,8 @@ def _archive(
     library = settings.library_path
     gallery_id = gallery.gallery_id
     final = folder / cbz_name(gallery_id, gallery.filename_title(settings.filename_title_type))
-    work = work_folder(library, gallery_id)
+    follow = settings.follow_folder_symlinks
+    work = work_folder(library, gallery_id, follow_symlinks=follow)
     try:
         pages = download_pages(
             images,
@@ -188,7 +189,7 @@ def _archive(
     comicinfo = comicinfo_xml(
         gallery_id, gallery.title_pretty, gallery.scanlator, gallery.upload_date, gallery.tags
     )
-    contained_folder(library, folder)
+    contained_folder(library, folder, follow_symlinks=follow)
     build_cbz(gallery_id, work, pages, comicinfo, final)
     keep_or_clean(work, pages, comicinfo, settings.cleanup_temporary_files)
     return final
@@ -206,7 +207,7 @@ def _download(
     library = settings.library_path
     folder = split_folder(library, gallery_id, settings.library_split)
     try:
-        check_contained(library, folder)
+        check_contained(library, folder, follow_symlinks=settings.follow_folder_symlinks)
         found = existing_cbz(folder, gallery_id)
         if found is not None:
             return Outcome.SKIPPED, found

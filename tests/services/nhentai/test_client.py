@@ -26,6 +26,7 @@ from app.services.nhentai.client import (
     ImageClient,
     ImageError,
     ImageNotFoundError,
+    KeyState,
     NhentaiError,
     RateLimitedError,
     image_servers,
@@ -110,6 +111,8 @@ def test_pacing_waits_per_endpoint_by_the_documented_limits(
     search_wait: float,
 ) -> None:
     with make_client(Recorder(json_response(OK)), api_key=api_key) as client:
+        if api_key:
+            client.pacer.key_state = KeyState.VALID  # keyed rates only once the key checked out
         client.get_json(Endpoint.GALLERY, "galleries/1")
         client.get_json(Endpoint.SEARCH, "search")  # another endpoint: no wait
         assert clock.sleeps == []

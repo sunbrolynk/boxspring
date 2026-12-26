@@ -1,8 +1,9 @@
 """The only door to the network: every nhentai API call goes through NhentaiClient,
 every image download through ImageClient.
 
-NhentaiClient owns the base URL, the User-Agent, the optional API key header,
-per-endpoint pacing, the bounded 429 backoff and the response size cap. ImageClient is a
+NhentaiClient owns the base URL, the User-Agent, the optional API key header, the bounded
+429 backoff and the response size cap; its Pacer, one per process, spaces every API request
+and holds the shared cooldown, block and key states. ImageClient is a
 separate connection pool without the key, so it never reaches the image hosts. Errors
 carry the status and path only, never the request, its headers or the key.
 """
@@ -13,6 +14,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -38,6 +40,8 @@ USER_AGENT = f"nhentai-archivist/{__version__} (+https://github.com/sunbrolynk/n
 MAX_BODY_BYTES = 5 * 1024 * 1024
 TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 RATE_LIMIT_BACKOFF = (15.0, 30.0, 60.0)
+RETRY_AFTER_MAX = 300.0
+BLOCKED_SECONDS = 30 * 60
 SERVER_ERROR_BACKOFF = (5.0, 15.0)
 
 DEFAULT_IMAGE_SERVER = "https://i.nhentai.net"
@@ -50,7 +54,7 @@ HEADER_BYTES = 12
 
 
 class Endpoint(enum.Enum):
-    """API endpoints with their own rate limit."""
+    """API endpoints; search has its own rate limit, everything else shares gallery's."""
 
     SEARCH = "search"
     GALLERY = "gallery"
@@ -58,11 +62,19 @@ class Endpoint(enum.Enum):
 
 
 # Requests per minute: the last limits nhentai documented, anonymous and with a key.
-# cdn has no documented limit; it is called once per run and paced like gallery.
 RATE_LIMITS: dict[bool, dict[Endpoint, int]] = {
-    False: {Endpoint.SEARCH: 10, Endpoint.GALLERY: 20, Endpoint.CDN: 20},
-    True: {Endpoint.SEARCH: 20, Endpoint.GALLERY: 45, Endpoint.CDN: 45},
+    False: {Endpoint.SEARCH: 10, Endpoint.GALLERY: 20},
+    True: {Endpoint.SEARCH: 20, Endpoint.GALLERY: 45},
 }
+
+
+class KeyState(enum.Enum):
+    """What nhentai said about the API key; keyed rates apply only once it is VALID."""
+
+    NONE = "none"
+    UNVERIFIED = "unverified"
+    VALID = "valid"
+    REJECTED = "rejected"
 
 
 class NhentaiError(Exception):
@@ -87,6 +99,14 @@ class ApiResponseError(NhentaiError):
 
 class ApiUnavailableError(NhentaiError):
     """Server errors or transport failures outlasted the retry budget."""
+
+
+class PacingWaitError(NhentaiError):
+    """The next request slot is further away than the caller agreed to wait."""
+
+    def __init__(self, message: str, retry_after: float) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class ImageError(NhentaiError):
@@ -150,6 +170,12 @@ def _retry_after(response: httpx.Response) -> float:
     return min(IMAGE_BACKOFF_DEFAULT if seconds is None else seconds, IMAGE_BACKOFF_MAX)
 
 
+def _api_retry_after(response: httpx.Response, default: float) -> float:
+    """The API's Retry-After in seconds, capped at RETRY_AFTER_MAX; default when unusable."""
+    seconds = parse_decimal(response.headers.get("Retry-After", ""))
+    return default if seconds is None else min(seconds, RETRY_AFTER_MAX)
+
+
 def _content_length(response: httpx.Response, url: str) -> int:
     length = parse_decimal(response.headers.get("Content-Length", ""))
     if length is None:
@@ -174,6 +200,58 @@ def _is_json(response: httpx.Response) -> bool:
     return content_type.split(";")[0].strip().lower() == "application/json"
 
 
+class Pacer:
+    """Request slots per rate bucket, shared by every API caller in the process.
+
+    A caller reserves the next free slot under the lock and sleeps outside it, so two threads
+    are always one interval apart. A 429 sets a cooldown every bucket waits for; a block stops
+    every request for BLOCKED_SECONDS.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next_free: dict[Endpoint, float] = {}
+        self.cooldown_until = 0.0
+        self.blocked_until = 0.0
+        self.key_state = KeyState.NONE
+
+    def acquire(self, endpoint: Endpoint, keyed: bool, max_wait: float | None = None) -> None:
+        """Wait for endpoint's next slot; PacingWaitError instead when it is over max_wait away."""
+        bucket = Endpoint.SEARCH if endpoint is Endpoint.SEARCH else Endpoint.GALLERY
+        with self._lock:
+            now = self._clock()
+            if now < self.blocked_until:
+                raise BlockedError(
+                    f"{endpoint.value}: requests paused for {self.blocked_until - now:.0f}s "
+                    "after nhentai's protection blocked one"
+                )
+            slot = max(now, self._next_free.get(bucket, now), self.cooldown_until)
+            wait = slot - now
+            if max_wait is not None and wait > max_wait:
+                raise PacingWaitError(f"{endpoint.value}: next request in {wait:.0f}s", wait)
+            self._next_free[bucket] = slot + 60.0 / RATE_LIMITS[keyed][bucket]
+        if wait > 0:
+            log.debug("pacing endpoint=%s wait=%.2fs", endpoint.value, wait)
+            self._sleep(wait)
+
+    def cool_down(self, seconds: float) -> None:
+        """Hold every bucket until seconds from now, or longer if already held."""
+        with self._lock:
+            self.cooldown_until = max(self.cooldown_until, self._clock() + seconds)
+
+    def block(self) -> None:
+        with self._lock:
+            self.blocked_until = self._clock() + BLOCKED_SECONDS
+        log.warning("requests paused after a block wait=%ds", BLOCKED_SECONDS)
+
+
 class NhentaiClient:
     """Paced JSON GETs against the nhentai v2 API."""
 
@@ -181,6 +259,7 @@ class NhentaiClient:
         self,
         api_key: SecretStr | None = None,
         *,
+        pacer: Pacer | None = None,
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -189,12 +268,7 @@ class NhentaiClient:
         if api_key is not None:
             headers["Authorization"] = f"Key {api_key.get_secret_value()}"
         self._has_key = api_key is not None
-        self._intervals = {
-            endpoint: 60.0 / per_minute
-            for endpoint, per_minute in RATE_LIMITS[self._has_key].items()
-        }
-        self._last_request: dict[Endpoint, float] = {}
-        self._clock = clock
+        self.pacer = pacer or Pacer(clock=clock, sleep=sleep)
         self._sleep = sleep
         self._http = httpx.Client(
             base_url=BASE_URL,
@@ -219,20 +293,17 @@ class NhentaiClient:
     def close(self) -> None:
         self._http.close()
 
-    def _pace(self, endpoint: Endpoint) -> None:
-        last = self._last_request.get(endpoint)
-        if last is not None:
-            wait = last + self._intervals[endpoint] - self._clock()
-            if wait > 0:
-                log.debug("pacing endpoint=%s wait=%.2fs", endpoint.value, wait)
-                self._sleep(wait)
-        self._last_request[endpoint] = self._clock()
-
     def _send(
-        self, endpoint: Endpoint, path: str, params: Mapping[str, str | int] | None
+        self,
+        endpoint: Endpoint,
+        path: str,
+        params: Mapping[str, str | int] | None,
+        max_wait: float | None = None,
     ) -> tuple[httpx.Response, bytes]:
         """One paced GET; the body is read up to the cap and no further."""
-        self._pace(endpoint)
+        self.pacer.acquire(
+            endpoint, self._has_key and self.pacer.key_state is KeyState.VALID, max_wait
+        )
         with self._http.stream("GET", path, params=params) as response:
             body = bytearray()
             for chunk in response.iter_bytes():
@@ -252,15 +323,49 @@ class NhentaiClient:
         log.info("image servers fetch done servers=%d", len(servers))
         return servers
 
+    def check_key(self, max_wait: float | None = None) -> KeyState:
+        """Ask GET /user whether the key works and record the answer on the pacer.
+
+        200 is VALID, a JSON 401/403 REJECTED, anything else UNVERIFIED (also a slot further
+        away than max_wait); no key is NONE.
+        """
+        if not self._has_key:
+            state = KeyState.NONE
+        else:
+            log.info("api key check start")
+            try:
+                response, _body = self._send(Endpoint.GALLERY, "user", None, max_wait)
+            except (httpx.HTTPError, NhentaiError) as error:
+                log_failure(log, "api key check failed", error, level=logging.WARNING)
+                state = KeyState.UNVERIFIED
+            else:
+                if response.status_code == 200:
+                    state = KeyState.VALID
+                elif response.status_code in (401, 403) and _is_json(response):
+                    state = KeyState.REJECTED
+                else:
+                    state = KeyState.UNVERIFIED
+        self.pacer.key_state = state
+        log.info("api key check done state=%s", state.value)
+        return state
+
     def get_json(
-        self, endpoint: Endpoint, path: str, params: Mapping[str, str | int] | None = None
+        self,
+        endpoint: Endpoint,
+        path: str,
+        params: Mapping[str, str | int] | None = None,
+        *,
+        max_wait: float | None = None,
     ) -> Any | None:
-        """GET path and return its parsed JSON, or None on 404."""
+        """GET path and return its parsed JSON, or None on 404.
+
+        max_wait bounds each wait for a request slot, for callers that must answer quickly.
+        """
         rate_limited = 0
         failures = 0
         while True:
             try:
-                response, body = self._send(endpoint, path, params)
+                response, body = self._send(endpoint, path, params, max_wait)
             except httpx.DecodingError:
                 # from None keeps the httpx error and its request headers out of printed tracebacks.
                 raise ApiResponseError(f"{path}: response body could not be decoded") from None
@@ -274,9 +379,12 @@ class NhentaiClient:
                     return None
                 if response.status_code in (401, 403):
                     if not _is_json(response):
+                        self.pacer.block()
                         raise BlockedError(
                             f"{path}: blocked by nhentai's protection (status {status})"
                         )
+                    if self._has_key:
+                        self.pacer.key_state = KeyState.REJECTED
                     raise ApiKeyError(self._key_message(path, response, body))
                 if response.status_code == 429:
                     if rate_limited == len(RATE_LIMIT_BACKOFF):
@@ -284,10 +392,10 @@ class NhentaiClient:
                             f"{path}: nhentai still answered 429 after backing off "
                             f"{sum(RATE_LIMIT_BACKOFF):.0f}s; try again later"
                         )
-                    delay = RATE_LIMIT_BACKOFF[rate_limited]
+                    delay = _api_retry_after(response, RATE_LIMIT_BACKOFF[rate_limited])
                     rate_limited += 1
                     log.warning("rate limited path=%s retry_in=%.0fs", path, delay)
-                    self._sleep(delay)
+                    self.pacer.cool_down(delay)
                     continue
                 if response.status_code < 500:
                     raise ApiResponseError(f"{path}: unexpected HTTP {status}{_error_detail(body)}")

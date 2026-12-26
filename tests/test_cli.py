@@ -67,6 +67,8 @@ class Api:
         self.requests.append(request)
         if request.url.path.endswith("/cdn"):
             return json_response(self.cdn, self.cdn_status)
+        if request.url.path.endswith("/user"):
+            return json_response({"id": 1, "username": "tester"})
         if request.url.path.endswith("/search"):
             if self.search_status != 200:
                 return json_response({"error": "bad query"}, self.search_status)
@@ -99,6 +101,9 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     root = logging.getLogger()
     saved = (root.level, root.handlers[:])
     yield
+    for handler in root.handlers:
+        if handler not in saved[1]:
+            handler.close()
     root.setLevel(saved[0])
     root.handlers[:] = saved[1]
 

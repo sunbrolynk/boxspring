@@ -19,10 +19,12 @@ from app.db.adopt import (
     BASELINE_REVISION,
     MIGRATIONS_DIR,
     DatabaseError,
+    _alembic_config,
     inspect_database,
     prepare_database,
 )
 from app.db.rust_schema import SQLX_CHECKSUM, TABLE_NAMES
+from app.db.session import make_engine
 from tests.conftest import build_rust_db, rows, schema
 
 ALL_ROWS = [f"SELECT * FROM {table} ORDER BY rowid" for table in ("_sqlx_migrations", *TABLE_NAMES)]
@@ -32,8 +34,17 @@ def prepare(path: Path) -> None:
     prepare_database(path).dispose()
 
 
-def without_alembic(entries: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
-    return [entry for entry in entries if entry[2] != "alembic_version"]
+HEAD_REVISION = "0002"
+
+
+def rust_part(entries: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
+    """The schema without alembic's table and the app_* tables (and AUTOINCREMENT's sequence)."""
+    return [
+        entry
+        for entry in entries
+        if entry[2] not in ("alembic_version", "sqlite_sequence")
+        and not str(entry[2]).startswith("app_")
+    ]
 
 
 def data(path: Path) -> list[list[tuple[object, ...]]]:
@@ -50,8 +61,8 @@ def test_fresh_db_has_the_rust_schema_byte_for_byte_and_the_sqlx_row(tmp_path: P
     fresh = tmp_path / "new" / "db.sqlite"
     prepare(fresh)
     rust = build_rust_db(tmp_path / "rust.sqlite")
-    assert without_alembic(schema(fresh)) == schema(rust)
-    assert rows(fresh, "SELECT version_num FROM alembic_version") == [(BASELINE_REVISION,)]
+    assert rust_part(schema(fresh)) == schema(rust)
+    assert rows(fresh, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
     sqlx = "SELECT version, description, success, checksum FROM _sqlx_migrations"
     assert rows(fresh, sqlx) == rows(rust, sqlx) == [(1, "3.0.0", 1, SQLX_CHECKSUM)]
     assert rows(fresh, "SELECT count(*) FROM Hentai") == [(0,)]
@@ -59,9 +70,14 @@ def test_fresh_db_has_the_rust_schema_byte_for_byte_and_the_sqlx_row(tmp_path: P
 
 
 def test_fresh_db_is_one_the_rust_adoption_check_would_accept(tmp_path: Path) -> None:
-    # Dropping alembic_version leaves what Rust would see: it must pass as a clean Rust DB.
+    # The baseline without alembic_version is what Rust would see: it must pass as a clean Rust DB.
     fresh = tmp_path / "db.sqlite"
-    prepare(fresh)
+    engine = make_engine(fresh)
+    try:
+        with engine.begin() as connection:
+            command.upgrade(_alembic_config(connection), BASELINE_REVISION)
+    finally:
+        engine.dispose()
     execute(fresh, "DROP TABLE alembic_version")
     assert inspect_database(fresh) == "rust"
 
@@ -85,10 +101,10 @@ def test_rust_db_is_stamped_and_no_table_or_row_changes(
     reference = build_rust_db(tmp_path / "reference.sqlite")
     assert inspect_database(path) == "rust"
     prepare(path)
-    assert without_alembic(schema(path)) == schema(reference)
+    assert rust_part(schema(path)) == schema(reference)
     assert data(path) == data(reference)
     assert data(path)[0][0][2] == "2026-11-19 00:17:48"  # Rust's install time, untouched
-    assert rows(path, "SELECT version_num FROM alembic_version") == [(BASELINE_REVISION,)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
     assert "state=rust" in caplog.text
 
 
@@ -268,9 +284,9 @@ def test_a_rust_db_in_wal_mode_with_a_leftover_wal_is_adopted(tmp_path: Path) ->
     reference = build_rust_db(tmp_path / "reference.sqlite")
     assert inspect_database(path) == "rust"
     prepare(path)
-    assert without_alembic(schema(path)) == schema(reference)
+    assert rust_part(schema(path)) == schema(reference)
     assert data(path) == data(reference)
-    assert rows(path, "SELECT version_num FROM alembic_version") == [(BASELINE_REVISION,)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
 
 
 def test_a_drifted_rust_db_in_wal_mode_is_refused_with_its_files_byte_identical(
