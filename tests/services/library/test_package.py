@@ -140,14 +140,23 @@ def test_a_cross_device_link_fails_instead_of_copying(
     def cross_device(source: object, target: object) -> None:
         raise OSError(errno.EXDEV, "Invalid cross-device link")
 
+    def never(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a cross-device move must not fall back to a rename or a copy")
+
     monkeypatch.setattr("app.services.library.package.os.link", cross_device)
+    monkeypatch.setattr("app.services.library.package.os.rename", never)
+    monkeypatch.setattr("app.services.library.package.os.replace", never)
+    for copy in ("copy", "copy2", "copyfile", "move"):
+        monkeypatch.setattr(f"shutil.{copy}", never)
     names = write_pages(work, 300000, ["jpg"])
     with pytest.raises(OSError) as caught:
         build_cbz(300000, work, names, COMICINFO, final)
     assert caught.value.errno == errno.EXDEV
     assert not isinstance(caught.value, LibraryError)
     assert not final.exists()
+    assert not (final.parent / "300000.temp").exists()
     assert not (work / "300000.temp").exists()
+    assert sorted(p.name for p in work.iterdir()) == names
 
 
 @pytest.mark.parametrize("kind", ["missing", "symlink", "directory"])
@@ -170,6 +179,7 @@ def test_a_page_that_is_not_a_regular_file_fails_and_removes_the_temp_cbz(
         assert caught.value.errno == errno.EEXIST
         assert caught.value.filename == str(second)
     assert not final.exists()
+    assert not (final.parent / "300000.temp").exists()
     assert not (work / "300000.temp").exists()
     assert (work / names[0]).exists()
 
@@ -283,3 +293,146 @@ def test_without_cleanup_an_existing_comicinfo_is_never_overwritten(
     assert (work / "ComicInfo.xml").read_bytes() == b"edited by hand"
     assert (work / names[0]).exists()
     assert "ComicInfo.xml already in the work folder, left as it is" in caplog.text
+
+
+@pytest.fixture
+def linked_work(tmp_path: Path) -> tuple[Path, Path]:
+    """A work folder that is a symlink to a folder outside it, same device: (link, real folder)."""
+    real = tmp_path / "outside-folder"
+    real.mkdir()
+    (tmp_path / "library").mkdir()
+    link = tmp_path / "library" / "300000"
+    link.symlink_to(real)
+    return link, real
+
+
+def test_a_cbz_moved_into_a_symlinked_folder_never_overwrites(
+    linked_work: tuple[Path, Path],
+) -> None:
+    link, real = linked_work
+    names = write_pages(link, 300000, ["jpg"])
+    (real / "300000 Title.cbz").write_bytes(b"the cbz a user already has")
+    with pytest.raises(LibraryError, match="appeared while the gallery was built"):
+        build_cbz(300000, link, names, COMICINFO, link / "300000 Title.cbz")
+    assert (real / "300000 Title.cbz").read_bytes() == b"the cbz a user already has"
+    assert not (real / "300000.temp").exists()
+    (real / "300000 Title.cbz").unlink()
+    build_cbz(300000, link, names, COMICINFO, link / "300000 Title.cbz")
+    assert zipfile.is_zipfile(real / "300000 Title.cbz")
+
+
+def test_inside_a_symlinked_folder_a_temp_cbz_that_is_a_link_is_refused(
+    linked_work: tuple[Path, Path], tmp_path: Path
+) -> None:
+    link, real = linked_work
+    names = write_pages(link, 300000, ["jpg"])
+    (tmp_path / "precious").write_bytes(b"not ours")
+    (real / "300000.temp").symlink_to(tmp_path / "precious")
+    with pytest.raises(FileExistsError, match="in the way and not a regular file"):
+        build_cbz(300000, link, names, COMICINFO, link / "300000 Title.cbz")
+    assert (tmp_path / "precious").read_bytes() == b"not ours"
+    assert (real / "300000.temp").is_symlink()
+
+
+def test_inside_a_symlinked_folder_a_page_that_is_a_link_is_not_archived(
+    linked_work: tuple[Path, Path], tmp_path: Path
+) -> None:
+    link, real = linked_work
+    names = write_pages(link, 300000, ["jpg", "jpg"])
+    (real / names[1]).unlink()
+    (tmp_path / "precious.jpg").write_bytes(image_bytes("jpg"))
+    (real / names[1]).symlink_to(tmp_path / "precious.jpg")
+    with pytest.raises(FileExistsError, match="in the way and not a regular file"):
+        build_cbz(300000, link, names, COMICINFO, link / "300000 Title.cbz")
+    assert not (real / "300000 Title.cbz").exists()
+
+
+def test_inside_a_symlinked_folder_comicinfo_is_never_written_through_a_link(
+    linked_work: tuple[Path, Path], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    link, real = linked_work
+    names = write_pages(link, 300000, ["jpg"])
+    (tmp_path / "precious.xml").write_bytes(b"not ours")
+    (real / "ComicInfo.xml").symlink_to(tmp_path / "precious.xml")
+    keep_or_clean(link, names, COMICINFO, cleanup=False)
+    assert (tmp_path / "precious.xml").read_bytes() == b"not ours"
+    assert "ComicInfo.xml already in the work folder, left as it is" in caplog.text
+
+    (real / "ComicInfo.xml").unlink()
+    (real / "ComicInfo.xml").symlink_to(tmp_path / "missing.xml")
+    keep_or_clean(link, names, COMICINFO, cleanup=False)
+    assert not (tmp_path / "missing.xml").exists()
+
+
+def test_inside_a_symlinked_folder_cleanup_unlinks_nothing_through_a_link(
+    linked_work: tuple[Path, Path], tmp_path: Path
+) -> None:
+    link, real = linked_work
+    names = write_pages(link, 300000, ["jpg", "jpg"])
+    (real / names[1]).unlink()
+    (tmp_path / "precious.jpg").write_bytes(b"not ours")
+    (real / names[1]).symlink_to(tmp_path / "precious.jpg")
+    keep_or_clean(link, names, COMICINFO, cleanup=True)
+    assert [p.name for p in real.iterdir()] == [names[1]]
+    assert (real / names[1]).is_symlink()
+    assert (tmp_path / "precious.jpg").read_bytes() == b"not ours"
+    assert link.is_symlink()
+
+
+def test_the_temp_cbz_is_built_beside_the_final_name_so_the_link_stays_in_one_folder(
+    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    links: list[tuple[Path, Path]] = []
+    real_link = os.link
+
+    def spy(source: str | Path, target: str | Path) -> None:
+        links.append((Path(source), Path(target)))
+        real_link(source, target)
+
+    monkeypatch.setattr("app.services.library.package.os.link", spy)
+    names = write_pages(work, 300000, ["jpg"])
+    split = tmp_path / "library" / "300000~300099"
+    split.mkdir()
+    build_cbz(300000, work, names, COMICINFO, split / "300000 x.cbz")
+    assert links == [(split / "300000.temp", split / "300000 x.cbz")]
+    assert not (split / "300000.temp").exists()
+    assert sorted(p.name for p in work.iterdir()) == names
+
+
+def test_a_stale_regular_temp_beside_the_final_name_is_replaced(work: Path, final: Path) -> None:
+    names = write_pages(work, 300000, ["jpg"])
+    (final.parent / "300000.temp").write_bytes(b"half a zip from a crash")
+    build_cbz(300000, work, names, COMICINFO, final)
+    assert zipfile.is_zipfile(final)
+    assert not (final.parent / "300000.temp").exists()
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink"])
+def test_a_temp_beside_the_final_name_that_is_not_a_file_is_refused_and_left(
+    work: Path, final: Path, tmp_path: Path, kind: str
+) -> None:
+    names = write_pages(work, 300000, ["jpg"])
+    temp = final.parent / "300000.temp"
+    (tmp_path / "precious").write_bytes(b"not ours")
+    if kind == "directory":
+        temp.mkdir()
+    else:
+        temp.symlink_to(tmp_path / "precious")
+    with pytest.raises(FileExistsError, match="in the way and not a regular file"):
+        build_cbz(300000, work, names, COMICINFO, final)
+    assert temp.is_dir() if kind == "directory" else temp.is_symlink()
+    assert (tmp_path / "precious").read_bytes() == b"not ours"
+    assert not final.exists()
+    assert (work / names[0]).exists()
+
+
+def test_an_old_temp_left_in_the_work_folder_is_removed_and_cleanup_empties_it(
+    work: Path, final: Path
+) -> None:
+    names = write_pages(work, 300000, ["jpg"])
+    (work / "300000.temp").write_bytes(b"from an older version")
+    build_cbz(300000, work, names, COMICINFO, final)
+    assert not (work / "300000.temp").exists()
+    keep_or_clean(work, names, COMICINFO, cleanup=True)
+    assert not work.exists()
+    assert zipfile.is_zipfile(final)

@@ -192,13 +192,18 @@ def test_a_whole_leftover_of_exactly_the_cap_is_kept(
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink"])
+@pytest.mark.parametrize("linked", [False, True], ids=["plain-folder", "symlinked-folder"])
 def test_a_leftover_that_is_not_a_regular_file_is_refused(
-    make_images: ImagesFactory, clock: FakeClock, tmp_path: Path, kind: str
+    make_images: ImagesFactory, clock: FakeClock, tmp_path: Path, kind: str, linked: bool
 ) -> None:
     outside = tmp_path / "outside.jpg"
     outside.write_bytes(image_bytes("jpg"))
     work = tmp_path / "work"
-    work.mkdir()
+    if linked:
+        (tmp_path / "outside-folder").mkdir()
+        work.symlink_to(tmp_path / "outside-folder")
+    else:
+        work.mkdir()
     page = work / "300000-00001.jpg"
     if kind == "directory":
         page.mkdir()

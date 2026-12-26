@@ -2,7 +2,9 @@
 import dataclasses
 import errno
 import logging
+import shutil
 import sqlite3
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterator
@@ -339,17 +341,27 @@ def test_a_file_system_error_fails_as_a_library_error_logged_with_its_real_class
 
 
 def test_a_library_refusal_is_logged_as_a_library_error(
-    env: Env, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    env: Env, caplog: pytest.LogCaptureFixture
 ) -> None:
-    (tmp_path / "outside").mkdir()
-    (env.library / "300000~300099").symlink_to(tmp_path / "outside")
-    with pytest.raises(LibraryError, match="leads outside the library"):
+    (env.library / "300000~300099").symlink_to(env.library / "300000~300099")
+    with pytest.raises(LibraryError, match="symlink loop"):
         env.archive(library_split=100)
     [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert "gallery download failed id=300000 error_type=LibraryError error=" in (
         record.getMessage()
     )
-    assert list((tmp_path / "outside").iterdir()) == []
+
+
+def test_a_split_folder_symlinked_outside_the_library_receives_the_cbz(
+    env: Env, tmp_path: Path
+) -> None:
+    linked_folder = tmp_path / "outside-folder"
+    linked_folder.mkdir()
+    (env.library / "300000~300099").symlink_to(linked_folder)
+    assert env.archive(library_split=100) is Outcome.SAVED
+    assert [p.name for p in linked_folder.iterdir()] == [RUST_NAME_300000]
+    assert (env.library / "300000~300099").is_symlink()
+    assert env.archive(library_split=100) is Outcome.SKIPPED
 
 
 def test_a_blob_tag_name_is_fetched_again_once_and_then_used(
@@ -511,3 +523,133 @@ def test_a_symlink_loop_on_the_way_fails_the_gallery_and_creates_nothing(
     assert record.getMessage().startswith(
         "gallery download failed id=300000 error_type=LibraryError error="
     )
+
+
+@pytest.fixture
+def linked_folder(env: Env, tmp_path: Path) -> Path:
+    """{library}/300000 as a symlink to a folder outside the library, on the same device here."""
+    folder = tmp_path / "outside-folder"
+    folder.mkdir()
+    (env.library / "300000").symlink_to(folder)
+    return folder
+
+
+def test_a_work_folder_linked_outside_the_library_gets_the_pages_and_the_link_stays(
+    env: Env, cdn: FakeCdn, linked_folder: Path
+) -> None:
+    cdn.broken["/galleries/1563073/3.jpg"] = 404
+    with pytest.raises(LibraryError, match="1 of 8 pages missing"):
+        env.archive()
+    # The good pages wait in the linked folder; the user's link is never removed.
+    assert sorted(p.name for p in linked_folder.iterdir()) == [
+        f"300000-{n:05d}.jpg" for n in (1, 2, 4, 5, 6, 7, 8)
+    ]
+    cdn.broken.clear()
+    assert env.archive() is Outcome.SAVED
+    assert sorted(p.name for p in env.library.iterdir()) == ["300000", RUST_NAME_300000]
+    assert (env.library / "300000").is_symlink()
+    assert list(linked_folder.iterdir()) == []
+
+
+def test_a_work_folder_linked_outside_the_library_with_no_page_keeps_the_link_and_its_folder(
+    env: Env, cdn: FakeCdn, linked_folder: Path
+) -> None:
+    for number in range(1, 9):
+        cdn.broken[f"/galleries/1563073/{number}.jpg"] = 404
+    with pytest.raises(LibraryError, match="8 of 8 pages missing"):
+        env.archive()
+    assert (env.library / "300000").is_symlink()
+    assert linked_folder.is_dir() and list(linked_folder.iterdir()) == []
+
+
+def test_split_1_linked_outside_the_library_puts_the_cbz_there(
+    env: Env, linked_folder: Path
+) -> None:
+    assert env.archive(library_split=1) is Outcome.SAVED
+    assert [p.name for p in linked_folder.iterdir()] == [RUST_NAME_300000]
+    assert [p.name for p in env.library.iterdir()] == ["300000"]
+    assert env.archive(library_split=1) is Outcome.SKIPPED
+
+
+@pytest.mark.parametrize("target", ["a-file", "missing"])
+def test_a_work_folder_linked_to_a_file_or_nothing_fails_logged_as_file_exists(
+    env: Env, tmp_path: Path, caplog: pytest.LogCaptureFixture, target: str
+) -> None:
+    (tmp_path / "a-file").write_bytes(b"not a folder")
+    (env.library / "300000").symlink_to(tmp_path / target)
+    with pytest.raises(LibraryError, match="gallery 300000: File exists") as caught:
+        env.archive()
+    assert isinstance(caught.value.__cause__, FileExistsError)
+    [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert record.getMessage().startswith(
+        "gallery download failed id=300000 error_type=FileExistsError error="
+    )
+    assert (tmp_path / "a-file").read_bytes() == b"not a folder"
+    assert not (tmp_path / "missing").exists()
+    assert [p.name for p in env.library.iterdir()] == ["300000"]
+
+
+def test_a_symlinked_split_folder_never_gets_a_cbz_written_over_and_skips_a_linked_cbz(
+    env: Env, tmp_path: Path, cdn: FakeCdn
+) -> None:
+    linked_folder = tmp_path / "outside-folder"
+    linked_folder.mkdir()
+    (env.library / "300000~300099").symlink_to(linked_folder)
+    (tmp_path / "real.cbz").write_bytes(b"the user's cbz")
+    (linked_folder / "300000 linked.cbz").symlink_to(tmp_path / "real.cbz")
+    assert env.archive(library_split=100) is Outcome.SKIPPED
+    assert cdn.requests == []
+    assert (tmp_path / "real.cbz").read_bytes() == b"the user's cbz"
+
+    (linked_folder / "300000 linked.cbz").unlink()
+    (linked_folder / "300000 dangling.cbz").symlink_to(tmp_path / "gone.cbz")
+    with pytest.raises(LibraryError, match="in the way and not a regular file"):
+        env.archive(library_split=100)
+    assert not (tmp_path / "gone.cbz").exists()
+
+
+@pytest.fixture
+def other_device(tmp_path: Path) -> Iterator[Path]:
+    """A folder on /dev/shm, a different device from tmp_path on the machines this runs on."""
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or shm.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("needs /dev/shm on a different device from tmp_path for a real EXDEV")
+    folder = Path(tempfile.mkdtemp(prefix="nha-test-", dir=shm))
+    yield folder
+    shutil.rmtree(folder)
+
+
+def test_a_split_folder_on_another_device_receives_the_cbz_without_a_cross_device_move(
+    env: Env, other_device: Path
+) -> None:
+    assert other_device.stat().st_dev != env.library.stat().st_dev
+    (env.library / "300000~300099").symlink_to(other_device)
+    assert env.archive(library_split=100) is Outcome.SAVED
+    assert [p.name for p in other_device.iterdir()] == [RUST_NAME_300000]
+    assert len(cbz_entries(other_device / RUST_NAME_300000)) == 9
+    assert sorted(p.name for p in env.library.iterdir()) == ["300000~300099"]
+    assert env.archive(library_split=100) is Outcome.SKIPPED
+
+
+def test_a_library_under_a_file_fails_with_that_error_and_no_api_call(
+    env: Env, api: Api, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "afile").write_bytes(b"")
+    with pytest.raises(LibraryError, match="gallery 300000: Not a directory") as caught:
+        env.archive(library_path=tmp_path / "afile" / "library")
+    assert isinstance(caught.value.__cause__, NotADirectoryError)
+    [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert record.getMessage().startswith(
+        "gallery download failed id=300000 error_type=NotADirectoryError error="
+    )
+    assert api.calls == []
+
+
+def test_a_leftover_temp_in_the_split_folder_does_not_count_as_downloaded(
+    env: Env, tmp_path: Path
+) -> None:
+    split = env.library / "300000~300099"
+    split.mkdir()
+    (split / "300000.temp").write_bytes(b"half a zip from a crash")
+    assert env.archive(library_split=100) is Outcome.SAVED
+    assert sorted(p.name for p in split.iterdir()) == [RUST_NAME_300000]

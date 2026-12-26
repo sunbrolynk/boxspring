@@ -1,4 +1,4 @@
-"""Build the cbz in the work folder, move it into place without overwriting, then clean up."""
+"""Build the cbz beside its final name, move it into place without overwriting, then clean up."""
 
 # Standard library
 import errno
@@ -50,7 +50,7 @@ def _move_into_place(temp: Path, final: Path) -> None:
     except FileExistsError:
         raise LibraryError(appeared) from None
     except OSError as error:
-        # EXDEV: a moved work folder must not turn into a slow copy across devices.
+        # EXDEV cannot come from one folder; if it does, fail rather than copy across devices.
         if error.errno == errno.EXDEV:
             raise
         # Hard links unsupported here (FAT, some network shares): rename after re-checking.
@@ -74,8 +74,16 @@ def _fsync_folder(folder: Path) -> None:
 
 
 def build_cbz(gallery_id: int, work: Path, pages: list[str], comicinfo: bytes, final: Path) -> None:
-    """Write `{id}.temp` in work, fsync it and move it to final; on failure remove the temp."""
-    temp = work / f"{gallery_id}.temp"
+    """Write `{id}.temp` in final's folder from the pages in work, fsync it and move it to final.
+
+    The temp sits beside final so the move stays inside one folder, and so on one disk, even
+    when the split folder is a symlink to another disk. `{id}.temp` never matches the
+    `{id} *.cbz` skip check. A regular `{id}.temp` in work, where Rust built it, is
+    removed too. On failure the temp is removed.
+    """
+    name = f"{gallery_id}.temp"
+    remove_regular(work / name)
+    temp = final.parent / name
     remove_regular(temp)
     try:
         _write_zip(temp, work, pages, comicinfo)

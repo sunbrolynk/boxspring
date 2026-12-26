@@ -747,3 +747,32 @@ def test_a_run_stopping_error_ends_its_gallery_with_a_failed_line_then_stops_the
         "download run stopped error_type=RateLimitedError",
     ]
     assert 698330 not in api.gallery_calls
+
+
+@pytest.mark.parametrize("loop", ["self", "two links", "one level up"])
+def test_a_symlink_loop_fails_its_gallery_and_the_run_goes_on(
+    api: Api,
+    cdn: FakeCdn,
+    library: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    loop: str,
+) -> None:
+    monkeypatch.setenv("LIBRARY_SPLIT", "100")
+    library.mkdir()
+    split = library / "300000~300099"
+    if loop == "self":
+        split.symlink_to(split)
+    elif loop == "two links":
+        split.symlink_to(library / "other")
+        (library / "other").symlink_to(split)
+    else:
+        split.symlink_to(library / "up" / "inner")
+        (library / "up").symlink_to(library / "up")
+    assert download("--ids", "300000", "500000") == 1
+    out, err = capsys.readouterr()
+    assert out == "saved 1, skipped 0, not found 0, failed 1\n"
+    assert "gallery download failed id=300000 error_type=LibraryError error=" in err
+    assert "goes through a symlink loop" in err
+    assert [p.name for p in (library / "500000~500099").iterdir()] == [RUST_NAMES[500000]]
+    assert split.is_symlink()

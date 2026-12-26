@@ -605,12 +605,18 @@ def test_a_stale_regular_part_file_is_replaced(make_images: ImagesFactory, tmp_p
 
 
 @pytest.mark.parametrize("kind", ["symlink", "directory"])
+@pytest.mark.parametrize("linked", [False, True], ids=["plain-folder", "symlinked-folder"])
 def test_a_part_path_that_is_not_a_regular_file_is_refused_before_any_request(
-    make_images: ImagesFactory, tmp_path: Path, kind: str
+    make_images: ImagesFactory, tmp_path: Path, kind: str, linked: bool
 ) -> None:
     target = tmp_path / "elsewhere"
     target.write_bytes(b"keep me")
-    part = tmp_path / "1.jpg.part"
+    folder = tmp_path
+    if linked:
+        (tmp_path / "outside-folder").mkdir()
+        folder = tmp_path / "work"
+        folder.symlink_to(tmp_path / "outside-folder")
+    part = folder / "1.jpg.part"
     if kind == "symlink":
         part.symlink_to(target)
     else:
@@ -618,11 +624,11 @@ def test_a_part_path_that_is_not_a_regular_file_is_refused_before_any_request(
     handler = Recorder(image_response(JPG))
     with make_images(handler) as images:
         with pytest.raises(FileExistsError):
-            fetch(images, tmp_path / "1.jpg")
+            fetch(images, folder / "1.jpg")
     assert handler.requests == []
     assert part.is_symlink() if kind == "symlink" else part.is_dir()
     assert target.read_bytes() == b"keep me"
-    assert not (tmp_path / "1.jpg").exists()
+    assert not (folder / "1.jpg").exists()
 
 
 @pytest.mark.parametrize(

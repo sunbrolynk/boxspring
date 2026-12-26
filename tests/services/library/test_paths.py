@@ -11,6 +11,7 @@ import pytest
 from app.services.library import LibraryError
 from app.services.library.paths import (
     cbz_name,
+    check_contained,
     contained_folder,
     existing_cbz,
     split_folder,
@@ -186,17 +187,26 @@ def test_a_split_folder_is_created_inside_the_library(tmp_path: Path) -> None:
     assert contained_folder(tmp_path, tmp_path / "linked") == tmp_path / "linked"
 
 
-def test_a_symlink_in_the_library_that_leads_outside_is_refused(tmp_path: Path) -> None:
+def test_a_symlinked_folder_in_the_library_may_lead_anywhere(tmp_path: Path) -> None:
     library, outside = tmp_path / "library", tmp_path / "outside"
     library.mkdir()
     outside.mkdir()
     (library / "300000~300099").symlink_to(outside)
     for folder in (library / "300000~300099", library / "300000~300099" / "a" / "b"):
-        with pytest.raises(LibraryError, match="leads outside the library"):
-            contained_folder(library, folder)
-    assert list(outside.iterdir()) == []
+        assert contained_folder(library, folder) == folder
+    assert (outside / "a" / "b").is_dir()
     contained_folder(library, library / "real" / "a" / "b")
     assert (library / "real" / "a" / "b").is_dir()
+
+
+def test_a_path_that_leaves_the_library_as_written_is_refused(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    library.mkdir()
+    for folder in (library / ".." / "x", library / "a" / ".." / ".." / "x"):
+        with pytest.raises(LibraryError, match="leads outside the library"):
+            contained_folder(library, folder)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["library"]
+    assert list(library.iterdir()) == []
 
 
 def test_the_work_folder_is_a_plain_folder_named_by_id(tmp_path: Path) -> None:
@@ -205,16 +215,30 @@ def test_the_work_folder_is_a_plain_folder_named_by_id(tmp_path: Path) -> None:
     assert work_folder(tmp_path, 300000) == tmp_path / "300000"
 
 
-def test_a_work_folder_that_is_a_symlink_is_refused_even_inside_the_library(
+def test_a_work_folder_may_be_a_symlink_to_a_folder_inside_or_outside_the_library(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "real").mkdir()
-    (tmp_path / "300000").symlink_to(tmp_path / "real")
-    with pytest.raises(LibraryError, match="not a plain folder"):
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "real").mkdir()
+    (tmp_path / "outside-folder").mkdir()
+    (library / "300000").symlink_to(library / "real")
+    (library / "500000").symlink_to(tmp_path / "outside-folder")
+    assert work_folder(library, 300000) == library / "300000"
+    assert work_folder(library, 500000) == library / "500000"
+    assert (library / "300000").is_symlink() and (library / "500000").is_symlink()
+
+
+@pytest.mark.parametrize("target", ["a-file", "missing"])
+def test_a_work_folder_that_is_a_symlink_to_a_file_or_nothing_is_refused(
+    tmp_path: Path, target: str
+) -> None:
+    (tmp_path / "a-file").write_bytes(b"not a folder")
+    (tmp_path / "300000").symlink_to(tmp_path / target)
+    with pytest.raises(FileExistsError):
         work_folder(tmp_path, 300000)
-    (tmp_path / "500000").symlink_to(tmp_path.parent)
-    with pytest.raises(LibraryError, match="leads outside the library"):
-        work_folder(tmp_path, 500000)
+    assert (tmp_path / "300000").is_symlink()
+    assert (tmp_path / "a-file").read_bytes() == b"not a folder"
 
 
 def test_a_work_folder_that_is_a_file_is_refused(tmp_path: Path) -> None:
@@ -233,6 +257,7 @@ def test_any_cbz_with_the_exact_id_prefix_counts_as_already_downloaded(tmp_path:
         "300000 x.zip",
         "300000x.cbz",
         "300000 x.temp",
+        "300000.temp",
     ):
         (tmp_path / name).write_bytes(b"")
     (tmp_path / "300000").mkdir()
@@ -329,3 +354,13 @@ def test_an_unreadable_parent_folder_is_noted_not_fatal(
         caplog.text
     )
     warn_rust_files_beside(Path("/"))
+
+
+def test_a_path_through_a_file_is_a_file_system_error_not_a_loop(tmp_path: Path) -> None:
+    (tmp_path / "afile").write_bytes(b"")
+    with pytest.raises(NotADirectoryError):
+        check_contained(tmp_path, tmp_path / "afile" / "300000")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    with pytest.raises(LibraryError, match="symlink loop"):
+        check_contained(tmp_path, tmp_path / "loop" / "300000")
+    check_contained(tmp_path, tmp_path / "not-yet" / "300000")

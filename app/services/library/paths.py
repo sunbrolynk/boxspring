@@ -12,7 +12,6 @@ import errno
 import logging
 import os
 import re
-import stat
 import unicodedata
 from pathlib import Path
 
@@ -88,34 +87,39 @@ def split_folder(library: Path, gallery_id: int, split: int) -> Path:
 
 
 def check_contained(library: Path, folder: Path) -> None:
-    """Refuse folder when it, or a symlink on its way, leads outside the library.
+    """Refuse folder when its path, as built, leaves the library, or it hits a symlink loop.
 
-    resolve() follows the parts that exist and keeps the rest as written, so this holds
-    before anything is created.
+    Folders inside the library may be symlinks the user made, to another disk for example,
+    so the path is normalised without following them. Files are never written through one,
+    and a cbz is built in its own folder, so the final move never crosses disks.
     """
-    try:
-        resolved = folder.resolve()
-    except RuntimeError:
-        raise LibraryError(
-            f"{folder} goes through a symlink loop; refusing to write there"
-        ) from None
-    if not resolved.is_relative_to(library):
+    if not Path(os.path.normpath(folder)).is_relative_to(library):
         raise LibraryError(f"{folder} leads outside the library {library}; refusing to write there")
+    try:
+        folder.stat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise LibraryError(
+                f"{folder} goes through a symlink loop; refusing to write there"
+            ) from None
+        raise
 
 
 def contained_folder(library: Path, folder: Path) -> Path:
-    """Create folder after checking that it stays inside the library."""
+    """Create folder, also through symlinked folders; a folder or a symlink to one is accepted.
+
+    A file, a symlink to a file or a dangling symlink in its place raises FileExistsError.
+    """
     check_contained(library, folder)
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
 def work_folder(library: Path, gallery_id: int) -> Path:
-    """`{library}/{id}`, where pages and the temporary cbz are written; a real directory only."""
-    folder = contained_folder(library, library / str(gallery_id))
-    if not stat.S_ISDIR(folder.lstat().st_mode):
-        raise LibraryError(f"{folder} is not a plain folder; refusing to write there")
-    return folder
+    """`{library}/{id}`, where pages are written; may be a symlinked folder."""
+    return contained_folder(library, library / str(gallery_id))
 
 
 def existing_cbz(folder: Path, gallery_id: int) -> Path | None:
