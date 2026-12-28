@@ -1,20 +1,22 @@
 """Download a gallery's pages into its work folder, in parallel, with bounded tries.
 
-Only ImageClient.download runs in the worker threads; every API call stays on the
-caller's thread, where NhentaiClient's pacing is safe.
+Only ImageClient.download runs in the worker threads; API calls stay on the caller's thread.
+Each page runs in a copy of the caller's context, so its log lines belong to the caller's run.
 """
 
 # Standard library
+import contextvars
 import logging
 import random
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import cycle, islice
 from pathlib import Path
 
 # Internal
+from app.core.cancel import RunCancelledError
 from app.core.files import regular_or_absent
 from app.core.logging import log_failure
 from app.services.library import LibraryError
@@ -30,6 +32,7 @@ from app.services.nhentai.client import (
 log = logging.getLogger(__name__)
 
 TRIES_PER_PAGE = 3
+STOP_POLL_SECONDS = 0.5
 PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
@@ -89,9 +92,11 @@ def _server_order(cdn_servers: list[str], circumvent_load_balancer: bool) -> lis
 
 
 class Pause:
-    """A not-before time shared by every page download of a run: one 429 or 5xx slows them all.
+    """A not-before time shared by every page download: one 429 or 5xx slows them all.
 
-    One per download run, so the next gallery does not start at full speed after a 429.
+    The server has one per process, owned by its Runtime and lent to every run, so neither the
+    next gallery nor the next run starts at full speed after a 429. The command line makes
+    one per run.
     """
 
     def __init__(
@@ -187,14 +192,18 @@ def download_pages(
     circumvent_load_balancer: bool,
     workers: int,
     pause: Pause,
+    stop: threading.Event | None = None,
 ) -> list[str]:
     """Every page in work under its page name, reusing good leftovers; returns the names.
 
     Raises LibraryError when any page is still missing, after every page had its tries, or
     at the first 404, after which no page makes another request; downloads already under
-    way finish. Any other error from a worker, a programming error, comes
-    out unchanged.
+    way finish. When stop is set, pages stop the same way and RunCancelledError is raised
+    once the downloads under way finish; pages already written stay for the next run. Any
+    other error from a worker, a programming error, comes out unchanged.
     """
+    if stop is not None and stop.is_set():
+        raise RunCancelledError(f"gallery {gallery_id}: stopped before its pages")
     names = [page_name(gallery_id, n, ext) for n, ext in enumerate(page_exts, 1)]
     missing = [
         (n, ext) for n, ext in enumerate(page_exts, 1) if not _reusable(work / names[n - 1], ext)
@@ -206,10 +215,13 @@ def download_pages(
         len(names) - len(missing),
     )
     gone = threading.Event()
+    cancelled = False
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="page")
     try:
         futures = [
+            # One copy per page: a context cannot be entered by two threads at once.
             pool.submit(
+                contextvars.copy_context().run,
                 _fetch_page,
                 images,
                 _server_order(cdn_servers, circumvent_load_balancer),
@@ -221,12 +233,23 @@ def download_pages(
             )
             for n, ext in missing
         ]
-        for future in as_completed(futures):
-            if not future.cancelled() and isinstance(future.exception(), PageGoneError):
+        pending = set(futures)
+        while pending:
+            if stop is not None and stop.is_set() and not gone.is_set():
+                # The stop acts like a 404 for pages not yet requested.
+                cancelled = True
+                gone.set()
+                break
+            done, pending = wait(
+                pending,
+                timeout=None if stop is None else STOP_POLL_SECONDS,
+                return_when=FIRST_COMPLETED,
+            )
+            if any(not f.cancelled() and isinstance(f.exception(), PageGoneError) for f in done):
                 break
     finally:
-        # After a 404 or on Ctrl+C the queued pages are dropped; only the downloads already
-        # running finish.
+        # After a 404, a stop or on Ctrl+C the queued pages are dropped; only the downloads
+        # already running finish.
         pool.shutdown(wait=True, cancel_futures=True)
     ran = [future for future in futures if not future.cancelled()]
     failed = [error for error in (f.exception() for f in ran) if error is not None]
@@ -236,6 +259,14 @@ def download_pages(
     for error in failed:
         log_failure(log, "page failed", error, id=gallery_id)
     fetched = sum(1 for f in ran if f.exception() is None and f.result())
+    if cancelled:
+        log.info(
+            "pages stopped, the run was asked to stop id=%d fetched=%d stopped=%d",
+            gallery_id,
+            fetched,
+            len(missing) - fetched - len(failed),
+        )
+        raise RunCancelledError(f"gallery {gallery_id}: stopped between pages")
     if gone.is_set():
         log.warning(
             "pages stopped after a 404, the page data is stale id=%d stopped=%d",

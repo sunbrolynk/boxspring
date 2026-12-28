@@ -19,6 +19,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
+from app.core.cancel import RunCancelledError
 from app.core.config import Settings
 from app.core.logging import log_failure
 from app.services.library import LibraryError
@@ -66,10 +67,6 @@ class RunOutcome(enum.Enum):
     @property
     def exit_code(self) -> int:
         return self.value[2]
-
-
-class RunCancelledError(Exception):
-    """The run was asked to stop; it stops between galleries."""
 
 
 @dataclass
@@ -138,6 +135,7 @@ def _processor(
     engine: Engine,
     stack: ExitStack,
     pause: Pause | None,
+    stop: threading.Event | None,
     tools: Tools,
 ) -> Callable[[int], str]:
     """One gallery per call, returning saved, skipped or not found."""
@@ -159,6 +157,7 @@ def _processor(
             engine=engine,
             settings=settings,
             pause=shared_pause,
+            stop=stop,
         ).value
 
     return download
@@ -187,7 +186,7 @@ def _loop(
                 store.add_items(engine, run_id, result.ids, result.truncated)
             # A download with nothing to fetch asks for no image servers.
             mode = "download" if kind == "download" and result.ids else "metadata"
-            process = _processor(mode, settings, client, engine, stack, pause, tools)
+            process = _processor(mode, settings, client, engine, stack, pause, stop, tools)
         except OSError as error:
             _stopped(kind, error, f" file={error.filename}")
             result.outcome, result.error = RunOutcome.SETUP_FAILED, str(error)
@@ -213,7 +212,7 @@ def _loop(
                 result.counts["failed"] += 1
                 _item(engine, run_id, gallery_id, "failed", str(error))
             except BaseException as error:
-                stopped = isinstance(error, KeyboardInterrupt)
+                stopped = isinstance(error, KeyboardInterrupt | RunCancelledError)
                 _item(engine, run_id, gallery_id, "interrupted" if stopped else "failed")
                 raise
             else:

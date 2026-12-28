@@ -1,13 +1,18 @@
 # Standard library
 import logging
+import re
+import sys
+import threading
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 # Third party
 import pytest
 
 # Internal
-from app.core.logging import configure_logging, log_failure
+from app.core import logging as app_logging
+from app.core.logging import configure_logging, log_failure, run_logging
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +21,9 @@ def restore_logging() -> Iterator[None]:
     saved = (root.level, root.handlers[:])
     libraries = {name: logging.getLogger(name).level for name in ("httpx", "httpcore")}
     yield
+    for handler in root.handlers:
+        if handler not in saved[1]:
+            handler.close()
     root.setLevel(saved[0])
     root.handlers[:] = saved[1]
     for name, level in libraries.items():
@@ -126,3 +134,91 @@ def test_only_the_given_values_reach_the_log_and_never_a_traceback(
     assert record.args == (1, "CannotFetchError", error, "")
     assert record.exc_info is None
     assert "secret-header-value" not in caplog.text
+
+
+def test_the_server_log_rolls_over_and_keeps_its_backup_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app_logging, "SERVER_LOG_BYTES", 300)
+    monkeypatch.setattr(app_logging, "SERVER_LOG_BACKUPS", 2)
+    configure_logging(False, tmp_path / "log")
+    for n in range(40):
+        logging.getLogger("t").info("line %02d %s", n, "x" * 40)
+    names = sorted(p.name for p in (tmp_path / "log").iterdir())
+    assert names == ["server.log", "server.log.1", "server.log.2"]
+    assert all(p.stat().st_size <= 300 for p in (tmp_path / "log").iterdir())
+    assert "line 39" in (tmp_path / "log" / "server.log").read_text(encoding="utf-8")
+
+
+def test_an_unwritable_log_folder_raises_and_keeps_the_handlers(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("in the way", encoding="utf-8")
+    before = logging.getLogger().handlers[:]
+    with pytest.raises(OSError):
+        configure_logging(False, tmp_path / "file" / "log")
+    assert logging.getLogger().handlers == before
+
+
+def test_without_a_console_only_the_file_handler_is_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stderr", None)
+    configure_logging(False, tmp_path / "log")
+    kinds = [type(h).__name__ for h in logging.getLogger().handlers]
+    assert kinds == ["RotatingFileHandler"]
+    monkeypatch.undo()
+    configure_logging(False, tmp_path / "log")
+    kinds = [type(h).__name__ for h in logging.getLogger().handlers]
+    assert kinds == ["RotatingFileHandler", "StreamHandler"]
+
+
+def server_lines(tmp_path: Path) -> list[str]:
+    return (tmp_path / "log" / "server.log").read_text(encoding="utf-8").splitlines()
+
+
+def test_lines_carry_the_local_offset_and_escape_line_breaks_in_values(tmp_path: Path) -> None:
+    configure_logging(False, tmp_path / "log")
+    title = "first\nforged] INFO app: second\u2028third\rfourth\x1bfifth\ttab"
+    logging.getLogger("app.t").info("gallery title=%s", title)
+    [line] = server_lines(tmp_path)
+    assert re.fullmatch(
+        r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}\] INFO    app\.t: gallery title=.*", line
+    )
+    assert line.endswith(
+        "title=first\\nforged] INFO app: second\\u2028third\\rfourth\\x1bfifth\ttab"
+    )
+
+
+def test_a_run_file_holds_only_its_own_runs_lines(tmp_path: Path) -> None:
+    configure_logging(False, tmp_path / "log")
+    both_in = threading.Barrier(2, timeout=5)
+    both_logged = threading.Barrier(2, timeout=5)
+
+    def run(run_id: int) -> None:
+        with run_logging(run_id, tmp_path / "log"):
+            both_in.wait()
+            logging.getLogger("app.t").info("inside %d", run_id)
+            both_logged.wait()
+        logging.getLogger("app.t").info("after %d", run_id)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in (1, 2)]
+    for thread in threads:
+        thread.start()
+    logging.getLogger("app.t").info("outside every run")
+    for thread in threads:
+        thread.join(timeout=10)
+    for run_id in (1, 2):
+        lines = (tmp_path / "log" / "runs" / f"{run_id}.log").read_text(encoding="utf-8")
+        assert [line.split("] ", 1)[1] for line in lines.splitlines()] == [
+            f"INFO    app.t run={run_id}: inside {run_id}"
+        ]
+    server = [line.split("] ", 1)[1] for line in server_lines(tmp_path)]
+    assert sorted(server) == sorted(
+        [
+            "INFO    app.t run=1: inside 1",
+            "INFO    app.t run=2: inside 2",
+            "INFO    app.t: outside every run",
+            "INFO    app.t: after 1",
+            "INFO    app.t: after 2",
+        ]
+    )
+    assert len(logging.getLogger().handlers) == 2  # both run handlers removed

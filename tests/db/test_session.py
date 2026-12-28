@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import Connection, text
 
 # Internal
-from app.db.session import make_engine
+from app.db.session import make_engine, write
 from tests.conftest import rows
 
 
@@ -58,3 +58,76 @@ def test_ddl_in_a_failed_transaction_is_rolled_back(tmp_path: Path) -> None:
     finally:
         engine.dispose()
     assert rows(path, "SELECT name FROM sqlite_master WHERE type = 'table'") == [("kept",)]
+
+
+def test_every_connection_waits_30_seconds_for_a_busy_database(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path / "db.sqlite")
+    try:
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 30000
+    finally:
+        engine.dispose()
+
+
+def test_two_writers_that_read_first_both_commit_the_second_after_the_first(
+    tmp_path: Path,
+) -> None:
+    # Two engines are two connections, as the server and a command line beside it would be.
+    path = tmp_path / "db.sqlite"
+    with closing(sqlite3.connect(path)) as setup, setup:
+        setup.execute("PRAGMA journal_mode=WAL")
+        setup.execute("CREATE TABLE t (n INTEGER, writer TEXT)")
+    first, second = make_engine(path), make_engine(path)
+    a_read, b_done = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+
+    def writer_a() -> None:
+        try:
+            with write(first) as connection:
+                count = connection.execute(text("SELECT count(*) FROM t")).scalar_one()
+                a_read.set()
+                # B cannot commit while A holds the write lock; a deferred BEGIN would let it.
+                b_done.wait(timeout=1)
+                connection.execute(text("INSERT INTO t VALUES (:n, 'a')"), {"n": count})
+        except BaseException as error:
+            errors.append(error)
+            a_read.set()
+
+    def writer_b() -> None:
+        try:
+            assert a_read.wait(timeout=5)
+            with write(second) as connection:
+                count = connection.execute(text("SELECT count(*) FROM t")).scalar_one()
+                connection.execute(text("INSERT INTO t VALUES (:n, 'b')"), {"n": count})
+            b_done.set()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=writer_a), threading.Thread(target=writer_b)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=40)
+    finally:
+        first.dispose()
+        second.dispose()
+    assert errors == []
+    assert rows(path, "SELECT n, writer FROM t ORDER BY rowid") == [(0, "a"), (1, "b")]
+
+
+def test_a_plain_transaction_still_begins_deferred(tmp_path: Path) -> None:
+    # Only write() takes the write lock up front; a reader never blocks a writer elsewhere.
+    path = tmp_path / "db.sqlite"
+    engine, other = make_engine(path), make_engine(path)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TABLE t (n INTEGER)"))
+        with engine.begin() as reader:
+            reader.execute(text("SELECT count(*) FROM t")).scalar_one()
+            with write(other) as writer:
+                writer.execute(text("INSERT INTO t VALUES (1)"))
+    finally:
+        engine.dispose()
+        other.dispose()
+    assert rows(path, "SELECT n FROM t") == [(1,)]

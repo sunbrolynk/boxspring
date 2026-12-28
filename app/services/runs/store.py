@@ -257,6 +257,15 @@ def recover_runs(engine: Engine) -> list[int]:
         ).all()
     options = dict(runs)
     for run_id, gallery_id in started:
+        # The column takes any value SQLite is given; only a real gallery id names a file.
+        if not is_gallery_id(gallery_id):
+            log.warning(
+                "leftover temp not removed, stored gallery id is not a gallery id "
+                "run_id=%d id=%.80r",
+                run_id,
+                gallery_id,
+            )
+            continue
         try:
             temp = _temp_folder(options[run_id], gallery_id) / f"{gallery_id}.temp"
             remove_regular(temp)

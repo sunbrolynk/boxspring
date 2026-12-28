@@ -364,3 +364,37 @@ def test_a_path_through_a_file_is_a_file_system_error_not_a_loop(tmp_path: Path)
     with pytest.raises(LibraryError, match="symlink loop"):
         check_contained(tmp_path, tmp_path / "loop" / "300000")
     check_contained(tmp_path, tmp_path / "not-yet" / "300000")
+
+
+def test_without_following_symlinks_a_folder_linked_outside_is_refused(tmp_path: Path) -> None:
+    library, outside = tmp_path / "library", tmp_path / "outside"
+    library.mkdir()
+    outside.mkdir()
+    (library / "300000~300099").symlink_to(outside)
+    (library / "real").mkdir()
+    (library / "inside-link").symlink_to(library / "real")
+    for folder in (library / "300000~300099", library / "300000~300099" / "a"):
+        with pytest.raises(LibraryError, match="leads outside the library"):
+            contained_folder(library, folder, follow_symlinks=False)
+    assert list(outside.iterdir()) == []
+    assert contained_folder(library, library / "inside-link", follow_symlinks=False).is_dir()
+    assert contained_folder(library, library / "300000~300099" / "a").is_dir()
+
+
+def test_without_following_symlinks_a_library_reached_through_a_link_still_counts(
+    tmp_path: Path,
+) -> None:
+    real = tmp_path / "real-library"
+    real.mkdir()
+    (tmp_path / "library").symlink_to(real)
+    folder = contained_folder(
+        tmp_path / "library", tmp_path / "library" / "1", follow_symlinks=False
+    )
+    assert (real / "1").is_dir() and folder == tmp_path / "library" / "1"
+
+
+def test_without_following_symlinks_a_loop_is_refused_as_a_loop(tmp_path: Path) -> None:
+    (tmp_path / "300000").symlink_to(tmp_path / "300000")
+    with pytest.raises(LibraryError, match="goes through a symlink loop"):
+        work_folder(tmp_path, 300000, follow_symlinks=False)
+    assert (tmp_path / "300000").is_symlink()
