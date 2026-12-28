@@ -3,6 +3,7 @@ import logging
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 # Third party
 import httpx
@@ -76,8 +77,11 @@ def test_an_error_outside_the_run_loop_fails_that_run_only(
     run_id = queue(server, [300000])
     assert server.runtime.worker.run_next() is True
     run = server.http.get(f"/api/v1/runs/{run_id}").json()
-    assert (run["status"], run["error"]) == ("failed", "unexpected RuntimeError")
-    assert f"run failed outside its run loop run_id={run_id}" in caplog.text
+    assert (run["status"], run["error"]) == (
+        "failed",
+        "unexpected RuntimeError; the log holds the traceback",
+    )
+    assert "metadata run stopped unexpectedly error_type=RuntimeError" in caplog.text
 
 
 def test_a_failing_step_does_not_end_the_worker_thread_and_stop_joins_it(
@@ -173,3 +177,91 @@ def test_a_cancel_through_the_api_stops_a_download_in_the_middle_of_its_gallery(
         assert pages == [f"300000-0000{n}.jpg" for n in range(1, len(cdn.requests) + 1)]
         assert running.api.paths == ["cdn", "galleries/300000"]
         assert running.http.post(f"/api/v1/runs/{run_id}/cancel").status_code == 409
+
+
+def run_row(server: Server, run_id: int) -> tuple[Any, ...]:
+    [row] = server.sql(
+        "SELECT status, ids_total, saved, skipped, not_found, failed, started_at, error "
+        "FROM app_run WHERE id = ?",
+        run_id,
+    )
+    return row
+
+
+def done_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if " run done " in r.getMessage()]
+
+
+def test_a_shutdown_after_a_gallery_began_leaves_the_run_interrupted(
+    tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    in_flight, release = threading.Event(), threading.Event()
+    cdn = FakeCdn()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        in_flight.set()
+        assert release.wait(timeout=10)
+        return cdn(request)
+
+    with restored_logging(), serve(tmp_path, clock, cdn=handler, DOWNLOAD_WORKERS="1") as running:  # type: ignore[arg-type]
+        run_id = queue(running, [300000, 500000], kind="download")
+        runner = threading.Thread(target=running.runtime.worker.run_next)
+        runner.start()
+        try:
+            assert in_flight.wait(timeout=10)
+            running.runtime.worker.stop(0)
+        finally:
+            release.set()
+            runner.join(timeout=30)
+        assert run_row(running, run_id)[0] == "interrupted"
+        items = running.sql("SELECT gallery_id, status FROM app_run_item ORDER BY position")
+        assert items == [(300000, "interrupted"), (500000, "pending")]
+        assert running.runtime.worker.run_next() is False
+    [line] = done_lines(caplog)
+    assert line.startswith("download run done") and line.endswith("outcome=interrupted")
+
+
+def test_a_shutdown_before_any_gallery_puts_the_run_back_in_the_queue(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    run_id = queue(server, [300000], kind="download")
+    server.api.on_request = lambda path: server.runtime.worker.stop(0) if path == "cdn" else None
+    assert server.runtime.worker.run_next() is True
+    assert run_row(server, run_id) == ("queued", 0, 0, 0, 0, 0, None, None)
+    assert server.sql("SELECT count(*) FROM app_run_item") == [(0,)]
+    assert server.runtime.worker.run_next() is False
+    assert done_lines(caplog)[-1].endswith("outcome=interrupted")
+    assert f"run put back in the queue run_id={run_id}" in caplog.text
+    server.api.on_request = lambda _path: None
+    restarted = Worker(
+        server.engine,
+        server.runtime.settings,
+        lambda: server.runtime.client,
+        server.runtime.images,
+        server.runtime.pause,
+        lambda: None,
+    )
+    assert restarted.run_next() is True
+    assert run_row(server, run_id)[0] == "succeeded"
+    assert server.sql("SELECT status FROM app_run_item") == [("saved",)]
+
+
+def test_nothing_is_claimed_once_the_worker_is_stopped(server: Server) -> None:
+    run_id = queue(server, [300000])
+    server.runtime.worker.stop(0)
+    assert server.runtime.worker.run_next() is False
+    assert status(server, run_id) == "queued"
+    assert server.api.requests == []
+
+
+def test_a_stored_run_refused_at_start_gets_one_start_and_one_done_line(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    run_id = server.add_run("queued", kind="metadata", source='{"ids": []}')
+    server.runtime.worker.run_next()
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages.count("metadata run start") == 1
+    assert len(done_lines(caplog)) == 1 and done_lines(caplog)[0].endswith("outcome=failed")
+    log_file = server.settings.log_path / "runs" / f"{run_id}.log"
+    assert "run refused" in log_file.read_text(encoding="utf-8")

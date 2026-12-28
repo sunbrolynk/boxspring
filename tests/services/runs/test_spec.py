@@ -6,7 +6,7 @@ import pytest
 
 # Internal
 from app.core.config import ConfigError
-from app.services.runs.spec import OVERRIDABLE, RunSpec, snapshot
+from app.services.runs.spec import MAX_RUN_IDS, OVERRIDABLE, RunSpec, TooManyIdsError, snapshot
 from tests.support import settings_for
 
 SENTINEL = "sentinel-key-6f1d2c9a"
@@ -76,3 +76,38 @@ def test_the_snapshot_finds_the_runs_files_and_never_holds_the_key(tmp_path: Pat
     assert values["library_path"] == str(tmp_path / "library")
     assert set(values) == {"library_path", "follow_folder_symlinks", *OVERRIDABLE}
     assert SENTINEL not in repr(values)
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [(), (0,), (-5,), (True,), (1, 0), (2147483648,), ("1",), (1.0,)],
+    ids=["empty", "zero", "negative", "bool", "one-bad", "too-big", "text", "float"],
+)
+def test_ids_must_be_one_or_more_gallery_ids(ids: tuple[object, ...]) -> None:
+    with pytest.raises(ValueError, match="ids must be one or more gallery ids"):
+        RunSpec("download", ids=ids)  # type: ignore[arg-type]
+    assert RunSpec("download", ids=(1, 2147483647)).ids == (1, 2147483647)
+
+
+def test_more_than_the_cap_of_ids_is_its_own_error() -> None:
+    with pytest.raises(TooManyIdsError, match=f"at most {MAX_RUN_IDS} ids"):
+        RunSpec("download", ids=(1,) * (MAX_RUN_IDS + 1))
+    assert len(RunSpec("download", ids=(1,) * MAX_RUN_IDS).ids or ()) == MAX_RUN_IDS
+    assert issubclass(TooManyIdsError, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("tags", "message"),
+    [
+        ((), "tags must be one or more non-empty search terms"),
+        (("",), "tags must be one or more non-empty search terms"),
+        (("a", ""), "tags must be one or more non-empty search terms"),
+        ((1,), "tags must be one or more non-empty search terms"),
+        (("tag:a\ud800",), "a search term holds bytes that are not valid UTF-8 text"),
+    ],
+    ids=["empty", "blank", "one-blank", "number", "lone-surrogate"],
+)
+def test_tags_must_be_non_empty_utf8_terms(tags: tuple[object, ...], message: str) -> None:
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        RunSpec("metadata", tags=tags)  # type: ignore[arg-type]
+    assert RunSpec("metadata", tags=("tag:a", "pages:<4")).tags == ("tag:a", "pages:<4")

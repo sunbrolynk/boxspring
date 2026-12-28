@@ -1,13 +1,13 @@
 """The FastAPI app: create_app builds it, its lifespan owns the server's shared objects.
 
-The lifespan starts in this order: logging, the instance lock and the database (unless the
-caller already holds them and passes engine), stored settings, recovery of runs a dead
-process left running, the run history prune, the shared clients, the API key check and the
-run worker. Shutdown stops the worker after its current gallery, then closes the clients.
+The caller (`python -m app.cli serve`) holds the instance lock, has opened the database and
+loaded the stored settings. The lifespan then recovers runs a dead process left running,
+prunes the run history, builds the shared clients, checks the API key and starts the run
+worker. Shutdown stops the worker before its run's next page or gallery, then closes the
+clients.
 """
 
 # Standard library
-import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
@@ -15,6 +15,7 @@ from contextlib import ExitStack, asynccontextmanager
 # Third party
 from fastapi import FastAPI
 from sqlalchemy import Engine
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 # Internal
 from app import __version__
@@ -24,52 +25,34 @@ from app.api.routes.health.router import router as health_router
 from app.api.routes.runs.router import router as runs_router
 from app.api.routes.settings.router import router as settings_router
 from app.api.routes.system.router import router as system_router
-from app.core.config import Settings, load_settings
-from app.core.instance import instance_lock
-from app.core.logging import configure_logging, log_failure
-from app.db.adopt import prepare_database
 from app.services.nhentai.client import ImageClient
 from app.services.runs.store import recover_runs
 from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
-log = logging.getLogger(__name__)
-
 API_PREFIX = "/api/v1"
+# Any port: a page on another site that rebinds its own name to 127.0.0.1 still sends that
+# name as Host, and is refused.
+ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"]
 
 
 def create_app(
     *,
-    loaded: Settings | None = None,
-    engine: Engine | None = None,
-    settings: SettingsService | None = None,
+    engine: Engine,
+    settings: SettingsService,
     client_factory: ClientFactory = default_client,
     images: ImageClient | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     start_worker: bool = True,
 ) -> FastAPI:
-    """Build the app. A caller passing engine already holds the instance lock for it.
-
-    settings, when given, is already loaded; otherwise the lifespan loads it from engine.
-    """
-    base = load_settings() if loaded is None else loaded
+    """Build the app on an open database whose instance lock the caller holds."""
 
     def start(stack: ExitStack) -> Runtime:
-        database = engine
-        if database is None:
-            configure_logging(base.debug, base.log_path)
-            stack.enter_context(instance_lock(base.database_path))
-            database = prepare_database(base.database_path)
-            stack.callback(database.dispose)
-        service = settings
-        if service is None:
-            service = SettingsService(database)
-            service.load(base)
-        recover_runs(database)
+        recover_runs(engine)
         runtime = Runtime(
-            database,
-            service,
+            engine,
+            settings,
             client_factory=client_factory,
             images=images,
             clock=clock,
@@ -84,19 +67,18 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # The server's start and end lines belong to serve, which logs this error as its end.
         stack = ExitStack()
         try:
             app.state.runtime = start(stack)
         except Exception as error:
+            app.state.start_error = error
             stack.close()
-            log_failure(log, "server start failed", error)
             raise
-        log.info("server start version=%s", __version__)
         try:
             yield
         finally:
             stack.close()
-            log.info("server stop")
 
     app = FastAPI(
         title="nhentai-archivist",
@@ -109,5 +91,7 @@ def create_app(
     errors.install(app)
     for router in (health_router, system_router, settings_router, runs_router):
         app.include_router(router, prefix=API_PREFIX)
-    app.add_middleware(Guard, access_log=base.access_log)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    # Added last, so it wraps everything, the Host refusal included.
+    app.add_middleware(Guard, access_log=settings.current.access_log)
     return app

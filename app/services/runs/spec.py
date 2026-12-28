@@ -8,8 +8,10 @@ from typing import Any, Literal
 
 # Internal
 from app.core.config import ConfigError, Settings, parse_setting
+from app.services.nhentai.validation import is_gallery_id
 
 RunKind = Literal["metadata", "download"]
+MAX_RUN_IDS = 100_000
 # Paths, the API key, debug and symlink following are never per run.
 OVERRIDABLE = (
     "library_split",
@@ -20,6 +22,10 @@ OVERRIDABLE = (
 )
 # What a run's stored options hold: enough to find its files again, never the key.
 SNAPSHOT = ("library_path", "follow_folder_symlinks", *OVERRIDABLE)
+
+
+class TooManyIdsError(ValueError):
+    """A run asked for more than MAX_RUN_IDS galleries."""
 
 
 @dataclass(frozen=True)
@@ -33,8 +39,23 @@ class RunSpec:
     overrides: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Refuse a source no run could use, wherever the spec came from; ValueError."""
         if sum(source is not None for source in (self.ids, self.id_file, self.tags)) != 1:
             raise ValueError("a run needs exactly one source: ids, id_file or tags")
+        if self.ids is not None:
+            if not (self.ids and all(is_gallery_id(gid) for gid in self.ids)):
+                raise ValueError("ids must be one or more gallery ids: positive whole numbers")
+            if len(self.ids) > MAX_RUN_IDS:
+                raise TooManyIdsError(f"a run takes at most {MAX_RUN_IDS} ids")
+        if self.tags is not None:
+            if not (self.tags and all(isinstance(tag, str) and tag for tag in self.tags)):
+                raise ValueError("tags must be one or more non-empty search terms")
+            try:
+                parse_setting("NHENTAI_TAGS", list(self.tags))
+            except ConfigError:
+                raise ValueError(
+                    "a search term holds bytes that are not valid UTF-8 text"
+                ) from None
 
     def settings(self, base: Settings) -> Settings:
         """base with the overrides applied, each checked by the setting's own parser."""

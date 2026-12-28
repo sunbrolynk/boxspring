@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 
 # Internal
-from app.services.runtime import MAX_QUEUED_RUNS, MAX_RUN_IDS
+from app.services.runs.spec import MAX_RUN_IDS
+from app.services.runtime import MAX_QUEUED_RUNS
 from tests.support import RUN_ROW, Server
 
 
@@ -178,3 +179,64 @@ def test_a_run_whose_log_is_missing_or_pruned_answers_404(server: Server) -> Non
     assert missing.json() == {"detail": f"run {run_id} has no log"}
     write_log(server, 77, b"", b"orphan file\n")
     assert server.http.get("/api/v1/runs/77/log").status_code == 404
+
+
+def test_a_log_over_1_mib_is_read_in_1_mib_pieces_through_the_route(server: Server) -> None:
+    run_id = server.add_run("succeeded")
+    cap = 1024 * 1024
+    body = b"".join(b"line %07d\n" % n for n in range(100_000))
+    assert cap < len(body) < 2 * cap
+    write_log(server, run_id, b"", body)
+    first = server.http.get(f"/api/v1/runs/{run_id}/log")
+    assert len(first.content) == cap and first.headers["x-log-offset"] == str(cap)
+    rest = server.http.get(f"/api/v1/runs/{run_id}/log?offset={cap}")
+    assert first.content + rest.content == body
+    assert rest.headers["x-log-offset"] == str(len(body))
+
+
+def add_items(server: Server, run_id: int, statuses: list[str]) -> None:
+    for n, status in enumerate(statuses):
+        server.sql(
+            "INSERT INTO app_run_item (run_id, gallery_id, position, status) VALUES (?, ?, ?, ?)",
+            run_id,
+            n + 1,
+            n,
+            status,
+        )
+
+
+COUNTS = ("saved", "skipped", "not_found", "failed")
+
+
+def counts(run: dict[str, Any]) -> tuple[int, ...]:
+    return tuple(run[key] for key in COUNTS)
+
+
+def test_a_running_run_shows_its_progress_from_its_galleries(server: Server) -> None:
+    run_id = server.add_run("running")
+    add_items(
+        server,
+        run_id,
+        ["saved", "saved", "skipped", "not_found", "failed", "started", "pending", "pending"],
+    )
+    one = server.http.get(f"/api/v1/runs/{run_id}").json()
+    [listed] = server.http.get("/api/v1/runs").json()["runs"]
+    assert counts(one) == counts(listed) == (2, 1, 1, 1)
+
+
+def test_a_finished_run_shows_its_stored_counts(server: Server) -> None:
+    run_id = server.add_run("succeeded")
+    server.sql(
+        "UPDATE app_run SET saved = 7, skipped = 6, not_found = 5, failed = 4 WHERE id = ?", run_id
+    )
+    add_items(server, run_id, ["saved"])
+    assert counts(server.http.get(f"/api/v1/runs/{run_id}").json()) == (7, 6, 5, 4)
+    assert counts(server.http.get("/api/v1/runs").json()["runs"][0]) == (7, 6, 5, 4)
+
+
+def test_a_null_override_is_refused_naming_it(server: Server) -> None:
+    body = {"kind": "download", "ids": [1], "overrides": {"download_workers": None}}
+    response = server.http.post("/api/v1/runs", json=body)
+    assert response.status_code == 422
+    assert "DOWNLOAD_WORKERS" in response.json()["detail"]
+    assert server.sql("SELECT count(*) FROM app_run") == [(0,)]

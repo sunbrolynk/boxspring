@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import Engine
 
 # Internal
-from app.core.config import Settings
+from app.core.config import ConfigError, Settings
 from app.db.adopt import prepare_database
 from app.services.runs import store
 from app.services.runs.spec import RunSpec
@@ -302,3 +302,14 @@ def test_pruning_250k_items_takes_seconds_not_minutes(engine: Engine, settings: 
     assert len(deleted) == runs - 100
     assert rows(settings.database_path, "SELECT count(*) FROM app_run_item") == [(100 * per_run,)]
     assert elapsed < 10, f"prune took {elapsed:.1f}s"
+
+
+@pytest.mark.parametrize(
+    "source",
+    ['{"ids": []}', '{"tags": [""]}', '{"ids": [0]}', '{"tags": []}', '{"ids": "1"}', "{}"],
+)
+def test_a_stored_source_no_run_could_use_is_a_config_error(source: str) -> None:
+    with pytest.raises(ConfigError, match="^stored run source"):
+        store.spec_from_row("download", source, '{"overrides": {}}')
+    spec = store.spec_from_row("download", '{"ids": [5]}', '{"overrides": {}}')
+    assert spec.ids == (5,)

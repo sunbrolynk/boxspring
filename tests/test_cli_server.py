@@ -1,6 +1,8 @@
 # Standard library
+import os
+import socket
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -12,11 +14,13 @@ import pytest
 # Internal
 from app import cli
 from app.core.config import IGNORED_KEYS, SETTING_KEYS, SecretStr
-from app.core.instance import LOCKED_MESSAGE, instance_lock
+from app.core.instance import LOCKED_MESSAGE, InstanceLockedError, instance_lock
+from app.db.adopt import prepare_database
 from app.services.nhentai.client import NhentaiClient
+from app.services.settings import SettingsService
 from tests.conftest import API_KEY, FakeClock, json_response, rows
 from tests.core.test_instance import held_elsewhere
-from tests.support import Nhentai, restored_logging
+from tests.support import Nhentai, TestClient, restored_logging, settings_for
 
 KEYED_GAP, ANONYMOUS_GAP = 60 / 45, 60 / 20
 
@@ -129,7 +133,7 @@ def test_a_download_takes_the_lock_for_the_run_and_frees_it_after(
         try:
             with instance_lock(database):
                 held.append(False)
-        except Exception:
+        except InstanceLockedError:
             held.append(True)
         return real(*args, **kwargs)
 
@@ -166,81 +170,298 @@ def test_an_unwritable_log_folder_exits_2_before_any_request(
     assert not (tmp_path / "db").exists()
 
 
+class FakeServer:
+    """Stands in for uvicorn.Server: records how it was set up and what it listened on."""
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self.started = False
+        self.listening: tuple[Any, ...] = ()
+        self.lock_held: bool | None = None
+
+    def run(self, sockets: list[socket.socket]) -> None:
+        self.listening = sockets[0].getsockname()
+        try:
+            with instance_lock(Path(os.environ["DATABASE_PATH"])):
+                self.lock_held = False
+        except InstanceLockedError:
+            self.lock_held = True
+        self.started = True
+
+
 @pytest.fixture
-def uvicorn_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, dict[str, Any]]]:
-    calls: list[tuple[Any, dict[str, Any]]] = []
-    monkeypatch.setattr("app.cli.uvicorn.run", lambda app, **kw: calls.append((app, kw)))
-    return calls
+def servers(monkeypatch: pytest.MonkeyPatch) -> list[FakeServer]:
+    built: list[FakeServer] = []
+
+    def build(config: Any) -> FakeServer:
+        built.append(FakeServer(config))
+        return built[-1]
+
+    monkeypatch.setattr("app.cli.uvicorn.Server", build)
+    return built
+
+
+def free_port(host: str) -> int:
+    family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+    with socket.create_server((host, 0), family=family) as probe:
+        return int(probe.getsockname()[1])
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.5", "::", "example.com"])
 def test_serve_refuses_a_host_beyond_this_computer_with_exit_2(
     host: str,
     monkeypatch: pytest.MonkeyPatch,
-    uvicorn_calls: list[Any],
+    servers: list[FakeServer],
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("HOST", host)
     assert cli.main(["serve"]) == 2
-    assert f"HOST={host} refused: the server has no login yet" in server_log(tmp_path)
-    assert uvicorn_calls == []
+    text = server_log(tmp_path)
+    assert f"HOST={host} refused: the server has no login yet" in text
+    assert text.count("server start version=") == 1
+    assert text.count("server start failed") == 1
+    assert servers == []
     assert not (tmp_path / "db").exists()
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
 def test_serve_runs_uvicorn_plainly_on_a_loopback_host(
-    host: str, monkeypatch: pytest.MonkeyPatch, uvicorn_calls: list[Any], tmp_path: Path
+    host: str, monkeypatch: pytest.MonkeyPatch, servers: list[FakeServer], tmp_path: Path
 ) -> None:
+    port = free_port("::1" if host == "::1" else "127.0.0.1")
     monkeypatch.setenv("HOST", host)
-    monkeypatch.setenv("PORT", "8123")
+    monkeypatch.setenv("PORT", str(port))
     assert cli.main(["serve"]) == 0
-    [(_app, options)] = uvicorn_calls
-    assert options == {
-        "host": host,
-        "port": 8123,
-        "workers": 1,
-        "log_config": None,
-        "access_log": False,
-        "proxy_headers": False,
-        "server_header": False,
-    }
+    [server] = servers
+    config = server.config
+    assert (config.workers, config.log_config, config.access_log) == (1, None, False)
+    assert (config.proxy_headers, config.server_header) == (False, False)
+    assert server.listening[1] == port
+    assert server.listening[0] == ("::1" if host == "::1" else "127.0.0.1")
     with instance_lock(tmp_path / "db" / "db.sqlite"):
         pass  # released once uvicorn returns
+    text = server_log(tmp_path)
+    assert text.count("server start version=") == 1 and text.count("server stop") == 1
 
 
 def test_serve_holds_the_lock_while_uvicorn_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, servers: list[FakeServer]
 ) -> None:
-    held: list[bool] = []
-
-    def run(_app: Any, **_options: Any) -> None:
-        try:
-            with instance_lock(tmp_path / "db" / "db.sqlite"):
-                held.append(False)
-        except Exception:
-            held.append(True)
-
-    monkeypatch.setattr("app.cli.uvicorn.run", run)
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
     assert cli.main(["serve"]) == 0
-    assert held == [True]
+    assert servers[0].lock_held is True
+
+
+def test_serve_with_the_port_taken_exits_2_before_the_app_starts(
+    monkeypatch: pytest.MonkeyPatch, servers: list[FakeServer], tmp_path: Path
+) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        monkeypatch.setenv("PORT", str(taken.getsockname()[1]))
+        assert cli.main(["serve"]) == 2
+    assert servers == []
+    assert server_log(tmp_path).count("server start failed error_type=OSError") == 1
 
 
 def test_serve_with_the_lock_held_elsewhere_exits_2(
-    tmp_path: Path, uvicorn_calls: list[Any]
+    tmp_path: Path, servers: list[FakeServer]
 ) -> None:
     with held_elsewhere(tmp_path / "db" / "db.sqlite"):
         assert cli.main(["serve"]) == 2
-    assert uvicorn_calls == []
+    assert servers == []
     assert f"server start failed error_type=InstanceLockedError error={LOCKED_MESSAGE}" in (
         server_log(tmp_path)
     )
 
 
-def test_serve_with_a_bad_stored_setting_exits_2(tmp_path: Path, uvicorn_calls: list[Any]) -> None:
+def test_serve_with_a_bad_stored_setting_exits_2(
+    tmp_path: Path, servers: list[FakeServer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
     assert cli.main(["serve"]) == 0
     with closing(sqlite3.connect(tmp_path / "db" / "db.sqlite")) as connection, connection:
         connection.execute("UPDATE app_setting SET value = '0' WHERE key = 'DOWNLOAD_WORKERS'")
     assert cli.main(["serve"]) == 2
-    assert len(uvicorn_calls) == 1
+    assert len(servers) == 1
     text = server_log(tmp_path)
-    assert "settings invalid" in text and "DOWNLOAD_WORKERS" in text
+    assert "server start failed error_type=ConfigError error=DOWNLOAD_WORKERS" in text
+
+
+SENTINEL = "sentinel-term-4e2b"
+
+
+@pytest.mark.parametrize("term", ["", f"{SENTINEL}\udcff"], ids=["empty", "not-utf8"])
+def test_a_search_term_no_run_could_use_exits_2_without_echoing_it(
+    api: Nhentai, capsys: pytest.CaptureFixture[str], term: str
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["metadata", "--tags", "tag:a", term])
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert "argument --tags:" in err
+    assert SENTINEL not in err
+    assert api.requests == []
+
+
+Setup = Callable[[Path, pytest.MonkeyPatch], object]
+
+
+def corrupt_database(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
+    (root / "db").mkdir(exist_ok=True)
+    (root / "db" / "db.sqlite").write_bytes(b"not a database " * 100)
+
+
+def bad_stored_setting(root: Path, _monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = prepare_database(root / "db" / "db.sqlite")
+    try:
+        SettingsService(engine, env={}).load(settings_for(root))
+    finally:
+        engine.dispose()
+    with closing(sqlite3.connect(root / "db" / "db.sqlite")) as connection, connection:
+        connection.execute("UPDATE app_setting SET value = 'null' WHERE key = 'DOWNLOAD_WORKERS'")
+
+
+def unwritable_log_folder(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (root / "file").write_text("in the way", encoding="utf-8")
+    monkeypatch.setenv("LOG_PATH", str(root / "file" / "log"))
+
+
+def invalid_settings(_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DOWNLOAD_WORKERS", "0")
+
+
+def raising(error: BaseException) -> Setup:
+    def setup(_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        def prepare(_path: Path) -> None:
+            raise error
+
+        monkeypatch.setattr("app.cli.prepare_database", prepare)
+
+    return setup
+
+
+CLI_SETUPS: list[tuple[str, Setup, int, str]] = [
+    ("corrupt-db", corrupt_database, 2, "failed"),
+    ("stored-setting", bad_stored_setting, 2, "failed"),
+    ("log-folder", unwritable_log_folder, 2, "failed"),
+    ("settings", invalid_settings, 2, "failed"),
+    ("ctrl-c", raising(KeyboardInterrupt()), 130, "cancelled"),
+    ("unexpected", raising(RuntimeError("bug")), 3, "crashed"),
+]
+
+
+@pytest.mark.parametrize("kind", ["metadata", "download"])
+@pytest.mark.parametrize(
+    ("setup", "code", "word"), [c[1:] for c in CLI_SETUPS], ids=[c[0] for c in CLI_SETUPS]
+)
+def test_a_run_that_fails_in_setup_logs_one_start_and_one_done_line(
+    api: Nhentai,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    setup: Setup,
+    code: int,
+    word: str,
+) -> None:
+    setup(tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert cli.main([kind, "--ids", "300000"]) == code
+    err = capsys.readouterr().err
+    assert err.count(f"{kind} run start") == 1
+    assert err.count(f"{kind} run done") == 1
+    assert f"outcome={word}" in err
+    assert api.requests == []
+
+
+def test_a_download_refused_by_the_lock_logs_one_start_and_one_done_line(
+    api: Nhentai, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with held_elsewhere(tmp_path / "db" / "db.sqlite"):
+        assert cli.main(["download", "--ids", "300000"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("download run start") == 1 and err.count("download run done") == 1
+
+
+class LifespanServer(FakeServer):
+    """Runs the app's lifespan as uvicorn would, exiting as uvicorn does when it fails."""
+
+    def run(self, sockets: list[socket.socket]) -> None:
+        try:
+            with TestClient(self.config.app, base_url="http://127.0.0.1"):
+                self.started = True
+        except Exception:
+            raise SystemExit(3) from None
+
+
+def lifespan_fails(_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(_engine: object) -> None:
+        raise RuntimeError("lifespan broke")
+
+    monkeypatch.setattr("app.main.recover_runs", broken)
+    monkeypatch.setattr("app.cli.uvicorn.Server", LifespanServer)
+
+
+def host_refused(_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOST", "0.0.0.0")
+
+
+SERVE_SETUPS: list[tuple[str, Setup, int, str]] = [
+    ("host", host_refused, 2, "ConfigError"),
+    ("settings", invalid_settings, 2, "ConfigError"),
+    ("log-folder", unwritable_log_folder, 2, "PermissionError|NotADirectoryError|FileExistsError"),
+    ("corrupt-db", corrupt_database, 2, "DatabaseError"),
+    ("stored-setting", bad_stored_setting, 2, "ConfigError"),
+    ("lifespan", lifespan_fails, 3, "RuntimeError error=lifespan broke"),
+]
+
+
+@pytest.mark.parametrize(
+    ("setup", "code", "error"), [c[1:] for c in SERVE_SETUPS], ids=[c[0] for c in SERVE_SETUPS]
+)
+def test_a_server_that_fails_to_start_logs_one_start_and_one_failure(
+    servers: list[FakeServer],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    setup: Setup,
+    code: int,
+    error: str,
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
+    setup(tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert cli.main(["serve"]) == code
+    err = capsys.readouterr().err
+    assert err.count("server start version=") == 1
+    assert err.count("server start failed") == 1
+    assert "server stop" not in err and "run worker start" not in err
+    [failure] = [line for line in err.splitlines() if "server start failed" in line]
+    assert any(part in failure for part in error.split("|"))
+
+
+def test_a_server_refused_by_the_lock_or_a_taken_port_logs_one_start_and_one_failure(
+    servers: list[FakeServer],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with held_elsewhere(tmp_path / "db" / "db.sqlite"):
+        assert cli.main(["serve"]) == 2
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        monkeypatch.setenv("PORT", str(taken.getsockname()[1]))
+        assert cli.main(["serve"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("server start version=") == 2
+    assert err.count("server start failed") == 2
+    assert "server stop" not in err and "run worker start" not in err
+    assert servers == []
+
+
+def test_a_server_that_stops_normally_logs_one_start_and_one_stop(
+    servers: list[FakeServer], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
+    assert cli.main(["serve"]) == 0
+    err = capsys.readouterr().err
+    assert err.count("server start version=") == 1 and err.count("server stop") == 1
+    assert "server start failed" not in err

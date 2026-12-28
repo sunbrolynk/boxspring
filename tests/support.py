@@ -63,6 +63,8 @@ class Nhentai:
         }
         self.user: Callable[[], httpx.Response] = lambda: json_response({"id": 1})
         self.search: list[int] = []
+        # Called with each request's path before it is answered, for tests that act mid-run.
+        self.on_request: Callable[[str], None] = lambda _path: None
         self.requests: list[httpx.Request] = []
         self._lock = threading.Lock()
 
@@ -70,6 +72,7 @@ class Nhentai:
         with self._lock:
             self.requests.append(request)
         path = request.url.path.removeprefix("/api/v2/")
+        self.on_request(path)
         if path == "cdn":
             return json_response({"image_servers": CDN_SERVERS})
         if path == "user":
@@ -167,7 +170,6 @@ def serve(
     factory = client_factory(api, clock)
     images = ImageClient(5, transport=httpx.MockTransport(cdn), clock=clock)
     app = create_app(
-        loaded=loaded,
         engine=engine,
         settings=service,
         client_factory=factory,
@@ -177,7 +179,8 @@ def serve(
         start_worker=False,
     )
     try:
-        with TestClient(app) as http:
+        # The app answers only to this computer's own names.
+        with TestClient(app, base_url="http://127.0.0.1") as http:
             yield Server(
                 app,
                 http,

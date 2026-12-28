@@ -6,24 +6,17 @@ from contextlib import closing
 from pathlib import Path
 
 # Third party
-import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
 
 # Internal
 from app import __version__
 from app.api.middleware import MAX_BODY_BYTES
-from app.core.instance import InstanceLockedError, instance_lock
 from app.db.adopt import prepare_database
-from app.main import create_app
-from app.services.nhentai.client import ImageClient
-from tests.conftest import FakeCdn, FakeClock, rows
+from tests.conftest import FakeClock, rows
 from tests.support import (
     RUN_ROW,
-    Nhentai,
     Server,
-    TestClient,
-    client_factory,
     restored_logging,
     serve,
     settings_for,
@@ -74,7 +67,7 @@ def test_a_declared_body_over_the_cap_is_refused_before_it_is_read(server: Serve
     unreadable = server.http.patch(
         "/api/v1/settings", content=b"{}", headers={"content-length": "abc"}
     )
-    assert unreadable.status_code in (400, 413)
+    assert unreadable.status_code == 413
 
 
 def test_a_chunked_body_over_the_cap_is_refused_by_the_bytes_that_arrive(server: Server) -> None:
@@ -163,50 +156,6 @@ def test_system_shows_version_log_folder_uptime_and_key_state_only(server: Serve
         "uptime_seconds": 42,
         "nhentai_key_state": "none",
     }
-
-
-def test_without_an_engine_the_app_takes_the_lock_logs_and_releases_on_stop(
-    tmp_path: Path, clock: FakeClock
-) -> None:
-    loaded = settings_for(tmp_path)
-    api, cdn = Nhentai(), FakeCdn()
-    app = create_app(
-        loaded=loaded,
-        client_factory=client_factory(api, clock),
-        images=ImageClient(1, transport=httpx.MockTransport(cdn), clock=clock),
-        clock=clock,
-        sleep=clock.sleep,
-        start_worker=False,
-    )
-    with restored_logging():
-        with TestClient(app):
-            with pytest.raises(InstanceLockedError), instance_lock(loaded.database_path):
-                pass
-            assert rows(loaded.database_path, "SELECT count(*) FROM app_setting")[0][0] > 0
-        with instance_lock(loaded.database_path):
-            pass
-    text = (tmp_path / "log" / "server.log").read_text(encoding="utf-8")
-    assert text.count(f"server start version={__version__}") == 1
-    assert text.count("server stop") == 1
-    assert api.requests == []
-
-
-def test_a_held_lock_fails_the_start_with_one_failure_line(
-    tmp_path: Path, clock: FakeClock
-) -> None:
-    loaded = settings_for(tmp_path)
-    app = create_app(
-        loaded=loaded,
-        client_factory=client_factory(Nhentai(), clock),
-        images=ImageClient(1, transport=httpx.MockTransport(FakeCdn()), clock=clock),
-        start_worker=False,
-    )
-    with restored_logging(), instance_lock(loaded.database_path):
-        with pytest.raises(InstanceLockedError), TestClient(app):
-            pass
-    text = (tmp_path / "log" / "server.log").read_text(encoding="utf-8")
-    assert text.count("server start failed error_type=InstanceLockedError") == 1
-    assert "server start version" not in text
 
 
 def test_the_start_recovers_runs_a_dead_process_left_running_and_prunes(

@@ -7,6 +7,7 @@ import pytest
 
 # Internal
 from app.services.nhentai.client import KeyState
+from app.services.settings import STORED_KEYS
 from tests.conftest import FakeClock, json_response
 from tests.support import Server, restored_logging, serve
 
@@ -186,3 +187,11 @@ def test_the_key_never_reaches_a_settings_answer_or_the_log(
     assert all(SENTINEL not in text for text in answers)
     assert SENTINEL not in repr(server.runtime.settings.public())
     assert SENTINEL not in caplog.text
+
+
+@pytest.mark.parametrize("key", STORED_KEYS)
+def test_patch_null_is_refused_naming_the_key(server: Server, key: str) -> None:
+    response = server.http.patch("/api/v1/settings", json={key: None})
+    assert response.status_code == 422
+    assert key in response.json()["detail"]
+    assert server.sql(f"SELECT value FROM app_setting WHERE key = '{key}'") != [("null",)]

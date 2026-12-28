@@ -2,7 +2,7 @@
 
 Rust's keys and defaults carry over; DATABASE_PATH, NHENTAI_API_KEY, LOG_PATH, HOST, PORT,
 ACCESS_LOG, FOLLOW_FOLDER_SYMLINKS and the HISTORY_KEEP_* keys are new, and LIBRARY_PATH, required in
-Rust, defaults to ./hentai/.
+Rust, defaults to ./hentai/. An unset NHENTAI_TAGS is an empty list.
 """
 
 # Standard library
@@ -71,7 +71,7 @@ class Settings:
     filename_title_type: TitleType
     library_path: Path
     library_split: int
-    nhentai_tags: tuple[str, ...] | None
+    nhentai_tags: tuple[str, ...]
     sleep_interval: int
     nhentai_api_key: SecretStr | None
     database_path: Path
@@ -186,7 +186,7 @@ _DEFAULTS: dict[str, object] = {
     "FILENAME_TITLE_TYPE": "English",
     "LIBRARY_PATH": "./hentai/",
     "LIBRARY_SPLIT": 0,
-    "NHENTAI_TAGS": None,
+    "NHENTAI_TAGS": [],
     "SLEEP_INTERVAL": 50000,
     "NHENTAI_API_KEY": "",
     "DATABASE_PATH": "./db/db.sqlite",
@@ -201,10 +201,16 @@ _DEFAULTS: dict[str, object] = {
 
 
 def parse_setting(key: str, value: object) -> Any:
-    """The typed value of one setting, by the same rules wherever it came from; None stays None."""
+    """The typed value of one setting, by the same rules wherever it came from.
+
+    None is refused for every key: no setting has a null value, so a null sent to the API,
+    stored in the database or given as a run override fails here.
+    """
     if key not in _PARSERS:
         raise ConfigError(f"{key} is not a setting")
-    return None if value is None else _PARSERS[key](key, value)
+    if value is None:
+        raise ConfigError(f"{key} cannot be empty (null)")
+    return _PARSERS[key](key, value)
 
 
 def _env_value(key: str, raw: str) -> object:

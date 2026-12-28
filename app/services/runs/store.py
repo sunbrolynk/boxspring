@@ -14,13 +14,12 @@ from pathlib import Path
 from typing import Any, cast
 
 # Third party
-from sqlalchemy import Engine, Row, delete, func, insert, select, update
+from sqlalchemy import Connection, Engine, Row, delete, func, insert, select, update
 
 # Internal
 from app.core.config import ConfigError, Settings, parse_setting
 from app.core.files import remove_regular
 from app.core.logging import log_failure
-from app.core.text import encodes_as_utf8
 from app.db.app_models import AppRun, AppRunItem, utc_now
 from app.db.session import write
 from app.services.library.paths import split_folder
@@ -32,6 +31,8 @@ log = logging.getLogger(__name__)
 
 # The loop's outcome words to app_run_item.status.
 ITEM_STATUS = {"saved": "saved", "skipped": "skipped", "not found": "not_found"}
+# The item statuses app_run keeps a count of, named as its columns.
+COUNTED = ("saved", "skipped", "not_found", "failed")
 FINISHED = ("succeeded", "failed", "cancelled", "interrupted")
 
 
@@ -139,15 +140,14 @@ def spec_from_row(kind: str, source_json: str, options_json: str) -> RunSpec:
         raise ConfigError("stored run options are unusable")
     run_kind = cast(RunKind, kind)
     ids, tags = source.get("ids"), source.get("tags")
-    if isinstance(ids, list) and all(is_gallery_id(gid) for gid in ids):
-        return RunSpec(run_kind, ids=tuple(ids), overrides=overrides)
-    if (
-        isinstance(tags, list)
-        and tags
-        and all(isinstance(tag, str) and encodes_as_utf8(tag) for tag in tags)
-    ):
-        return RunSpec(run_kind, tags=tuple(tags), overrides=overrides)
-    raise ConfigError("stored run source has no usable ids or tags")
+    try:
+        if isinstance(ids, list):
+            return RunSpec(run_kind, ids=tuple(ids), overrides=overrides)
+        if isinstance(tags, list):
+            return RunSpec(run_kind, tags=tuple(tags), overrides=overrides)
+    except ValueError as error:
+        raise ConfigError(f"stored run source is unusable: {error}") from None
+    raise ConfigError("stored run source has no ids or tags")
 
 
 def claim_next(engine: Engine) -> tuple[int, str, str, str] | None:
@@ -187,8 +187,26 @@ def cancel_queued(engine: Engine, run_id: int) -> bool:
     return bool(changed)
 
 
-def _public(row: Row[Any]) -> dict[str, Any]:
+def _status_counts(connection: Connection, run_id: int) -> dict[str, int]:
+    """How many of the run's galleries are in each status."""
+    return {
+        status: count
+        for status, count in connection.execute(
+            select(AppRunItem.status, func.count())
+            .where(AppRunItem.run_id == run_id)
+            .group_by(AppRunItem.status)
+        )
+    }
+
+
+def _public(connection: Connection, row: Row[Any]) -> dict[str, Any]:
+    """The run as the API shows it; a running run's counts come from its galleries so far."""
     options = _json(row.options_json)
+    counts = (
+        _status_counts(connection, row.id)
+        if row.status == "running"
+        else {status: getattr(row, status) for status in COUNTED}
+    )
     return {
         "id": row.id,
         "kind": row.kind,
@@ -197,10 +215,7 @@ def _public(row: Row[Any]) -> dict[str, Any]:
         "source": _json(row.source_json),
         "options": options.get("effective") if isinstance(options, dict) else None,
         "ids_total": row.ids_total,
-        "saved": row.saved,
-        "skipped": row.skipped,
-        "not_found": row.not_found,
-        "failed": row.failed,
+        **{status: counts.get(status, 0) for status in COUNTED},
         "truncated": bool(row.truncated),
         "queued_at": row.queued_at,
         "started_at": row.started_at,
@@ -212,7 +227,7 @@ def _public(row: Row[Any]) -> dict[str, Any]:
 def get_run(engine: Engine, run_id: int) -> dict[str, Any] | None:
     with engine.connect() as connection:
         row = connection.execute(select(AppRun).where(AppRun.id == run_id)).first()
-    return None if row is None else _public(row)
+        return None if row is None else _public(connection, row)
 
 
 def list_runs(engine: Engine, limit: int, before: int | None) -> list[dict[str, Any]]:
@@ -221,7 +236,34 @@ def list_runs(engine: Engine, limit: int, before: int | None) -> list[dict[str, 
     if before is not None:
         query = query.where(AppRun.id < before)
     with engine.connect() as connection:
-        return [_public(row) for row in connection.execute(query)]
+        return [_public(connection, row) for row in connection.execute(query).all()]
+
+
+def requeue_unstarted(engine: Engine, run_id: int) -> bool:
+    """Put a run back in the queue when none of its galleries began; False when one did."""
+    with write(engine) as connection:
+        if any(
+            count
+            for status, count in _status_counts(connection, run_id).items()
+            if status != "pending"
+        ):
+            return False
+        connection.execute(delete(AppRunItem).where(AppRunItem.run_id == run_id))
+        connection.execute(
+            update(AppRun)
+            .where(AppRun.id == run_id)
+            .values(
+                status="queued",
+                started_at=None,
+                finished_at=None,
+                error=None,
+                ids_total=0,
+                truncated=False,
+                **dict.fromkeys(COUNTED, 0),
+            )
+        )
+    log.info("run put back in the queue run_id=%d", run_id)
+    return True
 
 
 def _temp_folder(options_json: str, gallery_id: int) -> Path:
@@ -291,13 +333,7 @@ def recover_runs(engine: Engine) -> list[int]:
             .values(status="interrupted", finished_at=now)
         )
         for run_id in ids:
-            counts = dict(
-                connection.execute(
-                    select(AppRunItem.status, func.count())
-                    .where(AppRunItem.run_id == run_id)
-                    .group_by(AppRunItem.status)
-                ).all()
-            )
+            counts = _status_counts(connection, run_id)
             connection.execute(
                 update(AppRun)
                 .where(AppRun.id == run_id)
@@ -305,10 +341,7 @@ def recover_runs(engine: Engine) -> list[int]:
                     status="interrupted",
                     finished_at=now,
                     error="the app stopped during this run",
-                    saved=counts.get("saved", 0),
-                    skipped=counts.get("skipped", 0),
-                    not_found=counts.get("not_found", 0),
-                    failed=counts.get("failed", 0),
+                    **{status: counts.get(status, 0) for status in COUNTED},
                 )
             )
     for run_id in ids:

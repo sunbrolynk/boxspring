@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 
 # Internal
-from app.core.config import IGNORED_KEYS, ConfigError, SecretStr, load_settings
+from app.core.config import (
+    IGNORED_KEYS,
+    SETTING_KEYS,
+    ConfigError,
+    SecretStr,
+    load_settings,
+    parse_setting,
+)
 from tests.conftest import API_KEY
 
 
@@ -33,7 +40,7 @@ def test_defaults_match_the_rust_config_when_nothing_is_set(
     assert settings.download_workers == 5
     assert settings.filename_title_type == "English"
     assert settings.library_split == 0
-    assert settings.nhentai_tags is None
+    assert settings.nhentai_tags == ()
     assert settings.sleep_interval == 50000
     assert settings.nhentai_api_key is None
     assert settings.library_path == tmp_path / "hentai"
@@ -329,3 +336,15 @@ def test_counts_from_0_up_to_the_largest_toml_integer_are_accepted(
 ) -> None:
     write(config_file, f"LIBRARY_SPLIT = {value}\n")
     assert load_settings({}, config_file).library_split == value
+
+
+@pytest.mark.parametrize("key", SETTING_KEYS)
+def test_null_is_refused_for_every_setting(key: str) -> None:
+    with pytest.raises(ConfigError, match=f"^{key} cannot be empty \\(null\\)$"):
+        parse_setting(key, None)
+
+
+def test_an_unknown_setting_is_refused_before_its_value_is_looked_at() -> None:
+    with pytest.raises(ConfigError, match="^NOPE is not a setting$"):
+        parse_setting("NOPE", None)
+    assert parse_setting("DOWNLOAD_WORKERS", 3) == 3

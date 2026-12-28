@@ -147,7 +147,7 @@ def test_the_api_key_is_stored_but_never_logged_or_shown(
     service.set_api_key(SENTINEL + "-2")
     service.set_api_key(None)
     assert service.public()["nhentai_api_key_set"] is False
-    assert stored(tmp_path)["NHENTAI_API_KEY"] is None
+    assert stored(tmp_path)["NHENTAI_API_KEY"] == ""
     assert SENTINEL not in caplog.text
     assert "settings changed keys=NHENTAI_API_KEY" in caplog.text
 
@@ -185,3 +185,36 @@ def test_a_snapshot_taken_before_an_update_does_not_change(engine: Engine, tmp_p
     service.update({"DOWNLOAD_WORKERS": 2})
     assert snapshot.download_workers == 5
     assert service.current.download_workers == 2
+
+
+def test_setting_the_api_key_makes_the_database_owner_only_again(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service = SettingsService(engine, env={})
+    service.load(settings_for(tmp_path))
+    database = tmp_path / "db" / "db.sqlite"
+    database.chmod(0o644)
+    service.update({"DOWNLOAD_WORKERS": 2})
+    assert database.stat().st_mode & 0o777 == 0o644  # an ordinary change leaves it alone
+    service.set_api_key(SENTINEL)
+    assert database.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("key", STORED_KEYS)
+def test_a_stored_null_is_a_config_error_naming_the_key(
+    engine: Engine, tmp_path: Path, key: str
+) -> None:
+    SettingsService(engine, env={}).load(settings_for(tmp_path))
+    set_row(tmp_path, key, "null")
+    with pytest.raises(ConfigError, match=f"^{key} cannot be empty"):
+        SettingsService(engine, env={}).load(settings_for(tmp_path))
+
+
+def test_a_cleared_api_key_is_stored_as_an_empty_string_and_loads_again(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service = SettingsService(engine, env={})
+    service.load(settings_for(tmp_path, NHENTAI_API_KEY=SENTINEL))
+    service.set_api_key(None)
+    assert stored(tmp_path)["NHENTAI_API_KEY"] == ""
+    assert SettingsService(engine, env={}).load(settings_for(tmp_path)).nhentai_api_key is None

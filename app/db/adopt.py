@@ -7,7 +7,9 @@ would hide the drift from every later migration.
 
 # Standard library
 import logging
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from pathlib import Path
 from typing import Literal
@@ -125,4 +127,29 @@ def prepare_database(path: Path) -> Engine:
         log_failure(log, "database prepare failed", error, path=path, state=state)
         raise DatabaseError(f"{path} could not be prepared: {error}") from error
     log.info("database prepare done path=%s state=%s", path, state)
+    protect_database(path)
     return engine
+
+
+def protect_database(path: Path) -> None:
+    """Make the database and its -wal and -shm files owner-only.
+
+    The database holds the nhentai API key; SQLite gives -wal and -shm the database file's
+    permissions. Permissions are only ever narrowed, and a file that cannot be changed is a
+    warning, not a failure. POSIX only: Windows has no mode bits, and its files inherit the
+    folder's access list.
+    """
+    if os.name != "posix":
+        return
+    for file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            mode = stat.S_IMODE(file.stat().st_mode)
+            if mode & 0o077:
+                os.chmod(file, mode & 0o600)
+                log.info("database file made owner-only path=%s", file)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            log_failure(
+                log, "database file not made owner-only", error, level=logging.WARNING, path=file
+            )

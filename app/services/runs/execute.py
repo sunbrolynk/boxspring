@@ -55,6 +55,8 @@ class RunOutcome(enum.Enum):
     CRASHED = ("crashed", "failed", 3)
     # 128 + SIGINT, what a shell reports for a command stopped with Ctrl+C.
     CANCELLED = ("cancelled", "cancelled", 130)
+    # The process is shutting down: the run is not the user's choice to stop, and resumable.
+    INTERRUPTED = ("interrupted", "interrupted", 130)
 
     @property
     def word(self) -> str:
@@ -239,33 +241,47 @@ def execute(
     run_id: int | None = None,
     pause: Pause | None = None,
     stop: threading.Event | None = None,
+    shutdown: threading.Event | None = None,
     tools: Tools | None = None,
+    announce: bool = True,
 ) -> RunResult:
     """Run spec with settings, already the run's snapshot, and return how it went.
 
     With run_id the run's row and its galleries are kept up to date in app_run. pause is
-    shared by every download of the process when given, else one is made for this run;
-    stop, when set, ends the run before its next gallery.
+    shared by every download of the process when given, else one is made for this run.
+    stop, when set, ends the run before its next page or gallery: cancelled, or interrupted
+    when shutdown is set too. announce=False is for a caller that already logged the start.
     """
     kind = spec.kind
     result = RunResult()
-    log.info("%s run start", kind)
+    if announce:
+        log_run_start(kind)
     try:
         if run_id is not None:
             store.begin_run(engine, run_id, spec, settings)
         _loop(spec, settings, client, engine, result, run_id, pause, stop, tools or Tools())
     except (KeyboardInterrupt, RunCancelledError) as error:
         _stopped(kind, error)
-        result.outcome, result.error = RunOutcome.CANCELLED, str(error)
+        closing = shutdown is not None and shutdown.is_set()
+        result.outcome = RunOutcome.INTERRUPTED if closing else RunOutcome.CANCELLED
+        result.error = str(error)
     except Exception as error:
-        log.exception("%s run stopped unexpectedly error_type=%s", kind, type(error).__name__)
-        result.outcome = RunOutcome.CRASHED
-        result.error = f"unexpected {type(error).__name__}; the log holds the traceback"
+        result.outcome, result.error = RunOutcome.CRASHED, crashed(kind, error)
     if run_id is not None:
         try:
             store.finish_run(engine, run_id, result.outcome.status, result.counts, result.error)
         except SQLAlchemyError as error:
             log_failure(log, "run record not updated", error, run_id=run_id)
+    log_run_done(kind, result)
+    return result
+
+
+def log_run_start(kind: str) -> None:
+    log.info("%s run start", kind)
+
+
+def log_run_done(kind: str, result: RunResult) -> None:
+    """The run's one end line, whichever way it ended."""
     log.info(
         "%s run done ids=%d truncated=%s %s outcome=%s",
         kind,
@@ -274,4 +290,9 @@ def execute(
         dict(result.counts),
         result.outcome.word,
     )
-    return result
+
+
+def crashed(kind: str, error: BaseException) -> str:
+    """Log an unexpected error with its traceback; returns the text the run record keeps."""
+    log.exception("%s run stopped unexpectedly error_type=%s", kind, type(error).__name__)
+    return f"unexpected {type(error).__name__}; the log holds the traceback"

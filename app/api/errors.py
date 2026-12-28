@@ -1,8 +1,5 @@
 """Domain errors to HTTP answers, in one place; no answer ever echoes what was sent."""
 
-# Standard library
-import math
-
 # Third party
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -10,8 +7,8 @@ from fastapi.responses import JSONResponse
 
 # Internal
 from app.core.config import ConfigError
-from app.services.nhentai.client import PacingWaitError
-from app.services.runtime import NotFoundError, QueueFullError, RunStateError, TooManyIdsError
+from app.services.runs.spec import TooManyIdsError
+from app.services.runtime import NotFoundError, QueueFullError, RunStateError
 from app.services.settings import SettingLockedError
 
 STATUSES: dict[type[Exception], int] = {
@@ -39,17 +36,7 @@ def _domain_error(_request: Request, error: Exception) -> JSONResponse:
     return JSONResponse({"detail": str(error)}, status_code=status)
 
 
-def _pacing_wait(_request: Request, error: Exception) -> JSONResponse:
-    retry_after = error.retry_after if isinstance(error, PacingWaitError) else 60.0
-    return JSONResponse(
-        {"detail": "nhentai's rate limit is busy; try again later"},
-        status_code=503,
-        headers={"Retry-After": str(math.ceil(retry_after))},
-    )
-
-
 def install(app: FastAPI) -> None:
     app.add_exception_handler(RequestValidationError, _validation_error)
     for kind in STATUSES:
         app.add_exception_handler(kind, _domain_error)
-    app.add_exception_handler(PacingWaitError, _pacing_wait)

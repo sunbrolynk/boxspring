@@ -17,20 +17,17 @@ from sqlalchemy.exc import SQLAlchemyError
 from app import __version__
 from app.core.config import MAX_WORKERS, ConfigError, SecretStr
 from app.core.logging import log_failure
-from app.core.text import encodes_as_utf8
 from app.services.library.pages import Pause
 from app.services.nhentai.client import ImageClient, KeyState, NhentaiClient, Pacer
-from app.services.nhentai.validation import is_gallery_id
 from app.services.runs import store
 from app.services.runs.logs import read_run_log
-from app.services.runs.spec import RunKind, RunSpec
+from app.services.runs.spec import RunKind, RunSpec, TooManyIdsError
 from app.services.runs.worker import Worker
 from app.services.settings import SettingsService
 
 log = logging.getLogger(__name__)
 
 MAX_QUEUED_RUNS = 1000
-MAX_RUN_IDS = 100_000
 KEY_CHECK_WAIT_SECONDS = 10.0
 WORKER_STOP_SECONDS = 30.0
 
@@ -43,10 +40,6 @@ class NotFoundError(Exception):
 
 class QueueFullError(Exception):
     """MAX_QUEUED_RUNS are already waiting."""
-
-
-class TooManyIdsError(Exception):
-    """A run asked for more than MAX_RUN_IDS galleries."""
 
 
 class RunStateError(Exception):
@@ -163,12 +156,6 @@ class Runtime:
         overrides: Mapping[str, object],
     ) -> dict[str, Any]:
         """Queue a run from the API and wake the worker; returns the run as the API shows it."""
-        if ids is not None and len(ids) > MAX_RUN_IDS:
-            raise TooManyIdsError(f"a run takes at most {MAX_RUN_IDS} ids")
-        if ids is not None and not (ids and all(is_gallery_id(gid) for gid in ids)):
-            raise ConfigError("ids must be one or more gallery ids: positive whole numbers")
-        if tags is not None and not (tags and all(tag and encodes_as_utf8(tag) for tag in tags)):
-            raise ConfigError("tags must be one or more non-empty UTF-8 search terms")
         try:
             spec = RunSpec(
                 kind,
@@ -176,6 +163,8 @@ class Runtime:
                 tags=None if tags is None else tuple(tags),
                 overrides=dict(overrides),
             )
+        except TooManyIdsError:
+            raise
         except ValueError as error:
             raise ConfigError(str(error)) from None
         effective = spec.settings(self.settings.current)

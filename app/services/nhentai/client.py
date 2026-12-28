@@ -354,18 +354,13 @@ class NhentaiClient:
         endpoint: Endpoint,
         path: str,
         params: Mapping[str, str | int] | None = None,
-        *,
-        max_wait: float | None = None,
     ) -> Any | None:
-        """GET path and return its parsed JSON, or None on 404.
-
-        max_wait bounds each wait for a request slot, for callers that must answer quickly.
-        """
+        """GET path and return its parsed JSON, or None on 404."""
         rate_limited = 0
         failures = 0
         while True:
             try:
-                response, body = self._send(endpoint, path, params, max_wait)
+                response, body = self._send(endpoint, path, params)
             except httpx.DecodingError:
                 # from None keeps the httpx error and its request headers out of printed tracebacks.
                 raise ApiResponseError(f"{path}: response body could not be decoded") from None

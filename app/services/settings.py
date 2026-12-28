@@ -31,6 +31,7 @@ from app.core.config import (
     parse_setting,
 )
 from app.core.logging import log_failure
+from app.db.adopt import protect_database
 from app.db.app_models import AppSetting, utc_now
 from app.db.session import write
 
@@ -48,6 +49,9 @@ class SettingLockedError(Exception):
 
 def _stored_form(value: object) -> object:
     """A parsed value as JSON that parse_setting turns back into the same value."""
+    if value is None:
+        # Only the API key is ever None; its unset form is an empty string, never null.
+        return ""
     if isinstance(value, SecretStr):
         return value.get_secret_value()
     if isinstance(value, Path):
@@ -113,7 +117,9 @@ class SettingsService:
             )
         self._sources = {key: "env" if key in env_keys else "stored" for key in STORED_KEYS}
         self._settings = replace(loaded, **values)
-        log.info("settings load done stored=%d env=%d", len(STORED_KEYS), len(env_keys))
+        log.info(
+            "settings load done stored=%d env=%d", len(STORED_KEYS) - len(env_keys), len(env_keys)
+        )
         return self._settings
 
     def _seed_and_read(self, loaded: Settings, env_keys: list[str]) -> dict[str, str]:
@@ -152,22 +158,26 @@ class SettingsService:
         Raises SettingLockedError for a key set in the environment and ConfigError naming
         the key for anything else wrong; nothing is stored unless every change is good.
         """
-        return self._change(
-            changes, lambda key, value: self._check(key, value, allow_api_key=False)
-        )
+        return self._change(changes, allow_api_key=False)
 
     def set_api_key(self, value: str | None) -> Settings:
-        """Store the nhentai API key, or clear it with None; never logged."""
-        return self._change(
-            {API_KEY: value or ""}, lambda key, raw: self._check(key, raw, allow_api_key=True)
-        )
+        """Store the nhentai API key, or clear it with None; never logged.
 
-    def _change(self, changes: Mapping[str, object], check: Any) -> Settings:
+        The database file is made owner-only again, since it now holds the key.
+        """
+        settings = self._change({API_KEY: value or ""}, allow_api_key=True)
+        protect_database(settings.database_path)
+        return settings
+
+    def _change(self, changes: Mapping[str, object], *, allow_api_key: bool) -> Settings:
         names = ",".join(sorted(changes))
         log.info("settings update start keys=%s", names)
         try:
             with self._lock:
-                parsed = {key: check(key, value) for key, value in changes.items()}
+                parsed = {
+                    key: self._check(key, value, allow_api_key=allow_api_key)
+                    for key, value in changes.items()
+                }
                 now = utc_now()
                 rows = [
                     {"key": key, "value": json.dumps(_stored_form(value)), "updated_at": now}

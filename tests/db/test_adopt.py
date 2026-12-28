@@ -1,10 +1,13 @@
 # Standard library
 import logging
+import os
 import shutil
 import sqlite3
+import stat
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 # Third party
@@ -14,7 +17,7 @@ from alembic.config import Config
 from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
-from app.db import rust_schema
+from app.db import adopt, rust_schema
 from app.db.adopt import (
     BASELINE_REVISION,
     MIGRATIONS_DIR,
@@ -22,6 +25,7 @@ from app.db.adopt import (
     _alembic_config,
     inspect_database,
     prepare_database,
+    protect_database,
 )
 from app.db.rust_schema import SQLX_CHECKSUM, TABLE_NAMES
 from app.db.session import make_engine
@@ -340,3 +344,84 @@ def test_a_failed_migration_is_logged_with_its_path_and_state(
         f"database prepare failed path={path} state=rust error_type=RuntimeError "
         "error=migration broke"
     )
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def database_files(tmp_path: Path, start_mode: int) -> list[Path]:
+    files = [tmp_path / name for name in ("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")]
+    for file in files:
+        file.write_bytes(b"")
+        file.chmod(start_mode)
+    return files
+
+
+def test_the_database_and_its_wal_and_shm_files_end_owner_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.db.adopt")
+    files = database_files(tmp_path, 0o644)
+    protect_database(files[0])
+    assert [mode(f) for f in files] == [0o600] * 3
+    assert caplog.text.count("database file made owner-only") == 3
+
+
+def test_permissions_are_only_ever_narrowed(tmp_path: Path) -> None:
+    files = database_files(tmp_path, 0o400)
+    protect_database(files[0])
+    assert [mode(f) for f in files] == [0o400] * 3
+    files[1].chmod(0o640)
+    files[2].chmod(0o444)
+    protect_database(files[0])
+    # A read-only file loses the others' bits but never gains write for the owner.
+    assert [mode(f) for f in files] == [0o400, 0o600, 0o400]
+
+
+def test_missing_wal_and_shm_files_are_fine(tmp_path: Path) -> None:
+    (tmp_path / "db.sqlite").write_bytes(b"")
+    (tmp_path / "db.sqlite").chmod(0o666)
+    protect_database(tmp_path / "db.sqlite")
+    assert mode(tmp_path / "db.sqlite") == 0o600
+
+
+def test_a_file_that_cannot_be_changed_is_a_warning_naming_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    files = database_files(tmp_path, 0o644)
+
+    def refuse(path: object, _mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted", str(path))
+
+    monkeypatch.setattr(adopt, "os", SimpleNamespace(name="posix", chmod=refuse))
+    protect_database(files[0])
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.getMessage().split(" error_type")[0] for r in warnings] == [
+        f"database file not made owner-only path={f}" for f in files
+    ]
+    assert [mode(f) for f in files] == [0o644] * 3
+
+
+def test_outside_posix_nothing_is_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = database_files(tmp_path, 0o644)
+    monkeypatch.setattr(adopt, "os", SimpleNamespace(name="nt", chmod=os.chmod))
+    protect_database(files[0])
+    assert [mode(f) for f in files] == [0o644] * 3
+
+
+def test_preparing_a_database_under_a_loose_umask_leaves_it_owner_only(tmp_path: Path) -> None:
+    old = os.umask(0o022)
+    try:
+        engine = prepare_database(tmp_path / "db.sqlite")
+    finally:
+        os.umask(old)
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT count(*) FROM app_setting")
+        assert mode(tmp_path / "db.sqlite") == 0o600
+        for sidecar in ("db.sqlite-wal", "db.sqlite-shm"):
+            if (tmp_path / sidecar).exists():
+                assert mode(tmp_path / sidecar) == 0o600
+    finally:
+        engine.dispose()
