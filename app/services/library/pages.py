@@ -16,7 +16,7 @@ from itertools import cycle, islice
 from pathlib import Path
 
 # Internal
-from app.core.cancel import RunCancelledError
+from app.core.cancel import RunCancelledError, raise_if_stopped
 from app.core.files import regular_or_absent
 from app.core.logging import log_failure
 from app.services.library import LibraryError
@@ -202,8 +202,7 @@ def download_pages(
     once the downloads under way finish; pages already written stay for the next run. Any
     other error from a worker, a programming error, comes out unchanged.
     """
-    if stop is not None and stop.is_set():
-        raise RunCancelledError(f"gallery {gallery_id}: stopped before its pages")
+    raise_if_stopped(stop, f"gallery {gallery_id}: stopped before its pages")
     names = [page_name(gallery_id, n, ext) for n, ext in enumerate(page_exts, 1)]
     missing = [
         (n, ext) for n, ext in enumerate(page_exts, 1) if not _reusable(work / names[n - 1], ext)

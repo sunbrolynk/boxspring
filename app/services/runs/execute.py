@@ -19,7 +19,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
-from app.core.cancel import RunCancelledError
+from app.core.cancel import RunCancelledError, raise_if_stopped
 from app.core.config import Settings
 from app.core.logging import log_failure
 from app.services.library import LibraryError
@@ -203,8 +203,7 @@ def _loop(
             result.outcome, result.error = RunOutcome.FAILED, str(error)
             return
         for position, gallery_id in enumerate(result.ids):
-            if stop is not None and stop.is_set():
-                raise RunCancelledError("stop requested; the remaining galleries were not tried")
+            raise_if_stopped(stop, "stop requested; the remaining galleries were not tried")
             _item(engine, run_id, gallery_id, "started")
             try:
                 outcome = process(gallery_id)

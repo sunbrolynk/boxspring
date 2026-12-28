@@ -135,20 +135,20 @@ class Worker:
             with run_logging(run_id, self._settings.current.log_path):
                 log_run_start(kind)
                 announced = True
-                self._run(run_id, kind, source_json, options_json)
+                try:
+                    self._run(run_id, kind, source_json, options_json)
+                except Exception as error:
+                    # Inside the run's log context, so the traceback lands in its own file too.
+                    self._crashed(kind, run_id, error)
         except Exception as error:
-            # Outside the run's log context now: tag the lines with the run by hand.
+            # The run's log file failed to open or close; tag the lines with the run by hand.
             token = current_run.set(run_id)
             try:
-                if not announced:
+                if announced:
+                    log_failure(log, "run log not closed", error, run_id=run_id)
+                else:
                     log_run_start(kind)
-                message = crashed(kind, error)
-                end_run(
-                    kind,
-                    RunResult(outcome=RunOutcome.CRASHED, error=message),
-                    engine=self._engine,
-                    run_id=run_id,
-                )
+                    self._crashed(kind, run_id, error)
             finally:
                 current_run.reset(token)
         finally:
@@ -156,6 +156,15 @@ class Worker:
                 self._current = None
         self._after_run()
         return True
+
+    def _crashed(self, kind: str, run_id: int, error: BaseException) -> None:
+        message = crashed(kind, error)
+        end_run(
+            kind,
+            RunResult(outcome=RunOutcome.CRASHED, error=message),
+            engine=self._engine,
+            run_id=run_id,
+        )
 
     def _stopped_by_shutdown(self) -> bool:
         with self._lock:

@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 # Internal
 from app.core.logging import current_run
 from app.services.runs import store, worker
+from app.services.runs.logs import read_run_log
 from app.services.runs.worker import Worker
 from tests.conftest import FakeCdn, FakeClock
 from tests.support import Server, restored_logging, serve
@@ -85,6 +86,8 @@ def test_an_error_outside_the_run_loop_fails_that_run_only(
         "unexpected RuntimeError; the log holds the traceback",
     )
     assert "metadata run stopped unexpectedly error_type=RuntimeError" in caplog.text
+    starts, dones = worker_lines(caplog)
+    assert starts == ["metadata run start"] and len(dones) == 1
 
 
 def test_a_failing_step_does_not_end_the_worker_thread_and_stop_joins_it(
@@ -415,3 +418,54 @@ def test_a_cancel_during_a_search_then_a_shutdown_stays_cancelled(server: Server
     server.api.on_request = cancel_then_stop
     server.runtime.worker.run_next()
     assert status(server, run_id) == "cancelled"
+
+
+def test_a_cancel_of_one_run_does_not_carry_into_the_next(server: Server) -> None:
+    first = queue(server, [300000], kind="download")
+    server.api.on_request = lambda path: (
+        server.runtime.worker.cancel(first) if path == "cdn" else None
+    )
+    server.runtime.worker.run_next()
+    assert status(server, first) == "cancelled"
+    second = search_run(server)
+    server.api.on_request = lambda path: server.runtime.worker.stop(0) if path == "search" else None
+    server.runtime.worker.run_next()
+    assert status(server, second) == "queued"
+
+
+def test_a_crash_inside_a_run_lands_in_its_own_log_file(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_client() -> Any:
+        raise RuntimeError("client factory broke")
+
+    monkeypatch.setattr(server.runtime.worker, "_client", no_client)
+    run_id = queue(server, [300000])
+    assert server.runtime.worker.run_next() is True
+    found = read_run_log(server.settings.log_path, run_id, 0)
+    assert found is not None
+    text = found[0].decode()
+    assert text.count("metadata run start") == 1
+    assert "Traceback" in text and "RuntimeError: client factory broke" in text
+    assert text.count("outcome=crashed") == 1
+    assert status(server, run_id) == "failed"
+
+
+def test_a_run_log_that_fails_to_close_adds_no_second_start_or_done(
+    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    real = worker.run_logging
+
+    @contextmanager
+    def fails_on_close(run_id: int, folder: Path) -> Iterator[None]:
+        with real(run_id, folder):
+            yield
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(worker, "run_logging", fails_on_close)
+    run_id = queue(server, [300000])
+    assert server.runtime.worker.run_next() is True
+    starts, dones = worker_lines(caplog)
+    assert starts == ["metadata run start"] and len(dones) == 1
+    assert f"run log not closed run_id={run_id}" in caplog.text
+    assert status(server, run_id) == "succeeded"

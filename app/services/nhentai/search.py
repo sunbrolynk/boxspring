@@ -6,7 +6,7 @@ import threading
 from typing import NamedTuple
 
 # Internal
-from app.core.cancel import RunCancelledError
+from app.core.cancel import RunCancelledError, raise_if_stopped
 from app.core.logging import log_failure
 from app.core.validation import is_int_in
 from app.services.nhentai.client import ApiResponseError, Endpoint, NhentaiClient, NhentaiError
@@ -75,17 +75,12 @@ def search_ids(
     return SearchResult(sorted(found), truncated)
 
 
-def _check_stop(stop: threading.Event | None, page: int) -> None:
-    if stop is not None and stop.is_set():
-        raise RunCancelledError(f"search stopped before page {page}")
-
-
 def _collect(
     client: NhentaiClient, query: str, stop: threading.Event | None
 ) -> tuple[set[int], int, bool]:
     """The ids from every non-empty page, how many pages held results, and if any went unread."""
     found: set[int] = set()
-    _check_stop(stop, 1)
+    raise_if_stopped(stop, "search stopped before page 1")
     num_pages, ids = _page(client, query, 1)
     truncated = num_pages > MAX_SEARCH_PAGES
     if truncated:
@@ -103,7 +98,7 @@ def _collect(
         page += 1
         if page > num_pages:
             break
-        _check_stop(stop, page)
+        raise_if_stopped(stop, f"search stopped before page {page}")
         _, ids = _page(client, query, page)
     # An empty page before the cap means nothing past it was lost.
     return found, page - 1, truncated and page > num_pages
