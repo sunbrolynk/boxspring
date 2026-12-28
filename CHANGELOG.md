@@ -9,6 +9,16 @@ History before this fork lives in the upstream projects and is not reconstructed
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-26
+
+### Changed
+
+- **Split folders and gallery folders in the library can be symlinks**, for example to put some ranges on another disk. Each cbz is now built in the folder it ends up in, so the final move never crosses disks. Files inside them are still never written through a link: a page or temporary file that is a symlink stops that gallery with an error, and a cbz that is a symlink to a real file counts as already downloaded.
+
+### Fixed
+
+- **A gallery whose page data is out of date now stops at the first missing page** instead of asking the image servers for every page, which nhentai treats as abuse and answers with a ban. Pages already downloaded are kept; fetch the gallery's metadata again and rerun it.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
