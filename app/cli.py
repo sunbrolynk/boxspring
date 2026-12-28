@@ -7,8 +7,8 @@
 metadata fills the database with gallery metadata; download also builds each gallery's
 cbz in the library, fetching metadata first when it is not in the database. Both print
 how many galleries were saved, not found and failed (download also counts skipped,
-those already in the library). serve runs the web API on HOST:PORT, this computer only for
-now, until stopped with Ctrl+C. Exit codes:
+those already in the library). serve runs the web API on HOST:PORT, this computer only, until
+stopped with Ctrl+C. Exit codes:
 
     0  no gallery failed (a gallery nhentai does not have is not a failure),
        including a run with nothing to fetch
