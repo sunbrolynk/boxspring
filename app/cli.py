@@ -2,60 +2,69 @@
 
     python -m app.cli metadata (--ids ID ... | --downloadme FILE | --tags TERM ...)
     python -m app.cli download (--ids ID ... | --downloadme FILE | --tags TERM ...)
+    python -m app.cli serve
 
 metadata fills the database with gallery metadata; download also builds each gallery's
 cbz in the library, fetching metadata first when it is not in the database. Both print
 how many galleries were saved, not found and failed (download also counts skipped,
-those already in the library). Exit codes:
+those already in the library). serve runs the web API on HOST:PORT, this computer only, until
+stopped with Ctrl+C. Exit codes:
 
     0  no gallery failed (a gallery nhentai does not have is not a failure),
        including a run with nothing to fetch
     1  any gallery failed, the run stopped early, or the search failed or was cut off
-    2  a settings or database error, or an id file that cannot be read
-    3  an unexpected error; the log holds the traceback
-    130  stopped with Ctrl+C; queued page downloads are dropped
+    2  a settings or database error, an id file or log folder that cannot be used,
+       a download while another download or the server uses the same database, or
+       for serve a HOST beyond this computer or a PORT already taken
+    3  an unexpected error, including a server whose app failed to start
+    130  stopped with Ctrl+C before it was done; queued page downloads are dropped
+
+serve exits 0 when it is stopped, Ctrl+C included.
 """
 
 # Standard library
 import argparse
 import logging
+import socket
 import sys
-from collections import Counter
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 # Third party
+import uvicorn
 from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
+from app import __version__
 from app.core.config import ConfigError, Settings, load_settings
-from app.core.logging import configure_logging, log_failure
-from app.core.text import encodes_as_utf8
+from app.core.instance import InstanceLockedError, instance_lock
+from app.core.logging import configure_logging, log_failure, run_logging
 from app.db.adopt import DatabaseError, prepare_database
-from app.services.library import LibraryError
+from app.main import LOOPBACK_HOSTS, create_app
 from app.services.library.archive import archive_gallery
-from app.services.library.pages import Pause
-from app.services.library.paths import warn_rust_files_beside
-from app.services.nhentai.client import (
-    ApiKeyError,
-    BlockedError,
-    ImageClient,
-    NhentaiClient,
-    NhentaiError,
-    RateLimitedError,
-)
-from app.services.nhentai.gallery import StoreError, fetch_gallery
-from app.services.nhentai.search import search_ids
+from app.services.nhentai.client import ImageClient, NhentaiClient
+from app.services.nhentai.gallery import fetch_gallery
 from app.services.nhentai.validation import parse_gallery_id
+from app.services.runs.execute import (
+    RunOutcome,
+    RunResult,
+    Tools,
+    crashed,
+    end_run,
+    execute,
+    log_run_start,
+)
+from app.services.runs.spec import RunSpec
+from app.services.runs.store import create_run, recover_runs
+from app.services.settings import SettingsService
 
 log = logging.getLogger("app.cli")
 
-EXIT_OK, EXIT_FAILED, EXIT_SETUP, EXIT_UNEXPECTED = 0, 1, 2, 3
-# 128 + SIGINT, what a shell reports for a command stopped with Ctrl+C.
-EXIT_INTERRUPTED = 130
-# These fail every later request the same way, so the run stops instead of spending calls.
-RUN_STOPPING_ERRORS = (ApiKeyError, BlockedError, RateLimitedError)
+EXIT_SETUP = RunOutcome.SETUP_FAILED.exit_code
+# Everything opening the database and its settings can fail with; each one exits 2.
+SETUP_ERRORS = (InstanceLockedError, DatabaseError, ConfigError, SQLAlchemyError, OSError)
 
 
 def _gallery_id(text: str) -> int:
@@ -65,144 +74,175 @@ def _gallery_id(text: str) -> int:
     return gallery_id
 
 
-def _search_term(text: str) -> str:
-    # ArgumentTypeError's message replaces argparse's default, which would echo the value.
-    if not encodes_as_utf8(text):
-        raise argparse.ArgumentTypeError("a search term holds bytes that are not valid UTF-8 text")
-    return text
+def _spec(args: argparse.Namespace) -> RunSpec:
+    return RunSpec(
+        args.command,
+        ids=tuple(args.ids) if args.ids else None,
+        id_file=args.downloadme,
+        tags=tuple(args.tags) if args.tags else None,
+    )
 
 
-def _read_ids(path: Path) -> list[int]:
-    """Gallery ids from a file with one per line; other lines are skipped and only counted."""
-    ids: list[int] = []
-    skipped = 0
-    # utf-8-sig: a BOM from Windows Notepad would otherwise hide the first id.
-    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        gallery_id = parse_gallery_id(line.strip())
-        if gallery_id is None:
-            skipped += 1
-        else:
-            ids.append(gallery_id)
-    log.info("id file read path=%s ids=%d skipped_lines=%d", path, len(ids), skipped)
-    return ids
-
-
-def _gather_ids(
-    args: argparse.Namespace, settings: Settings, client: NhentaiClient
-) -> tuple[list[int], bool]:
-    """The ids to fetch, in order, without duplicates or blacklisted ids.
-
-    The flag says whether the search was cut off at MAX_SEARCH_PAGES.
-    """
-    truncated = False
-    if args.ids:
-        ids: list[int] = args.ids
-    elif args.downloadme:
-        ids = _read_ids(args.downloadme)
-    else:
-        ids, truncated = search_ids(client, args.tags)
-    blacklist_path = settings.dontdownloadme_filepath
-    blacklist = set(_read_ids(blacklist_path)) if blacklist_path.is_file() else set()
-    kept = [gallery_id for gallery_id in dict.fromkeys(ids) if gallery_id not in blacklist]
-    if len(kept) < len(set(ids)):
-        log.info("blacklist applied removed=%d", len(set(ids)) - len(kept))
-    return kept, truncated
-
-
-def _stopped(command: str, error: BaseException, detail: str = "") -> None:
-    log_failure(log, f"{command} run stopped", error, suffix=detail)
-
-
-def _command(args: argparse.Namespace, settings: Settings) -> int:
-    log.info("%s run start", args.command)
-    try:
-        return _run(args, settings)
-    except KeyboardInterrupt as error:
-        _stopped(args.command, error)
-        return EXIT_INTERRUPTED
-    except Exception as error:
-        log.exception(
-            "%s run stopped unexpectedly error_type=%s", args.command, type(error).__name__
-        )
-        return EXIT_UNEXPECTED
-
-
-def _fetcher(client: NhentaiClient, engine: Engine) -> Callable[[int], str]:
-    def fetch(gallery_id: int) -> str:
-        return "saved" if fetch_gallery(client, engine, gallery_id) else "not found"
-
-    return fetch
-
-
-def _downloader(
-    settings: Settings, client: NhentaiClient, engine: Engine, stack: ExitStack
-) -> Callable[[int], str]:
-    """Archive one gallery per call; the image servers and the CDN pause are shared by the run."""
-    cdn_servers = client.image_servers()
-    images = stack.enter_context(ImageClient(settings.download_workers))
-    pause = Pause()
-    warn_rust_files_beside(settings.library_path)
-
-    def download(gallery_id: int) -> str:
-        return archive_gallery(
-            gallery_id,
-            client=client,
-            images=images,
-            cdn_servers=cdn_servers,
-            engine=engine,
-            settings=settings,
-            pause=pause,
-        ).value
-
-    return download
-
-
-def _run(args: argparse.Namespace, settings: Settings) -> int:
-    command: str = args.command
-    try:
-        engine = prepare_database(settings.database_path)
-    except DatabaseError as error:
-        _stopped(command, error)
-        return EXIT_SETUP
-    counts: Counter[str] = Counter()
-    try:
-        with NhentaiClient(settings.nhentai_api_key) as client, ExitStack() as stack:
-            try:
-                ids, truncated = _gather_ids(args, settings, client)
-                if command == "download" and ids:
-                    process = _downloader(settings, client, engine, stack)
-                else:
-                    process = _fetcher(client, engine)
-            except OSError as error:
-                _stopped(command, error, f" file={error.filename}")
-                return EXIT_SETUP
-            except NhentaiError as error:
-                _stopped(command, error)
-                return EXIT_FAILED
-            for position, gallery_id in enumerate(ids):
-                try:
-                    counts[process(gallery_id)] += 1
-                except RUN_STOPPING_ERRORS as error:
-                    untried = len(ids) - position
-                    counts["failed"] += untried
-                    _stopped(command, error, f"; {untried} galleries not fetched")
-                    break
-                except (NhentaiError, StoreError, LibraryError):
-                    counts["failed"] += 1
-    finally:
-        engine.dispose()
-
+def _summary(command: str, result: RunResult) -> str:
+    counts = result.counts
     skipped = f", skipped {counts['skipped']}" if command == "download" else ""
-    print(
+    return (
         f"saved {counts['saved']}{skipped}, not found {counts['not found']}, "
         f"failed {counts['failed']}"
-        + ("" if ids else " (nothing to fetch)")
-        + (" (search cut off)" if truncated else "")
+        + ("" if result.ids else " (nothing to fetch)")
+        + (" (search cut off)" if result.truncated else "")
     )
-    log.info("%s run done ids=%d truncated=%s %s", command, len(ids), truncated, dict(counts))
-    return EXIT_FAILED if counts["failed"] or truncated else EXIT_OK
+
+
+@contextmanager
+def _open_store(loaded: Settings, *, lock: bool) -> Iterator[tuple[Engine, SettingsService]]:
+    """The instance lock when asked, the prepared database and its stored settings.
+
+    Raises one of SETUP_ERRORS; the engine is disposed and the lock released on the way out.
+    """
+    with ExitStack() as stack:
+        if lock:
+            stack.enter_context(instance_lock(loaded.database_path))
+        engine = prepare_database(loaded.database_path)
+        stack.callback(engine.dispose)
+        service = SettingsService(engine)
+        service.load(loaded)
+        yield engine, service
+
+
+def _run_failed(spec: RunSpec, event: str, error: BaseException, outcome: RunOutcome) -> int:
+    """End a run that never got going, with its one start and one end line.
+
+    A run logs its start only here or in execute, so a run that does start logs it in its own
+    run log.
+    """
+    log_run_start(spec.kind)
+    if outcome is RunOutcome.CRASHED:
+        message = crashed(spec.kind, error)
+    else:
+        log_failure(log, event, error)
+        message = str(error)
+    end_run(spec.kind, RunResult(outcome=outcome, error=message))
+    return outcome.exit_code
+
+
+def _server_failed(
+    error: BaseException, outcome: RunOutcome, *, announced: bool = True, traceback: bool = False
+) -> int:
+    """End a server start with its one failure line; announced says the start line is out."""
+    if not announced:
+        _log_server_start()
+    log_failure(log, "server start failed", error, exc_info=traceback)
+    return outcome.exit_code
+
+
+def _guarded[T](
+    body: Callable[[], T], failed: Callable[[BaseException, RunOutcome], int]
+) -> T | int:
+    """body's answer, or failed's exit code for the way it failed: setup, Ctrl+C or a bug."""
+    try:
+        return body()
+    except SETUP_ERRORS as error:
+        return failed(error, RunOutcome.SETUP_FAILED)
+    except KeyboardInterrupt as error:
+        return failed(error, RunOutcome.CANCELLED)
+    except Exception as error:
+        return failed(error, RunOutcome.CRASHED)
+
+
+def _run(spec: RunSpec, engine: Engine, settings: Settings) -> RunResult:
+    """Execute the run on an open database.
+
+    A download records itself in the run history; it holds the instance lock, so runs left
+    running by a dead process are recovered first. A metadata run may share the database
+    with the server, so it records nothing there.
+    """
+    with NhentaiClient(settings.nhentai_api_key) as client, ExitStack() as stack:
+        # Keyed rates wait for GET /user to accept the key; an unchecked key risks 429s.
+        client.check_key()
+        run_id = None
+        if spec.kind == "download":
+            recover_runs(engine)
+            run_id = create_run(engine, spec, settings, "cli")
+            stack.enter_context(run_logging(run_id, settings.log_path))
+        # The names are looked up here, so tests that replace them in this module apply.
+        tools = Tools(fetch=fetch_gallery, archive=archive_gallery, image_client=ImageClient)
+        return execute(spec, settings, engine=engine, client=client, run_id=run_id, tools=tools)
+
+
+def _command(spec: RunSpec, loaded: Settings) -> int:
+    """_run, under the instance lock for a download; the summary is printed after it."""
+
+    def body() -> RunResult:
+        with _open_store(loaded, lock=spec.kind == "download") as (engine, service):
+            return _run(spec, engine, service.current)
+
+    def failed(error: BaseException, outcome: RunOutcome) -> int:
+        return _run_failed(spec, f"{spec.kind} run stopped", error, outcome)
+
+    result = _guarded(body, failed)
+    if isinstance(result, int):
+        return result
+    if result.completed:
+        print(_summary(spec.kind, result))
+    return result.outcome.exit_code
+
+
+def _log_server_start() -> None:
+    log.info("server start version=%s", __version__)
+
+
+def _bind(loaded: Settings) -> socket.socket:
+    """The listening socket, bound before the app starts so a taken port is a setup error."""
+    family = socket.AF_INET6 if loaded.host == "::1" else socket.AF_INET
+    return socket.create_server((loaded.host, loaded.port), family=family)
+
+
+def _serve(loaded: Settings) -> int:
+    """Run the API server until it is stopped, holding the instance lock throughout."""
+    _log_server_start()
+
+    def body() -> BaseException | None:
+        """None once the server ran and stopped, else the reason its app did not start."""
+        if loaded.host not in LOOPBACK_HOSTS:
+            raise ConfigError(
+                f"HOST={loaded.host} refused: the server has no login yet, so it only listens "
+                "on this computer until logins arrive in the next update; use 127.0.0.1, ::1 "
+                "or localhost"
+            )
+        with _open_store(loaded, lock=True) as (engine, service), _bind(loaded) as listener:
+            app = create_app(engine=engine, settings=service)
+            server = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    workers=1,
+                    log_config=None,
+                    access_log=False,
+                    proxy_headers=False,
+                    server_header=False,
+                )
+            )
+            try:
+                server.run(sockets=[listener])
+            except (SystemExit, KeyboardInterrupt):
+                # uvicorn exits when the app fails to start, and repeats Ctrl+C after its stop.
+                pass
+        if server.started:
+            return None
+        start_error: BaseException | None = getattr(app.state, "start_error", None)
+        return start_error or RuntimeError("the app did not start")
+
+    def failed(error: BaseException, outcome: RunOutcome) -> int:
+        return _server_failed(error, outcome, traceback=outcome is RunOutcome.CRASHED)
+
+    stopped = _guarded(body, failed)
+    if isinstance(stopped, int):
+        return stopped
+    if stopped is not None:
+        # The lifespan's traceback is already in the log through uvicorn.
+        return _server_failed(stopped, RunOutcome.CRASHED)
+    log.info("server stop")
+    return 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -222,24 +262,43 @@ def _parser() -> argparse.ArgumentParser:
         source.add_argument(
             "--tags",
             nargs="+",
-            type=_search_term,
             metavar="TERM",
             help='for example "tag:ffm-threesome"',
         )
+    commands.add_parser("serve", help="run the web API on this computer")
     return parser
+
+
+def _early_failure(spec: RunSpec | None, event: str, error: BaseException) -> int:
+    """A failure before the run or server could log its start: both lines are logged here."""
+    if spec is None:
+        return _server_failed(error, RunOutcome.SETUP_FAILED, announced=False)
+    return _run_failed(spec, event, error, RunOutcome.SETUP_FAILED)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit code."""
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    spec = None
+    if args.command != "serve":
+        try:
+            spec = _spec(args)
+        except ValueError as error:
+            # The message names the rule, never the value given.
+            parser.error(f"argument {'--tags' if args.tags else '--ids'}: {error}")
     configure_logging()
     try:
-        settings = load_settings()
+        loaded = load_settings()
     except ConfigError as error:
-        log_failure(log, "settings invalid", error)
-        return EXIT_SETUP
-    configure_logging(settings.debug)
-    return _command(args, settings)
+        return _early_failure(spec, "settings invalid", error)
+    try:
+        configure_logging(loaded.debug, loaded.log_path)
+    except OSError as error:
+        return _early_failure(spec, "log folder not writable", error)
+    if spec is None:
+        return _serve(loaded)
+    return _command(spec, loaded)
 
 
 if __name__ == "__main__":

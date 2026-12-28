@@ -367,6 +367,29 @@ def test_a_split_folder_symlinked_outside_the_library_receives_the_cbz(
     assert env.archive(library_split=100) is Outcome.SKIPPED
 
 
+def test_without_following_symlinks_a_split_folder_linked_outside_gets_nothing(
+    env: Env, tmp_path: Path, cdn: FakeCdn, api: Api
+) -> None:
+    linked_folder = tmp_path / "outside-folder"
+    linked_folder.mkdir()
+    (env.library / "300000~300099").symlink_to(linked_folder)
+    with pytest.raises(LibraryError, match="leads outside the library"):
+        env.archive(library_split=100, follow_folder_symlinks=False)
+    assert list(linked_folder.iterdir()) == []
+    assert api.calls == [] and cdn.requests == []
+
+
+def test_without_following_symlinks_a_work_folder_linked_outside_gets_no_page(
+    env: Env, tmp_path: Path, cdn: FakeCdn
+) -> None:
+    folder = tmp_path / "outside-folder"
+    folder.mkdir()
+    (env.library / "300000").symlink_to(folder)
+    with pytest.raises(LibraryError, match="leads outside the library"):
+        env.archive(follow_folder_symlinks=False)
+    assert list(folder.iterdir()) == [] and cdn.requests == []
+
+
 def test_a_blob_tag_name_is_fetched_again_once_and_then_used(
     env: Env, api: Api, caplog: pytest.LogCaptureFixture
 ) -> None:

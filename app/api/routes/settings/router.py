@@ -1,0 +1,62 @@
+"""The stored settings; the nhentai API key can be set or cleared but never read back."""
+
+# Standard library
+from typing import Annotated, Any
+
+# Third party
+from fastapi import APIRouter, Body
+from pydantic import BaseModel, ConfigDict, StrictStr
+
+# Internal
+from app.api.deps import RuntimeDep
+from app.services.runtime import Runtime
+
+router = APIRouter(prefix="/settings")
+
+
+class ApiKeyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: StrictStr
+
+
+def _settings(runtime: Runtime) -> dict[str, Any]:
+    return {"values": runtime.settings.public(), "sources": runtime.settings.sources}
+
+
+def _api_key(runtime: Runtime) -> dict[str, Any]:
+    return {
+        "nhentai_api_key_set": runtime.settings.current.nhentai_api_key is not None,
+        "source": runtime.settings.sources["NHENTAI_API_KEY"],
+        "key_state": runtime.pacer.key_state.value,
+    }
+
+
+@router.get("")
+def read_settings(runtime: RuntimeDep) -> dict[str, Any]:
+    return _settings(runtime)
+
+
+@router.patch("")
+def change_settings(
+    runtime: RuntimeDep, changes: Annotated[dict[str, Any], Body()]
+) -> dict[str, Any]:
+    runtime.settings.update(changes)
+    return _settings(runtime)
+
+
+@router.get("/nhentai-api-key")
+def read_api_key(runtime: RuntimeDep) -> dict[str, Any]:
+    return _api_key(runtime)
+
+
+@router.put("/nhentai-api-key")
+def set_api_key(runtime: RuntimeDep, body: ApiKeyBody) -> dict[str, Any]:
+    runtime.set_api_key(body.key)
+    return _api_key(runtime)
+
+
+@router.delete("/nhentai-api-key")
+def clear_api_key(runtime: RuntimeDep) -> dict[str, Any]:
+    runtime.set_api_key(None)
+    return _api_key(runtime)

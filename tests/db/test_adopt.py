@@ -1,10 +1,13 @@
 # Standard library
 import logging
+import os
 import shutil
 import sqlite3
+import stat
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 # Third party
@@ -14,15 +17,18 @@ from alembic.config import Config
 from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
-from app.db import rust_schema
+from app.db import adopt, rust_schema
 from app.db.adopt import (
     BASELINE_REVISION,
     MIGRATIONS_DIR,
     DatabaseError,
+    _alembic_config,
     inspect_database,
     prepare_database,
+    protect_database,
 )
 from app.db.rust_schema import SQLX_CHECKSUM, TABLE_NAMES
+from app.db.session import make_engine
 from tests.conftest import build_rust_db, rows, schema
 
 ALL_ROWS = [f"SELECT * FROM {table} ORDER BY rowid" for table in ("_sqlx_migrations", *TABLE_NAMES)]
@@ -32,8 +38,17 @@ def prepare(path: Path) -> None:
     prepare_database(path).dispose()
 
 
-def without_alembic(entries: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
-    return [entry for entry in entries if entry[2] != "alembic_version"]
+HEAD_REVISION = "0002"
+
+
+def rust_part(entries: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
+    """The schema without alembic's table and the app_* tables (and AUTOINCREMENT's sequence)."""
+    return [
+        entry
+        for entry in entries
+        if entry[2] not in ("alembic_version", "sqlite_sequence")
+        and not str(entry[2]).startswith("app_")
+    ]
 
 
 def data(path: Path) -> list[list[tuple[object, ...]]]:
@@ -50,8 +65,8 @@ def test_fresh_db_has_the_rust_schema_byte_for_byte_and_the_sqlx_row(tmp_path: P
     fresh = tmp_path / "new" / "db.sqlite"
     prepare(fresh)
     rust = build_rust_db(tmp_path / "rust.sqlite")
-    assert without_alembic(schema(fresh)) == schema(rust)
-    assert rows(fresh, "SELECT version_num FROM alembic_version") == [(BASELINE_REVISION,)]
+    assert rust_part(schema(fresh)) == schema(rust)
+    assert rows(fresh, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
     sqlx = "SELECT version, description, success, checksum FROM _sqlx_migrations"
     assert rows(fresh, sqlx) == rows(rust, sqlx) == [(1, "3.0.0", 1, SQLX_CHECKSUM)]
     assert rows(fresh, "SELECT count(*) FROM Hentai") == [(0,)]
@@ -59,9 +74,14 @@ def test_fresh_db_has_the_rust_schema_byte_for_byte_and_the_sqlx_row(tmp_path: P
 
 
 def test_fresh_db_is_one_the_rust_adoption_check_would_accept(tmp_path: Path) -> None:
-    # Dropping alembic_version leaves what Rust would see: it must pass as a clean Rust DB.
+    # The baseline without alembic_version is what Rust would see: it must pass as a clean Rust DB.
     fresh = tmp_path / "db.sqlite"
-    prepare(fresh)
+    engine = make_engine(fresh)
+    try:
+        with engine.begin() as connection:
+            command.upgrade(_alembic_config(connection), BASELINE_REVISION)
+    finally:
+        engine.dispose()
     execute(fresh, "DROP TABLE alembic_version")
     assert inspect_database(fresh) == "rust"
 
@@ -85,10 +105,10 @@ def test_rust_db_is_stamped_and_no_table_or_row_changes(
     reference = build_rust_db(tmp_path / "reference.sqlite")
     assert inspect_database(path) == "rust"
     prepare(path)
-    assert without_alembic(schema(path)) == schema(reference)
+    assert rust_part(schema(path)) == schema(reference)
     assert data(path) == data(reference)
     assert data(path)[0][0][2] == "2026-11-19 00:17:48"  # Rust's install time, untouched
-    assert rows(path, "SELECT version_num FROM alembic_version") == [(BASELINE_REVISION,)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
     assert "state=rust" in caplog.text
 
 
@@ -268,9 +288,9 @@ def test_a_rust_db_in_wal_mode_with_a_leftover_wal_is_adopted(tmp_path: Path) ->
     reference = build_rust_db(tmp_path / "reference.sqlite")
     assert inspect_database(path) == "rust"
     prepare(path)
-    assert without_alembic(schema(path)) == schema(reference)
+    assert rust_part(schema(path)) == schema(reference)
     assert data(path) == data(reference)
-    assert rows(path, "SELECT version_num FROM alembic_version") == [(BASELINE_REVISION,)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [(HEAD_REVISION,)]
 
 
 def test_a_drifted_rust_db_in_wal_mode_is_refused_with_its_files_byte_identical(
@@ -324,3 +344,84 @@ def test_a_failed_migration_is_logged_with_its_path_and_state(
         f"database prepare failed path={path} state=rust error_type=RuntimeError "
         "error=migration broke"
     )
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def database_files(tmp_path: Path, start_mode: int) -> list[Path]:
+    files = [tmp_path / name for name in ("db.sqlite", "db.sqlite-wal", "db.sqlite-shm")]
+    for file in files:
+        file.write_bytes(b"")
+        file.chmod(start_mode)
+    return files
+
+
+def test_the_database_and_its_wal_and_shm_files_end_owner_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.db.adopt")
+    files = database_files(tmp_path, 0o644)
+    protect_database(files[0])
+    assert [mode(f) for f in files] == [0o600] * 3
+    assert caplog.text.count("database file made owner-only") == 3
+
+
+def test_permissions_are_only_ever_narrowed(tmp_path: Path) -> None:
+    files = database_files(tmp_path, 0o400)
+    protect_database(files[0])
+    assert [mode(f) for f in files] == [0o400] * 3
+    files[1].chmod(0o640)
+    files[2].chmod(0o444)
+    protect_database(files[0])
+    # A read-only file loses the others' bits but never gains write for the owner.
+    assert [mode(f) for f in files] == [0o400, 0o600, 0o400]
+
+
+def test_missing_wal_and_shm_files_are_fine(tmp_path: Path) -> None:
+    (tmp_path / "db.sqlite").write_bytes(b"")
+    (tmp_path / "db.sqlite").chmod(0o666)
+    protect_database(tmp_path / "db.sqlite")
+    assert mode(tmp_path / "db.sqlite") == 0o600
+
+
+def test_a_file_that_cannot_be_changed_is_a_warning_naming_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    files = database_files(tmp_path, 0o644)
+
+    def refuse(path: object, _mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted", str(path))
+
+    monkeypatch.setattr(adopt, "os", SimpleNamespace(name="posix", chmod=refuse))
+    protect_database(files[0])
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.getMessage().split(" error_type")[0] for r in warnings] == [
+        f"database file not made owner-only path={f}" for f in files
+    ]
+    assert [mode(f) for f in files] == [0o644] * 3
+
+
+def test_outside_posix_nothing_is_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = database_files(tmp_path, 0o644)
+    monkeypatch.setattr(adopt, "os", SimpleNamespace(name="nt", chmod=os.chmod))
+    protect_database(files[0])
+    assert [mode(f) for f in files] == [0o644] * 3
+
+
+def test_preparing_a_database_under_a_loose_umask_leaves_it_owner_only(tmp_path: Path) -> None:
+    old = os.umask(0o022)
+    try:
+        engine = prepare_database(tmp_path / "db.sqlite")
+    finally:
+        os.umask(old)
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT count(*) FROM app_setting")
+        assert mode(tmp_path / "db.sqlite") == 0o600
+        for sidecar in ("db.sqlite-wal", "db.sqlite-shm"):
+            if (tmp_path / sidecar).exists():
+                assert mode(tmp_path / sidecar) == 0o600
+    finally:
+        engine.dispose()

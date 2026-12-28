@@ -4,7 +4,7 @@
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,23 @@ MAGIC = {
     "gif": b"GIF89a\x01\x00\x01\x00",
     "webp": b"RIFF\x24\x00\x00\x00WEBPVP8 ",
 }
+
+
+@pytest.fixture(autouse=True)
+def no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Fail any test not marked network that sends a request through a real transport."""
+    if request.node.get_closest_marker("network"):
+        yield
+        return
+    attempts: list[str] = []
+
+    def refuse(_transport: object, outgoing: httpx.Request) -> httpx.Response:
+        attempts.append(outgoing.url.host)
+        raise AssertionError(f"a test tried the real network: {outgoing.url.host}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    yield
+    assert attempts == [], f"real network requests attempted: {attempts}"
 
 
 def load_json(name: str) -> Any:

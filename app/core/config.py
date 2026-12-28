@@ -1,7 +1,8 @@
 """Settings from environment variables, then the old TOML file ./config/.env.
 
-Rust's keys and defaults carry over; DATABASE_PATH and NHENTAI_API_KEY are new, and
-LIBRARY_PATH, required in Rust, defaults to ./hentai/.
+Rust's keys and defaults carry over; DATABASE_PATH, NHENTAI_API_KEY, LOG_PATH, HOST, PORT,
+ACCESS_LOG, FOLLOW_FOLDER_SYMLINKS and the HISTORY_KEEP_* keys are new, and LIBRARY_PATH, required in
+Rust, defaults to ./hentai/. An unset NHENTAI_TAGS is an empty list.
 """
 
 # Standard library
@@ -26,6 +27,8 @@ TITLE_TYPES: tuple[TitleType, ...] = ("English", "Japanese", "Pretty")
 # Keys the Rust version used to get past Cloudflare; the v2 API needs none of them.
 IGNORED_KEYS = ("USER_AGENT", "COOKIE", "CF_CLEARANCE", "CSRFTOKEN")
 MAX_WORKERS = 16
+# Needed before the database is open, so they come from the environment or the file only.
+BOOTSTRAP_KEYS = ("DATABASE_PATH", "DEBUG", "LOG_PATH", "HOST", "PORT", "ACCESS_LOG")
 
 
 class ConfigError(Exception):
@@ -68,10 +71,17 @@ class Settings:
     filename_title_type: TitleType
     library_path: Path
     library_split: int
-    nhentai_tags: tuple[str, ...] | None
+    nhentai_tags: tuple[str, ...]
     sleep_interval: int
     nhentai_api_key: SecretStr | None
     database_path: Path
+    follow_folder_symlinks: bool
+    history_keep_days: int
+    history_keep_runs: int
+    log_path: Path
+    host: str
+    port: int
+    access_log: bool
 
 
 def _as_bool(key: str, value: object) -> bool:
@@ -102,6 +112,18 @@ def _as_path(key: str, value: object) -> Path:
         raise ConfigError(f"{key} could not be resolved: {type(error).__name__}") from None
     log.info("config path key=%s path=%s", key, path)
     return path
+
+
+def _as_host(key: str, value: object) -> str:
+    if isinstance(value, str) and value and all(" " < char < "\x7f" for char in value):
+        return value
+    raise ConfigError(f"{key} must be a host name or IP address")
+
+
+def _as_port(key: str, value: object) -> int:
+    if is_int_in(value, 1, 65535):
+        return value
+    raise ConfigError(f"{key} must be a whole number from 1 to 65535")
 
 
 def _as_title_type(key: str, value: object) -> TitleType:
@@ -144,7 +166,15 @@ _PARSERS: dict[str, Callable[[str, object], Any]] = {
     "SLEEP_INTERVAL": _as_count,
     "NHENTAI_API_KEY": _as_api_key,
     "DATABASE_PATH": _as_path,
+    "FOLLOW_FOLDER_SYMLINKS": _as_bool,
+    "HISTORY_KEEP_DAYS": _as_count,
+    "HISTORY_KEEP_RUNS": _as_count,
+    "LOG_PATH": _as_path,
+    "HOST": _as_host,
+    "PORT": _as_port,
+    "ACCESS_LOG": _as_bool,
 }
+SETTING_KEYS = tuple(_PARSERS)
 
 _DEFAULTS: dict[str, object] = {
     "CIRCUMVENT_LOAD_BALANCER": False,
@@ -156,11 +186,31 @@ _DEFAULTS: dict[str, object] = {
     "FILENAME_TITLE_TYPE": "English",
     "LIBRARY_PATH": "./hentai/",
     "LIBRARY_SPLIT": 0,
-    "NHENTAI_TAGS": None,
+    "NHENTAI_TAGS": [],
     "SLEEP_INTERVAL": 50000,
     "NHENTAI_API_KEY": "",
     "DATABASE_PATH": "./db/db.sqlite",
+    "FOLLOW_FOLDER_SYMLINKS": True,
+    "HISTORY_KEEP_DAYS": 90,
+    "HISTORY_KEEP_RUNS": 500,
+    "LOG_PATH": "./log/",
+    "HOST": "127.0.0.1",
+    "PORT": 8000,
+    "ACCESS_LOG": False,
 }
+
+
+def parse_setting(key: str, value: object) -> Any:
+    """The typed value of one setting, by the same rules wherever it came from.
+
+    None is refused for every key: no setting has a null value, so a null sent to the API,
+    stored in the database or given as a run override fails here.
+    """
+    if key not in _PARSERS:
+        raise ConfigError(f"{key} is not a setting")
+    if value is None:
+        raise ConfigError(f"{key} cannot be empty (null)")
+    return _PARSERS[key](key, value)
 
 
 def _env_value(key: str, raw: str) -> object:
@@ -212,10 +262,10 @@ def load_settings(
             log.info("config key %s is not used and is ignored", key)
 
     values: dict[str, Any] = {}
-    for key, parse in _PARSERS.items():
+    for key in _PARSERS:
         if key in env:
             raw: object = _env_value(key, env[key])
         else:
             raw = file_values.get(key, _DEFAULTS[key])
-        values[key.lower()] = None if raw is None else parse(key, raw)
+        values[key.lower()] = parse_setting(key, raw)
     return Settings(**values)

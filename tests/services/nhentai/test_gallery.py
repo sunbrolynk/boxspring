@@ -414,7 +414,8 @@ def test_a_store_error_names_the_error_type_but_never_the_sql_or_its_values(
             fetch_gallery(client, engine, 300000)
     cause = caught.value.__cause__
     assert isinstance(cause, SQLAlchemyError)
-    assert "SECRET TITLE" in str(cause) and "INSERT" in str(cause)  # the seed reached the SQL
+    assert "INSERT" in str(cause)  # the SQL is in the cause
+    assert "SECRET TITLE" not in str(cause)  # its values are not: the engine hides parameters
     message = str(caught.value)
     assert message == "gallery 300000 could not be written: IntegrityError"
     for leak in ("SECRET TITLE", "INSERT", "galleries refused", "1563073"):

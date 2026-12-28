@@ -3,6 +3,7 @@
 # Standard library
 import enum
 import logging
+import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -163,11 +164,13 @@ def _archive(
     cdn_servers: list[str],
     settings: Settings,
     pause: Pause,
+    stop: threading.Event | None,
 ) -> Path:
     library = settings.library_path
     gallery_id = gallery.gallery_id
     final = folder / cbz_name(gallery_id, gallery.filename_title(settings.filename_title_type))
-    work = work_folder(library, gallery_id)
+    follow = settings.follow_folder_symlinks
+    work = work_folder(library, gallery_id, follow_symlinks=follow)
     try:
         pages = download_pages(
             images,
@@ -179,6 +182,7 @@ def _archive(
             circumvent_load_balancer=settings.circumvent_load_balancer,
             workers=settings.download_workers,
             pause=pause,
+            stop=stop,
         )
     except BaseException:
         # A gallery that got no page must not leave an empty {id} folder behind.
@@ -188,7 +192,7 @@ def _archive(
     comicinfo = comicinfo_xml(
         gallery_id, gallery.title_pretty, gallery.scanlator, gallery.upload_date, gallery.tags
     )
-    contained_folder(library, folder)
+    contained_folder(library, folder, follow_symlinks=follow)
     build_cbz(gallery_id, work, pages, comicinfo, final)
     keep_or_clean(work, pages, comicinfo, settings.cleanup_temporary_files)
     return final
@@ -202,18 +206,19 @@ def _download(
     engine: Engine,
     settings: Settings,
     pause: Pause,
+    stop: threading.Event | None,
 ) -> tuple[Outcome, Path | None]:
     library = settings.library_path
     folder = split_folder(library, gallery_id, settings.library_split)
     try:
-        check_contained(library, folder)
+        check_contained(library, folder, follow_symlinks=settings.follow_folder_symlinks)
         found = existing_cbz(folder, gallery_id)
         if found is not None:
             return Outcome.SKIPPED, found
         gallery = _stored(client, engine, gallery_id)
         if gallery is None:
             return Outcome.NOT_FOUND, None
-        return Outcome.SAVED, _archive(gallery, folder, images, cdn_servers, settings, pause)
+        return Outcome.SAVED, _archive(gallery, folder, images, cdn_servers, settings, pause, stop)
     except OSError as error:
         reason = error.strerror or type(error).__name__
         raise LibraryError(f"gallery {gallery_id}: {reason} file={error.filename}") from error
@@ -228,17 +233,20 @@ def archive_gallery(
     engine: Engine,
     settings: Settings,
     pause: Pause,
+    stop: threading.Event | None = None,
 ) -> Outcome:
     """Download one gallery into the library unless a `{id} *.cbz` is already there.
 
     The library is checked first, so a gallery already in it costs no API call. Raises
     NhentaiError or StoreError from the metadata step and LibraryError for everything
-    after it, file system errors included; every start gets one done or failed line.
-    pause is the run's shared CDN pause.
+    after it, file system errors included, and RunCancelledError when stop is set while
+    pages download; every start gets one done or failed line. pause is the shared CDN pause.
     """
     log.info("gallery download start id=%d", gallery_id)
     try:
-        outcome, path = _download(gallery_id, client, images, cdn_servers, engine, settings, pause)
+        outcome, path = _download(
+            gallery_id, client, images, cdn_servers, engine, settings, pause, stop
+        )
     except BaseException as error:
         cause = error.__cause__ if isinstance(error.__cause__, OSError) else error
         log_failure(

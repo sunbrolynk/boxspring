@@ -1,0 +1,1 @@
+- **Once you run this version, versions 0.1.0 and 0.1.1 can no longer open your database.** It adds tables for the stored settings and the run history. The Rust version still opens it as before, since its own tables are not touched.
