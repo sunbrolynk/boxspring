@@ -1,0 +1,2 @@
+- **The database file is made readable by its owner only**, along with its `-wal` and `-shm` files, because it now holds the nhentai API key. This happens every time the app opens it, from the command line or the server.
+- **The local server only answers to `127.0.0.1`, `localhost` and `[::1]`, and refuses writes that a browser sends from another website.** That stops a web page you visit from reaching the server through your own browser.
