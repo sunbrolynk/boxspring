@@ -13,7 +13,7 @@ SECURITY = {
 WRITES = [
     ("POST", "/api/v1/runs/999/cancel", None),
     ("PUT", "/api/v1/settings/nhentai-api-key", {"key": [1]}),
-    ("PATCH", "/api/v1/settings", {"LIBRARY_SPLIT": 0}),
+    ("PATCH", "/api/v1/settings", {"LIBRARY_SPLIT": 7}),
     ("DELETE", "/api/v1/settings/nhentai-api-key", None),
 ]
 PASSED = {"POST": 404, "PUT": 422, "PATCH": 200, "DELETE": 200}
@@ -31,6 +31,7 @@ def test_a_host_that_is_not_this_computer_is_refused_with_400(
     response = server.http.request(method, path, json=body, headers={"host": "evil.example"})
     assert response.status_code == 400
     assert security(response) == SECURITY
+    # The PATCH sends 7, not the default 0: still 0 means it never took effect.
     assert server.runtime.settings.current.library_split == 0
 
 
@@ -72,7 +73,8 @@ def test_a_write_from_another_site_is_refused_with_403(
         assert response.status_code == PASSED[method]
     else:
         assert response.status_code == 403
-        assert response.text == "cross-site request refused"
+        assert response.headers["content-type"] == "application/json"
+        assert response.json() == {"detail": "cross-site request refused"}
         assert security(response) == SECURITY
 
 

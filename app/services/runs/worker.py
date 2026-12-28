@@ -4,7 +4,7 @@ The queue is the table itself, so a run queued before a restart is still there a
 cancel or a shutdown sets the stop event the running run checks before each page and gallery.
 How a stopped run is recorded:
 
-- cancelled by the user: cancelled
+- cancelled by the user: cancelled, even when a shutdown follows
 - stopped by a shutdown after a gallery began: interrupted, resumable as a new run
 - stopped by a shutdown before any gallery began: back to queued, run again after a restart
 - still going when the shutdown wait ends: left running, marked interrupted at the next start
@@ -13,7 +13,6 @@ How a stopped run is recorded:
 # Standard library
 import logging
 import threading
-from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
 
@@ -23,7 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import ConfigError
-from app.core.logging import log_failure, run_logging
+from app.core.logging import current_run, log_failure, run_logging
 from app.services.library.pages import Pause
 from app.services.nhentai.client import ImageClient, NhentaiClient
 from app.services.runs import store
@@ -32,8 +31,8 @@ from app.services.runs.execute import (
     RunResult,
     Tools,
     crashed,
+    end_run,
     execute,
-    log_run_done,
     log_run_start,
 )
 from app.services.settings import SettingsService
@@ -68,6 +67,8 @@ class Worker:
         self._halt = threading.Event()
         self._lock = threading.Lock()
         self._current: int | None = None
+        # Set by a user cancel of the current run, so a later shutdown cannot requeue it.
+        self._user_cancelled = False
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -82,6 +83,7 @@ class Worker:
         with self._lock:
             if self._current != run_id:
                 return False
+            self._user_cancelled = True
             self._halt.set()
         log.info("run cancel requested run_id=%d", run_id)
         return True
@@ -124,37 +126,49 @@ class Worker:
         run_id, kind, source_json, options_json = claimed
         with self._lock:
             self._current = run_id
+            self._user_cancelled = False
+            # A stop that landed during the claim must still stop this run.
             if not self._shutdown.is_set():
                 self._halt.clear()
+        announced = False
         try:
             with run_logging(run_id, self._settings.current.log_path):
+                log_run_start(kind)
+                announced = True
                 self._run(run_id, kind, source_json, options_json)
         except Exception as error:
-            message = crashed(kind, error)
+            # Outside the run's log context now: tag the lines with the run by hand.
+            token = current_run.set(run_id)
             try:
-                store.finish_run(
-                    self._engine, run_id, RunOutcome.CRASHED.status, Counter(), message
+                if not announced:
+                    log_run_start(kind)
+                message = crashed(kind, error)
+                end_run(
+                    kind,
+                    RunResult(outcome=RunOutcome.CRASHED, error=message),
+                    engine=self._engine,
+                    run_id=run_id,
                 )
-            except SQLAlchemyError as failure:
-                log_failure(log, "run record not updated", failure, run_id=run_id)
-            log_run_done(kind, RunResult(outcome=RunOutcome.CRASHED, error=message))
+            finally:
+                current_run.reset(token)
         finally:
             with self._lock:
                 self._current = None
         self._after_run()
         return True
 
+    def _stopped_by_shutdown(self) -> bool:
+        with self._lock:
+            return self._shutdown.is_set() and not self._user_cancelled
+
     def _run(self, run_id: int, kind: str, source_json: str, options_json: str) -> None:
-        log_run_start(kind)
         try:
             spec = store.spec_from_row(kind, source_json, options_json)
             settings = spec.settings(self._settings.current)
         except ConfigError as error:
             log_failure(log, "run refused", error, run_id=run_id)
-            store.finish_run(
-                self._engine, run_id, RunOutcome.SETUP_FAILED.status, Counter(), str(error)
-            )
-            log_run_done(kind, RunResult(outcome=RunOutcome.SETUP_FAILED, error=str(error)))
+            refused = RunResult(outcome=RunOutcome.SETUP_FAILED, error=str(error))
+            end_run(kind, refused, engine=self._engine, run_id=run_id)
             return
         result = execute(
             spec,
@@ -164,7 +178,7 @@ class Worker:
             run_id=run_id,
             pause=self._pause,
             stop=self._halt,
-            shutdown=self._shutdown,
+            shutting_down=self._stopped_by_shutdown,
             tools=self._tools,
             announce=False,
         )

@@ -1,5 +1,6 @@
 # Standard library
 import logging
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -8,6 +9,7 @@ import httpx
 import pytest
 
 # Internal
+from app.core.cancel import RunCancelledError
 from app.services.nhentai.client import ApiResponseError, ApiUnavailableError
 from app.services.nhentai.search import SearchResult, search_ids
 from tests.conftest import ClientFactory, FakeClock, json_response, load_json
@@ -184,3 +186,47 @@ def test_a_malformed_search_answer_is_rejected(make_client: ClientFactory, answe
 def test_largest_valid_gallery_id_is_accepted(make_client: ClientFactory) -> None:
     with make_client(page_answer({"result": [{"id": 2**31 - 1}], "num_pages": 1})) as client:
         assert search_ids(client, ["a"]).ids == [2**31 - 1]
+
+
+def test_a_stop_already_set_asks_for_no_page(
+    make_client: ClientFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    pages = Pages(3, {1: [1], 2: [2], 3: [3]})
+    stop = threading.Event()
+    stop.set()
+    with make_client(pages) as client:
+        with pytest.raises(RunCancelledError, match="search stopped before page 1"):
+            search_ids(client, ["tag:a"], stop)
+    assert pages.asked == []
+
+
+@pytest.mark.parametrize("stop_on", [1, 2])
+def test_a_stop_set_while_a_page_is_answered_asks_for_no_further_page(
+    make_client: ClientFactory, caplog: pytest.LogCaptureFixture, stop_on: int
+) -> None:
+    caplog.set_level(logging.INFO)
+    stop = threading.Event()
+    pages = Pages(4, {n: [n] for n in range(1, 5)})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = pages(request)
+        if int(request.url.params["page"]) == stop_on:
+            stop.set()
+        return answer
+
+    with make_client(handler) as client:
+        with pytest.raises(RunCancelledError, match=f"before page {stop_on + 1}"):
+            search_ids(client, ["tag:a"], stop)
+    assert pages.asked == list(range(1, stop_on + 1))
+    messages = [r.getMessage() for r in caplog.records if r.name == "app.services.nhentai.search"]
+    assert sum(m.startswith("search start") for m in messages) == 1
+    assert sum(m.startswith("search stopped") for m in messages) == 1
+    assert not any(m.startswith(("search failed", "search done")) for m in messages)
+
+
+def test_a_stop_that_is_never_set_reads_every_page(make_client: ClientFactory) -> None:
+    pages = Pages(3, {1: [1], 2: [2], 3: [3]})
+    with make_client(pages) as client:
+        assert search_ids(client, ["tag:a"], threading.Event()) == SearchResult([1, 2, 3], False)
+    assert pages.asked == [1, 2, 3]

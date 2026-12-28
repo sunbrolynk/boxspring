@@ -2,14 +2,17 @@
 import logging
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 # Third party
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 # Internal
+from app.core.logging import current_run
 from app.services.runs import store, worker
 from app.services.runs.worker import Worker
 from tests.conftest import FakeCdn, FakeClock
@@ -265,3 +268,150 @@ def test_a_stored_run_refused_at_start_gets_one_start_and_one_done_line(
     assert len(done_lines(caplog)) == 1 and done_lines(caplog)[0].endswith("outcome=failed")
     log_file = server.settings.log_path / "runs" / f"{run_id}.log"
     assert "run refused" in log_file.read_text(encoding="utf-8")
+
+
+def test_a_stop_landing_during_the_claim_still_stops_the_claimed_run(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = queue(server, [300000])
+    real_claim = store.claim_next
+
+    def claim_then_stop(engine: Any) -> Any:
+        claimed = real_claim(engine)
+        server.runtime.worker.stop(0)
+        return claimed
+
+    monkeypatch.setattr(store, "claim_next", claim_then_stop)
+    assert server.runtime.worker.run_next() is True
+    assert status(server, run_id) == "queued"
+    assert server.api.requests == []
+
+
+def worker_lines(caplog: pytest.LogCaptureFixture) -> tuple[list[str], list[str]]:
+    messages = [r.getMessage() for r in caplog.records]
+    return (
+        [m for m in messages if m.endswith(" run start")],
+        [m for m in messages if " run done " in m],
+    )
+
+
+def test_a_refused_run_whose_record_cannot_be_written_still_logs_one_start_and_one_done(
+    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    run_id = server.add_run("queued", kind="metadata", source='{"ids": []}')
+
+    def broken(*_args: object) -> None:
+        raise OperationalError("UPDATE app_run", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(store, "finish_run", broken)
+    assert server.runtime.worker.run_next() is True
+    starts, dones = worker_lines(caplog)
+    assert starts == ["metadata run start"]
+    assert len(dones) == 1 and dones[0].endswith("outcome=failed")
+    assert f"run record not updated run_id={run_id}" in caplog.text
+    assert "crashed" not in caplog.text
+
+
+class RunTags(logging.Handler):
+    """Records each line with the run its context belonged to."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[tuple[str, int | None]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.seen.append((record.getMessage(), current_run.get()))
+
+
+def test_a_run_whose_log_file_cannot_open_logs_one_start_and_one_done_tagged_with_it(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @contextmanager
+    def no_log(_run_id: int, _folder: Path) -> Iterator[None]:
+        raise OSError(28, "No space left on device")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(worker, "run_logging", no_log)
+    tags = RunTags()
+    logging.getLogger().addHandler(tags)
+    try:
+        run_id = queue(server, [300000])
+        assert server.runtime.worker.run_next() is True
+    finally:
+        logging.getLogger().removeHandler(tags)
+    ends = [(m, run) for m, run in tags.seen if m.endswith(" run start") or " run done " in m]
+    assert [run for _m, run in ends] == [run_id, run_id]
+    assert ends[0][0] == "metadata run start" and ends[1][0].endswith("outcome=crashed")
+    assert status(server, run_id) == "failed"
+    assert server.api.requests == []
+
+
+def test_a_cancel_followed_by_a_shutdown_stays_cancelled(server: Server) -> None:
+    run_id = queue(server, [300000], kind="download")
+
+    def cancel_then_stop(path: str) -> None:
+        if path == "cdn":
+            server.runtime.worker.cancel(run_id)
+            server.runtime.worker.stop(0)
+
+    server.api.on_request = cancel_then_stop
+    server.runtime.worker.run_next()
+    assert status(server, run_id) == "cancelled"
+    assert server.sql("SELECT status FROM app_run_item") == [("pending",)]
+
+
+def search_run(server: Server) -> int:
+    server.api.search = [300000]
+    server.api.search_pages = 2
+    response = server.http.post("/api/v1/runs", json={"kind": "metadata", "tags": ["tag:a"]})
+    run_id: int = response.json()["id"]
+    return run_id
+
+
+def test_a_cancel_through_the_api_during_a_search_stops_it_before_the_next_page(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    run_id = search_run(server)
+    server.api.on_request = lambda path: (
+        server.http.post(f"/api/v1/runs/{run_id}/cancel") if path == "search" else None
+    )
+    server.runtime.worker.run_next()
+    assert status(server, run_id) == "cancelled"
+    assert server.api.paths == ["search"]
+    assert server.sql("SELECT count(*) FROM app_run_item") == [(0,)]
+    assert "search stopped" in caplog.text and "search failed" not in caplog.text
+
+
+def test_a_shutdown_during_a_search_puts_the_run_back_and_it_runs_again_later(
+    server: Server,
+) -> None:
+    run_id = search_run(server)
+    server.api.on_request = lambda path: server.runtime.worker.stop(0) if path == "search" else None
+    server.runtime.worker.run_next()
+    assert status(server, run_id) == "queued"
+    assert server.sql("SELECT count(*) FROM app_run_item") == [(0,)]
+    server.api.on_request = lambda _path: None
+    restarted = Worker(
+        server.engine,
+        server.runtime.settings,
+        lambda: server.runtime.client,
+        server.runtime.images,
+        server.runtime.pause,
+        lambda: None,
+    )
+    assert restarted.run_next() is True
+    assert status(server, run_id) == "succeeded"
+    assert server.api.paths[-1] == "galleries/300000"
+
+
+def test_a_cancel_during_a_search_then_a_shutdown_stays_cancelled(server: Server) -> None:
+    run_id = search_run(server)
+
+    def cancel_then_stop(path: str) -> None:
+        if path == "search":
+            server.runtime.worker.cancel(run_id)
+            server.runtime.worker.stop(0)
+
+    server.api.on_request = cancel_then_stop
+    server.runtime.worker.run_next()
+    assert status(server, run_id) == "cancelled"

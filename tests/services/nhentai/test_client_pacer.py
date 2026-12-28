@@ -18,6 +18,7 @@ from app.services.nhentai.client import (
     NhentaiClient,
     Pacer,
     PacingWaitError,
+    RateLimitedError,
 )
 from tests.conftest import API_KEY, FakeClock, json_response
 
@@ -258,3 +259,21 @@ def test_a_json_401_during_a_run_marks_the_key_rejected(clock: FakeClock, stack:
     with pytest.raises(ApiKeyError):
         keyed.get_json(Endpoint.GALLERY, "galleries/1")
     assert pacer.key_state is KeyState.REJECTED
+
+
+@pytest.mark.parametrize(
+    ("headers", "message"),
+    [
+        ([{"Retry-After": "1"}, {"Retry-After": "2"}, {"Retry-After": "3"}, {}], "backing off 6s"),
+        ([{}, {}, {}, {}], "backing off 105s"),
+    ],
+    ids=["retry-after", "default"],
+)
+def test_the_rate_limit_error_says_how_long_it_really_backed_off(
+    clock: FakeClock, stack: ExitStack, headers: list[dict[str, str]], message: str
+) -> None:
+    pacer = Pacer(clock=clock, sleep=clock.sleep)
+    answers = Answers(*(httpx.Response(429, headers=h, json={}) for h in headers))
+    with pytest.raises(RateLimitedError, match=message):
+        client(stack, pacer, answers, clock).get_json(Endpoint.GALLERY, "galleries/1")
+    assert answers.paths == ["galleries/1"] * 4

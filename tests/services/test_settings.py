@@ -9,6 +9,7 @@ from pathlib import Path
 # Third party
 import pytest
 from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import BOOTSTRAP_KEYS, ConfigError, SecretStr, load_settings
@@ -218,3 +219,26 @@ def test_a_cleared_api_key_is_stored_as_an_empty_string_and_loads_again(
     service.set_api_key(None)
     assert stored(tmp_path)["NHENTAI_API_KEY"] == ""
     assert SettingsService(engine, env={}).load(settings_for(tmp_path)).nhentai_api_key is None
+
+
+def test_a_failed_seed_from_the_config_file_never_shows_the_key(
+    engine: Engine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with closing(sqlite3.connect(tmp_path / "db" / "db.sqlite")) as connection, connection:
+        connection.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON app_setting "
+            "BEGIN SELECT RAISE(ABORT, 'read-only'); END"
+        )
+    config = tmp_path / "config.toml"
+    config.write_text(f'NHENTAI_API_KEY = "{SENTINEL}"\n', encoding="utf-8")
+    config.chmod(0o600)
+    loaded = load_settings({"DATABASE_PATH": str(tmp_path / "db" / "db.sqlite")}, config)
+    # Every other key comes from the environment, so the key's row is the only one seeded and
+    # would sit in the error's shown parameters (SQLAlchemy shows only the first ten rows).
+    env = {key: "set" for key in STORED_KEYS if key != "NHENTAI_API_KEY"}
+    with pytest.raises(SQLAlchemyError) as failed:
+        SettingsService(engine, env=env).load(loaded)
+    assert SENTINEL not in str(failed.value)
+    assert "settings load failed" in caplog.text
+    assert SENTINEL not in caplog.text

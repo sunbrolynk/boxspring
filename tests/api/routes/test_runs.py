@@ -240,3 +240,23 @@ def test_a_null_override_is_refused_naming_it(server: Server) -> None:
     assert response.status_code == 422
     assert "DOWNLOAD_WORKERS" in response.json()["detail"]
     assert server.sql("SELECT count(*) FROM app_run") == [(0,)]
+
+
+BIG = 2**63
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", f"/api/v1/runs/{BIG}"),
+        ("GET", f"/api/v1/runs?before={BIG}"),
+        ("POST", f"/api/v1/runs/{BIG}/cancel"),
+        ("GET", f"/api/v1/runs/{BIG}/log"),
+    ],
+)
+def test_a_run_id_past_sqlites_largest_integer_is_a_422(
+    server: Server, method: str, path: str
+) -> None:
+    assert server.http.request(method, path).status_code == 422
+    largest = path.replace(str(BIG), str(BIG - 1))
+    assert server.http.request(method, largest).status_code in (200, 404)

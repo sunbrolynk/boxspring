@@ -106,12 +106,14 @@ def log_failure(
     level: int = logging.ERROR,
     error_type: str | None = None,
     suffix: str = "",
+    exc_info: bool = False,
     **fields: object,
 ) -> None:
     """Log `{event} {key}={value} ... error_type={class} error={error}{suffix}`.
 
     Values go in as logging arguments, never into the format string. error_type replaces
-    the class name when the error wraps a more telling cause.
+    the class name when the error wraps a more telling cause. exc_info adds the traceback
+    of the exception being handled.
     """
     names = "".join(f" {key}=%s" for key in fields)
     logger.log(
@@ -121,4 +123,5 @@ def log_failure(
         error_type or type(error).__name__,
         error,
         suffix,
+        exc_info=exc_info or None,
     )

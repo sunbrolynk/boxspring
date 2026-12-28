@@ -27,7 +27,7 @@ import argparse
 import logging
 import socket
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -42,7 +42,7 @@ from app.core.config import ConfigError, Settings, load_settings
 from app.core.instance import InstanceLockedError, instance_lock
 from app.core.logging import configure_logging, log_failure, run_logging
 from app.db.adopt import DatabaseError, prepare_database
-from app.main import create_app
+from app.main import LOOPBACK_HOSTS, create_app
 from app.services.library.archive import archive_gallery
 from app.services.nhentai.client import ImageClient, NhentaiClient
 from app.services.nhentai.gallery import fetch_gallery
@@ -52,8 +52,8 @@ from app.services.runs.execute import (
     RunResult,
     Tools,
     crashed,
+    end_run,
     execute,
-    log_run_done,
     log_run_start,
 )
 from app.services.runs.spec import RunSpec
@@ -63,7 +63,6 @@ from app.services.settings import SettingsService
 log = logging.getLogger("app.cli")
 
 EXIT_SETUP = RunOutcome.SETUP_FAILED.exit_code
-LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 # Everything opening the database and its settings can fail with; each one exits 2.
 SETUP_ERRORS = (InstanceLockedError, DatabaseError, ConfigError, SQLAlchemyError, OSError)
 
@@ -111,31 +110,47 @@ def _open_store(loaded: Settings, *, lock: bool) -> Iterator[tuple[Engine, Setti
         yield engine, service
 
 
-def _setup_failed(
-    spec: RunSpec | None,
-    event: str,
-    error: BaseException,
-    outcome: RunOutcome = RunOutcome.SETUP_FAILED,
-    *,
-    announced: bool = False,
-) -> int:
-    """End a run or the server that never got going, with its one start and one end line.
+def _run_failed(spec: RunSpec, event: str, error: BaseException, outcome: RunOutcome) -> int:
+    """End a run that never got going, with its one start and one end line.
 
-    A run logs its start only here, so a run that does start logs it in its own run log.
-    The server's start is logged once its log file is open; announced says it was.
+    A run logs its start only here or in execute, so a run that does start logs it in its own
+    run log.
     """
-    if spec is None:
-        if not announced:
-            _log_server_start()
-        log_failure(log, "server start failed", error)
+    log_run_start(spec.kind)
+    if outcome is RunOutcome.CRASHED:
+        message = crashed(spec.kind, error)
     else:
-        log_run_start(spec.kind)
         log_failure(log, event, error)
-        log_run_done(spec.kind, RunResult(outcome=outcome, error=str(error)))
+        message = str(error)
+    end_run(spec.kind, RunResult(outcome=outcome, error=message))
     return outcome.exit_code
 
 
-def _run(spec: RunSpec, engine: Engine, settings: Settings) -> int:
+def _server_failed(
+    error: BaseException, outcome: RunOutcome, *, announced: bool = True, traceback: bool = False
+) -> int:
+    """End a server start with its one failure line; announced says the start line is out."""
+    if not announced:
+        _log_server_start()
+    log_failure(log, "server start failed", error, exc_info=traceback)
+    return outcome.exit_code
+
+
+def _guarded[T](
+    body: Callable[[], T], failed: Callable[[BaseException, RunOutcome], int]
+) -> T | int:
+    """body's answer, or failed's exit code for the way it failed: setup, Ctrl+C or a bug."""
+    try:
+        return body()
+    except SETUP_ERRORS as error:
+        return failed(error, RunOutcome.SETUP_FAILED)
+    except KeyboardInterrupt as error:
+        return failed(error, RunOutcome.CANCELLED)
+    except Exception as error:
+        return failed(error, RunOutcome.CRASHED)
+
+
+def _run(spec: RunSpec, engine: Engine, settings: Settings) -> RunResult:
     """Execute the run on an open database.
 
     A download records itself in the run history; it holds the instance lock, so runs left
@@ -152,27 +167,25 @@ def _run(spec: RunSpec, engine: Engine, settings: Settings) -> int:
             stack.enter_context(run_logging(run_id, settings.log_path))
         # The names are looked up here, so tests that replace them in this module apply.
         tools = Tools(fetch=fetch_gallery, archive=archive_gallery, image_client=ImageClient)
-        result = execute(spec, settings, engine=engine, client=client, run_id=run_id, tools=tools)
-    if result.completed:
-        print(_summary(spec.kind, result))
-    return result.outcome.exit_code
+        return execute(spec, settings, engine=engine, client=client, run_id=run_id, tools=tools)
 
 
 def _command(spec: RunSpec, loaded: Settings) -> int:
-    """_run, under the instance lock for a download, with the ways setup can end."""
-    kind = spec.kind
-    try:
-        with _open_store(loaded, lock=kind == "download") as (engine, service):
+    """_run, under the instance lock for a download; the summary is printed after it."""
+
+    def body() -> RunResult:
+        with _open_store(loaded, lock=spec.kind == "download") as (engine, service):
             return _run(spec, engine, service.current)
-    except SETUP_ERRORS as error:
-        return _setup_failed(spec, f"{kind} run stopped", error)
-    except KeyboardInterrupt as error:
-        return _setup_failed(spec, f"{kind} run stopped", error, RunOutcome.CANCELLED)
-    except Exception as error:
-        log_run_start(kind)
-        message = crashed(kind, error)
-        log_run_done(kind, RunResult(outcome=RunOutcome.CRASHED, error=message))
-        return RunOutcome.CRASHED.exit_code
+
+    def failed(error: BaseException, outcome: RunOutcome) -> int:
+        return _run_failed(spec, f"{spec.kind} run stopped", error, outcome)
+
+    result = _guarded(body, failed)
+    if isinstance(result, int):
+        return result
+    if result.completed:
+        print(_summary(spec.kind, result))
+    return result.outcome.exit_code
 
 
 def _log_server_start() -> None:
@@ -188,7 +201,9 @@ def _bind(loaded: Settings) -> socket.socket:
 def _serve(loaded: Settings) -> int:
     """Run the API server until it is stopped, holding the instance lock throughout."""
     _log_server_start()
-    try:
+
+    def body() -> BaseException | None:
+        """None once the server ran and stopped, else the reason its app did not start."""
         if loaded.host not in LOOPBACK_HOSTS:
             raise ConfigError(
                 f"HOST={loaded.host} refused: the server has no login yet, so it only listens "
@@ -212,13 +227,20 @@ def _serve(loaded: Settings) -> int:
             except (SystemExit, KeyboardInterrupt):
                 # uvicorn exits when the app fails to start, and repeats Ctrl+C after its stop.
                 pass
-    except SETUP_ERRORS as error:
-        return _setup_failed(None, "", error, announced=True)
-    except KeyboardInterrupt as error:
-        return _setup_failed(None, "", error, RunOutcome.CANCELLED, announced=True)
-    if not server.started:
-        start_error = getattr(app.state, "start_error", None) or RuntimeError("app did not start")
-        return _setup_failed(None, "", start_error, RunOutcome.CRASHED, announced=True)
+        if server.started:
+            return None
+        start_error: BaseException | None = getattr(app.state, "start_error", None)
+        return start_error or RuntimeError("the app did not start")
+
+    def failed(error: BaseException, outcome: RunOutcome) -> int:
+        return _server_failed(error, outcome, traceback=outcome is RunOutcome.CRASHED)
+
+    stopped = _guarded(body, failed)
+    if isinstance(stopped, int):
+        return stopped
+    if stopped is not None:
+        # The lifespan's traceback is already in the log through uvicorn.
+        return _server_failed(stopped, RunOutcome.CRASHED)
     log.info("server stop")
     return 0
 
@@ -247,6 +269,13 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _early_failure(spec: RunSpec | None, event: str, error: BaseException) -> int:
+    """A failure before the run or server could log its start: both lines are logged here."""
+    if spec is None:
+        return _server_failed(error, RunOutcome.SETUP_FAILED, announced=False)
+    return _run_failed(spec, event, error, RunOutcome.SETUP_FAILED)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line and return its exit code."""
     parser = _parser()
@@ -262,11 +291,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         loaded = load_settings()
     except ConfigError as error:
-        return _setup_failed(spec, "settings invalid", error)
+        return _early_failure(spec, "settings invalid", error)
     try:
         configure_logging(loaded.debug, loaded.log_path)
     except OSError as error:
-        return _setup_failed(spec, "log folder not writable", error)
+        return _early_failure(spec, "log folder not writable", error)
     if spec is None:
         return _serve(loaded)
     return _command(spec, loaded)

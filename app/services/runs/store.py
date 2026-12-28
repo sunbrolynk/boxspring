@@ -239,15 +239,15 @@ def list_runs(engine: Engine, limit: int, before: int | None) -> list[dict[str, 
         return [_public(connection, row) for row in connection.execute(query).all()]
 
 
-def requeue_unstarted(engine: Engine, run_id: int) -> bool:
-    """Put a run back in the queue when none of its galleries began; False when one did."""
+def requeue_unstarted(engine: Engine, run_id: int) -> None:
+    """Put a run back in the queue when none of its galleries began."""
     with write(engine) as connection:
         if any(
             count
             for status, count in _status_counts(connection, run_id).items()
             if status != "pending"
         ):
-            return False
+            return
         connection.execute(delete(AppRunItem).where(AppRunItem.run_id == run_id))
         connection.execute(
             update(AppRun)
@@ -263,7 +263,6 @@ def requeue_unstarted(engine: Engine, run_id: int) -> bool:
             )
         )
     log.info("run put back in the queue run_id=%d", run_id)
-    return True
 
 
 def _temp_folder(options_json: str, gallery_id: int) -> Path:
@@ -274,8 +273,6 @@ def _temp_folder(options_json: str, gallery_id: int) -> Path:
         raise ConfigError("stored run options are unusable")
     library = parse_setting("LIBRARY_PATH", effective.get("library_path"))
     split = parse_setting("LIBRARY_SPLIT", effective.get("library_split"))
-    if library is None or split is None:
-        raise ConfigError("stored run options lack the library path or split")
     return split_folder(library, gallery_id, split)
 
 

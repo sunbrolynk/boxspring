@@ -32,7 +32,9 @@ def make_engine(path: Path) -> Engine:
     """Open the database at path. Foreign keys stay off, as in the Rust writes."""
     # URL.create keeps the path literal; a "sqlite:///" string would parse "?" and "%XX" in it.
     url = URL.create("sqlite", database=str(path))
-    engine = create_engine(url, pool_size=1, max_overflow=0)
+    # hide_parameters: a failed write's error text would otherwise carry its values, the API
+    # key among them, into logs and tracebacks.
+    engine = create_engine(url, pool_size=1, max_overflow=0, hide_parameters=True)
     event.listen(engine, "connect", _on_connect)
     event.listen(engine, "begin", _on_begin)
     return engine

@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 from app.api.deps import RuntimeDep
 
 router = APIRouter(prefix="/runs")
-RunId = Annotated[int, Path(ge=1)]
+# SQLite's largest integer: a bigger id would overflow in the driver instead of a clean 422.
+MAX_RUN_ID = 2**63 - 1
+RunId = Annotated[int, Path(ge=1, le=MAX_RUN_ID)]
 
 
 class RunCreate(BaseModel):
@@ -33,7 +35,7 @@ def create_run(runtime: RuntimeDep, body: RunCreate) -> dict[str, Any]:
 def list_runs(
     runtime: RuntimeDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    before: Annotated[int | None, Query(ge=1)] = None,
+    before: Annotated[int | None, Query(ge=1, le=MAX_RUN_ID)] = None,
 ) -> dict[str, Any]:
     return {"runs": runtime.runs(limit, before)}
 

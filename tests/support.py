@@ -63,6 +63,7 @@ class Nhentai:
         }
         self.user: Callable[[], httpx.Response] = lambda: json_response({"id": 1})
         self.search: list[int] = []
+        self.search_pages = 1
         # Called with each request's path before it is answered, for tests that act mid-run.
         self.on_request: Callable[[str], None] = lambda _path: None
         self.requests: list[httpx.Request] = []
@@ -78,7 +79,8 @@ class Nhentai:
         if path == "user":
             return self.user()
         if path == "search":
-            return json_response({"result": [{"id": i} for i in self.search], "num_pages": 1})
+            found = [{"id": i} for i in self.search]
+            return json_response({"result": found, "num_pages": self.search_pages})
         gallery_id = int(path.rsplit("/", 1)[1])
         if gallery_id not in self.galleries:
             return json_response({"error": "Gallery not found"}, 404)

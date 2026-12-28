@@ -357,6 +357,7 @@ class NhentaiClient:
     ) -> Any | None:
         """GET path and return its parsed JSON, or None on 404."""
         rate_limited = 0
+        backed_off = 0.0
         failures = 0
         while True:
             try:
@@ -385,10 +386,11 @@ class NhentaiClient:
                     if rate_limited == len(RATE_LIMIT_BACKOFF):
                         raise RateLimitedError(
                             f"{path}: nhentai still answered 429 after backing off "
-                            f"{sum(RATE_LIMIT_BACKOFF):.0f}s; try again later"
+                            f"{backed_off:.0f}s; try again later"
                         )
                     delay = _api_retry_after(response, RATE_LIMIT_BACKOFF[rate_limited])
                     rate_limited += 1
+                    backed_off += delay
                     log.warning("rate limited path=%s retry_in=%.0fs", path, delay)
                     self.pacer.cool_down(delay)
                     continue

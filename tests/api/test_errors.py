@@ -8,9 +8,11 @@ from typing import Any
 
 # Third party
 import pytest
+from sqlalchemy.exc import OperationalError
 
 # Internal
 from app.core.logging import configure_logging
+from app.services.runs import store
 from tests.conftest import FakeClock
 from tests.support import Server, restored_logging, serve
 
@@ -135,3 +137,54 @@ def test_the_api_key_shows_up_nowhere_but_its_own_setting_row(
     assert all(SENTINEL not in text for text in every_column_text(server.settings.database_path))
     key_row = server.sql("SELECT value FROM app_setting WHERE key = 'NHENTAI_API_KEY'")
     assert key_row == [(f'"{SENTINEL}"',)]
+
+
+REFUSE_WRITES = (
+    "CREATE TRIGGER refuse_insert BEFORE INSERT ON app_setting "
+    "BEGIN SELECT RAISE(ABORT, 'settings are read-only'); END",
+    "CREATE TRIGGER refuse_update BEFORE UPDATE ON app_setting "
+    "BEGIN SELECT RAISE(ABORT, 'settings are read-only'); END",
+)
+
+
+def test_a_failed_key_write_is_a_503_and_the_key_reaches_no_log_or_answer(
+    logged_server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    for statement in REFUSE_WRITES:
+        logged_server.sql(statement)
+    response = logged_server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "the database is busy or unavailable; try again"}
+    assert SENTINEL not in response.text
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("settings update failed keys=NHENTAI_API_KEY") for m in messages)
+    assert any(m.startswith("request failed on the database") for m in messages)
+    assert all(SENTINEL not in m for m in messages)
+    assert SENTINEL not in caplog.text
+    server_log = (logged_server.root / "log" / "server.log").read_text(encoding="utf-8")
+    assert "settings update failed" in server_log and SENTINEL not in server_log
+    assert (
+        logged_server.http.get("/api/v1/settings/nhentai-api-key").json()["nhentai_api_key_set"]
+        is False
+    )
+
+
+def test_a_database_error_on_any_route_is_a_503_with_one_log_line(
+    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def locked(*_args: object) -> None:
+        raise OperationalError("SELECT app_run", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(store, "list_runs", locked)
+    response = server.http.get("/api/v1/runs")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "the database is busy or unavailable; try again"}
+    lines = [
+        r.getMessage() for r in caplog.records if "request failed on the database" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert lines[0].startswith(
+        "request failed on the database path=/api/v1/runs error_type=OperationalError"
+    )
+    assert server.http.get("/api/v1/system").status_code == 200

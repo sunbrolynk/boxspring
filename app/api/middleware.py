@@ -22,7 +22,7 @@ SECURITY_HEADERS = [
     (b"cache-control", b"no-store"),
 ]
 TOO_LARGE = f"request body larger than {MAX_BODY_BYTES} bytes"
-CROSS_SITE = b"cross-site request refused"
+CROSS_SITE = b'{"detail":"cross-site request refused"}'
 
 
 class Guard:
@@ -59,7 +59,7 @@ class Guard:
 
         try:
             if _cross_site(scope):
-                await _refuse(send_guarded, 403, b"text/plain; charset=utf-8", CROSS_SITE)
+                await _refuse(send_guarded, 403, b"application/json", CROSS_SITE)
             elif _declared_length(scope) > MAX_BODY_BYTES:
                 body = b'{"detail":"' + TOO_LARGE.encode() + b'"}'
                 await _refuse(send_guarded, 413, b"application/json", body)

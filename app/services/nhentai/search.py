@@ -2,9 +2,11 @@
 
 # Standard library
 import logging
+import threading
 from typing import NamedTuple
 
 # Internal
+from app.core.cancel import RunCancelledError
 from app.core.logging import log_failure
 from app.core.validation import is_int_in
 from app.services.nhentai.client import ApiResponseError, Endpoint, NhentaiClient, NhentaiError
@@ -41,19 +43,25 @@ def _page(client: NhentaiClient, query: str, page: int) -> tuple[int, list[int]]
     return num_pages, ids
 
 
-def search_ids(client: NhentaiClient, terms: list[str]) -> SearchResult:
+def search_ids(
+    client: NhentaiClient, terms: list[str], stop: threading.Event | None = None
+) -> SearchResult:
     """Every gallery id matching all terms, deduplicated and sorted ascending.
 
     Pages are read from 1 up to num_pages, stopping early at the first empty page.
     An empty result is logged as a warning: a configured search that finds nothing is
-    usually a query nhentai does not understand.
+    usually a query nhentai does not understand. When stop is set, RunCancelledError is
+    raised before the next page request.
     """
     query = " ".join(terms)
     log.info("search start query=%r", query)
     try:
-        found, pages, truncated = _collect(client, query)
+        found, pages, truncated = _collect(client, query, stop)
     except NhentaiError as error:
         log_failure(log, "search failed", error, query=repr(query))
+        raise
+    except RunCancelledError as error:
+        log_failure(log, "search stopped", error, level=logging.INFO, query=repr(query))
         raise
     if not found:
         log.warning(
@@ -67,9 +75,17 @@ def search_ids(client: NhentaiClient, terms: list[str]) -> SearchResult:
     return SearchResult(sorted(found), truncated)
 
 
-def _collect(client: NhentaiClient, query: str) -> tuple[set[int], int, bool]:
+def _check_stop(stop: threading.Event | None, page: int) -> None:
+    if stop is not None and stop.is_set():
+        raise RunCancelledError(f"search stopped before page {page}")
+
+
+def _collect(
+    client: NhentaiClient, query: str, stop: threading.Event | None
+) -> tuple[set[int], int, bool]:
     """The ids from every non-empty page, how many pages held results, and if any went unread."""
     found: set[int] = set()
+    _check_stop(stop, 1)
     num_pages, ids = _page(client, query, 1)
     truncated = num_pages > MAX_SEARCH_PAGES
     if truncated:
@@ -87,6 +103,7 @@ def _collect(client: NhentaiClient, query: str) -> tuple[set[int], int, bool]:
         page += 1
         if page > num_pages:
             break
+        _check_stop(stop, page)
         _, ids = _page(client, query, page)
     # An empty page before the cap means nothing past it was lost.
     return found, page - 1, truncated and page > num_pages

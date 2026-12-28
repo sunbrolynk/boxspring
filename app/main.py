@@ -31,9 +31,11 @@ from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
 API_PREFIX = "/api/v1"
+# The only HOST values serve accepts until logins exist.
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 # Any port: a page on another site that rebinds its own name to 127.0.0.1 still sends that
 # name as Host, and is refused.
-ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"]
+ALLOWED_HOSTS = [f"[{host}]" if ":" in host else host for host in LOOPBACK_HOSTS]
 
 
 def create_app(

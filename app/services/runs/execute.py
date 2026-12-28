@@ -100,7 +100,12 @@ def read_ids(path: Path) -> list[int]:
     return ids
 
 
-def gather_ids(spec: RunSpec, settings: Settings, client: NhentaiClient) -> tuple[list[int], bool]:
+def gather_ids(
+    spec: RunSpec,
+    settings: Settings,
+    client: NhentaiClient,
+    stop: threading.Event | None = None,
+) -> tuple[list[int], bool]:
     """The ids to fetch, in order, without duplicates or blacklisted ids.
 
     The flag says whether the search was cut off at MAX_SEARCH_PAGES.
@@ -111,7 +116,7 @@ def gather_ids(spec: RunSpec, settings: Settings, client: NhentaiClient) -> tupl
     elif spec.id_file is not None:
         ids = read_ids(spec.id_file)
     else:
-        ids, truncated = search_ids(client, list(spec.tags or ()))
+        ids, truncated = search_ids(client, list(spec.tags or ()), stop)
     blacklist_path = settings.dontdownloadme_filepath
     blacklist = set(read_ids(blacklist_path)) if blacklist_path.is_file() else set()
     kept = [gallery_id for gallery_id in dict.fromkeys(ids) if gallery_id not in blacklist]
@@ -183,7 +188,7 @@ def _loop(
     kind = spec.kind
     with ExitStack() as stack:
         try:
-            result.ids, result.truncated = gather_ids(spec, settings, client)
+            result.ids, result.truncated = gather_ids(spec, settings, client, stop)
             if run_id is not None:
                 store.add_items(engine, run_id, result.ids, result.truncated)
             # A download with nothing to fetch asks for no image servers.
@@ -241,7 +246,7 @@ def execute(
     run_id: int | None = None,
     pause: Pause | None = None,
     stop: threading.Event | None = None,
-    shutdown: threading.Event | None = None,
+    shutting_down: Callable[[], bool] | None = None,
     tools: Tools | None = None,
     announce: bool = True,
 ) -> RunResult:
@@ -250,7 +255,8 @@ def execute(
     With run_id the run's row and its galleries are kept up to date in app_run. pause is
     shared by every download of the process when given, else one is made for this run.
     stop, when set, ends the run before its next page or gallery: cancelled, or interrupted
-    when shutdown is set too. announce=False is for a caller that already logged the start.
+    when shutting_down() says the process, not the user, stopped it. announce=False is for a
+    caller that already logged the start.
     """
     kind = spec.kind
     result = RunResult()
@@ -262,18 +268,25 @@ def execute(
         _loop(spec, settings, client, engine, result, run_id, pause, stop, tools or Tools())
     except (KeyboardInterrupt, RunCancelledError) as error:
         _stopped(kind, error)
-        closing = shutdown is not None and shutdown.is_set()
+        closing = shutting_down is not None and shutting_down()
         result.outcome = RunOutcome.INTERRUPTED if closing else RunOutcome.CANCELLED
         result.error = str(error)
     except Exception as error:
         result.outcome, result.error = RunOutcome.CRASHED, crashed(kind, error)
-    if run_id is not None:
+    end_run(kind, result, engine=engine, run_id=run_id)
+    return result
+
+
+def end_run(
+    kind: str, result: RunResult, *, engine: Engine | None = None, run_id: int | None = None
+) -> None:
+    """Record how the run ended when it has a row, then log its one end line."""
+    if engine is not None and run_id is not None:
         try:
             store.finish_run(engine, run_id, result.outcome.status, result.counts, result.error)
         except SQLAlchemyError as error:
             log_failure(log, "run record not updated", error, run_id=run_id)
     log_run_done(kind, result)
-    return result
 
 
 def log_run_start(kind: str) -> None:

@@ -465,3 +465,57 @@ def test_a_server_that_stops_normally_logs_one_start_and_one_stop(
     err = capsys.readouterr().err
     assert err.count("server start version=") == 1 and err.count("server stop") == 1
     assert "server start failed" not in err
+
+
+def test_a_broken_pipe_on_the_summary_logs_no_second_start_or_done_line(
+    api: Nhentai, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def closed_pipe(*_args: object, **_kwargs: object) -> None:
+        raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(cli, "print", closed_pipe, raising=False)
+    with pytest.raises(BrokenPipeError):
+        cli.main(["metadata", "--ids", "300000"])
+    err = capsys.readouterr().err
+    assert err.count("metadata run start") == 1
+    assert err.count("metadata run done") == 1 and "outcome=finished" in err
+    assert "crashed" not in err
+
+
+def broken_create_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(**_kwargs: object) -> None:
+        raise RuntimeError("app build broke")
+
+    monkeypatch.setattr("app.cli.create_app", broken)
+
+
+def broken_settings_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(_self: object, _loaded: object) -> None:
+        raise RuntimeError("settings load broke")
+
+    monkeypatch.setattr(SettingsService, "load", broken)
+
+
+@pytest.mark.parametrize("breaks", [broken_create_app, broken_settings_load])
+def test_an_unexpected_error_in_serve_exits_3_with_one_failure_line_and_its_traceback(
+    servers: list[FakeServer],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    breaks: Callable[[pytest.MonkeyPatch], None],
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
+    breaks(monkeypatch)
+    assert cli.main(["serve"]) == 3
+    text = server_log(tmp_path)
+    assert text.count("server start version=") == 1
+    assert text.count("server start failed error_type=RuntimeError") == 1
+    assert "Traceback (most recent call last)" in text
+    assert "server stop" not in text and servers == []
+
+
+def test_a_tag_run_from_the_command_line_reads_every_search_page(api: Nhentai) -> None:
+    api.search = [300000]
+    api.search_pages = 3
+    assert cli.main(["metadata", "--tags", "tag:a"]) == 0
+    assert api.paths == ["search", "search", "search", "galleries/300000"]
+    assert [r.url.params["page"] for r in api.requests[:3]] == ["1", "2", "3"]
