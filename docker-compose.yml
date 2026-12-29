@@ -1,21 +1,28 @@
-name: "nhentai_archivist"
+name: "boxspring"
 
 services:
-    nhentai_archivist:
-        container_name: "nhentai_archivist"
+    boxspring:
+        container_name: "boxspring"
         build: "."
-        image: "nhentai_archivist:local"
+        image: "boxspring:local"
         mem_limit: "1G"
         # A run gets 30 seconds to stop after the server's own shutdown.
         stop_grace_period: "45s"
+        ports:
+            - "8000:8000"
         environment:
             PUID: "1000"
             PGID: "1000"
             UMASK: "022"
-            TZ: "Etc/UTC"
+            # Without it the server answers to any Host name, so a web page can point its own name at it.
+            # ALLOWED_HOSTS: "boxspring.lan, 192.168.1.20"
+            # Only behind a reverse proxy: its address, so each client is seen and cookies are marked Secure.
+            # TRUSTED_PROXIES: "172.18.0.2"
+            # Log times in this zone instead of UTC.
+            # TZ: "America/New_York"
             # NHENTAI_API_KEY: ""
         volumes:
-            - "/path/to/nhentai_archivist/config/:/app/config/"
-            - "/path/to/nhentai_archivist/db/:/app/db/"
-            - "/path/to/nhentai_archivist/log/:/app/log/"
+            - "/path/to/boxspring/config/:/app/config/"
+            - "/path/to/boxspring/db/:/app/db/"
+            - "/path/to/boxspring/log/:/app/log/"
             - "/path/to/hentai_library/:/app/hentai/"

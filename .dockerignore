@@ -1,7 +1,6 @@
 # Only what the image needs enters the build context; everything else stays out.
 *
 !requirements.txt
-!alembic.ini
 !app/
 !migrations/
 !packaging/entrypoint.sh
