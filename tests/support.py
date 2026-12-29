@@ -245,7 +245,7 @@ def serve(
         setup_digest=digest,
     )
     try:
-        # The app answers only to this computer's own names.
+        # A loopback name, which every Host setting accepts.
         with TestClient(app, base_url="http://127.0.0.1", headers=headers) as http:
             yield Server(
                 app,

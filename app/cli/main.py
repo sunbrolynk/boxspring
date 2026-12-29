@@ -12,11 +12,13 @@
 metadata fills the database with gallery metadata; download also builds each gallery's
 cbz in the library, fetching metadata first when it is not in the database. Both print
 how many galleries were saved, not found and failed (download also counts skipped,
-those already in the library). serve runs the web API on HOST:PORT, this computer only, until
-stopped with Ctrl+C; while no account exists, each start writes a one-time setup code to
-setup-code.txt beside the database. user and token manage the account and its API tokens and
-work while the server runs; a password is asked twice on the terminal, or read as one line
-from standard input with --password-stdin, never from the command line or the environment.
+those already in the library). serve runs the web API on HOST:PORT until stopped with
+Ctrl+C. It answers to the loopback names plus ALLOWED_HOSTS, or to any Host name when both
+that and TRUSTED_PROXIES are unset and HOST is beyond this computer. While no account exists,
+each start writes a one-time setup code to setup-code.txt beside the database. user and
+token manage the account and its API tokens and work while the server runs; a password is
+asked twice on the terminal, or read as one line from standard input with --password-stdin,
+never from the command line or the environment.
 Exit codes:
 
     0  no gallery failed (a gallery nhentai does not have is not a failure),
@@ -27,8 +29,8 @@ Exit codes:
        token
     2  a settings or database error, an id file or log folder that cannot be used,
        a download while another download or the server uses the same database,
-       for serve a HOST beyond this computer, a PORT already taken or something other
-       than a regular file where the setup code goes, or for user no terminal to ask
+       for serve a HOST or PORT it cannot listen on or something other than a regular
+       file where the setup code goes, or for user no terminal to ask
        the password on without --password-stdin
     3  an unexpected error, including a server whose app failed to start
     130  stopped with Ctrl+C before it was done; queued page downloads are dropped

@@ -1,4 +1,5 @@
 # Standard library
+import asyncio
 import logging
 import sqlite3
 from collections.abc import Iterator
@@ -6,17 +7,23 @@ from contextlib import closing
 from pathlib import Path
 
 # Third party
+import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 # Internal
 from app import __version__
-from app.api.middleware import MAX_BODY_BYTES
+from app.api.middleware import CROSS_SITE, MAX_BODY_BYTES
 from app.db.adopt import prepare_database
+from app.services.auth.credentials import SESSION_COOKIE
 from tests.conftest import FakeClock, rows
 from tests.support import (
+    OWNER,
+    OWNER_PASSWORD,
     RUN_ROW,
     Server,
+    cheap_owner_hash,
     restored_logging,
     serve,
     settings_for,
@@ -175,3 +182,169 @@ def test_the_start_recovers_runs_a_dead_process_left_running_and_prunes(
     with restored_logging(), serve(tmp_path, clock, HISTORY_KEEP_DAYS="1", HISTORY_KEEP_RUNS="0"):
         statuses = rows(loaded.database_path, "SELECT id, status FROM app_run ORDER BY id")
     assert statuses == [(1, "interrupted"), (2, "queued")]
+
+
+@pytest.mark.parametrize(
+    ("host", "status"),
+    [
+        ("archive.example", 200),
+        ("ARCHIVE.example:8443", 200),
+        ("evil.example", 400),
+        ("www.archive.example", 400),
+        ("archive.example.evil.example", 400),
+        ("127.0.0.1:8123", 200),
+        ("[::1]", 200),
+        ("[::1]:9000", 200),
+        ("localhost", 200),
+    ],
+)
+def test_allowed_hosts_add_names_beside_the_loopback_ones_and_refuse_the_rest(
+    tmp_path: Path, clock: FakeClock, host: str, status: int
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, ALLOWED_HOSTS="archive.example") as running:
+        response = running.http.get("/api/system", headers={"host": host}, follow_redirects=False)
+    assert response.status_code == status
+    assert "location" not in response.headers
+
+
+def test_a_name_allowed_only_with_www_is_refused_without_a_redirect(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, ALLOWED_HOSTS="www.archive.example") as running:
+        bare = running.http.get(
+            "/api/system", headers={"host": "archive.example"}, follow_redirects=False
+        )
+        www = running.http.get("/api/system", headers={"host": "www.archive.example"})
+    assert (bare.status_code, bare.headers.get("location")) == (400, None)
+    assert www.status_code == 200
+
+
+def test_a_wildcard_entry_allows_subdomains_but_not_the_domain_itself(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, ALLOWED_HOSTS="*.example.com") as running:
+        statuses = [
+            running.http.get("/api/system", headers={"host": host}).status_code
+            for host in ("archive.example.com", "a.b.example.com", "example.com", "badexample.com")
+        ]
+    assert statuses == [200, 200, 400, 400]
+
+
+def test_an_ipv6_entry_matches_the_bracketed_host_a_browser_sends(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, ALLOWED_HOSTS="FD00:0::5") as running:
+        assert (
+            running.http.get("/api/system", headers={"host": "[fd00::5]:8000"}).status_code == 200
+        )
+        assert running.http.get("/api/system", headers={"host": "[fd00::6]"}).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("values", "status"),
+    [
+        ({"HOST": "0.0.0.0"}, 200),
+        ({"TRUSTED_PROXIES": "127.0.0.1"}, 400),
+        ({"HOST": "0.0.0.0", "TRUSTED_PROXIES": "10.0.0.2"}, 400),
+        ({}, 400),
+    ],
+)
+def test_with_no_allowed_hosts_any_name_passes_only_beyond_loopback_without_a_proxy(
+    tmp_path: Path, clock: FakeClock, values: dict[str, str], status: int
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, env=values) as running:
+        assert (
+            running.http.get("/api/system", headers={"host": "evil.example"}).status_code == status
+        )
+
+
+PROXY, STRANGER = ("10.0.0.2", 41000), ("192.168.1.50", 41000)
+PUBLIC_HOST = "archive.example"
+LAN = {"HOST": "0.0.0.0", "ALLOWED_HOSTS": PUBLIC_HOST, "TRUSTED_PROXIES": PROXY[0]}
+
+
+@pytest.fixture
+def lan(tmp_path: Path, clock: FakeClock, cheap_scrypt: None) -> Iterator[Server]:
+    """A server beyond loopback behind the reverse proxy at PROXY, with the owner's password."""
+    with restored_logging(), serve(tmp_path, clock, env=LAN) as running:
+        running.sql("UPDATE app_user SET password_hash = ?", cheap_owner_hash())
+        yield running
+
+
+def from_peer(
+    server: Server,
+    peer: tuple[str, int],
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: object = None,
+) -> httpx.Response:
+    """One request from peer, through the proxy-header handling uvicorn puts in front."""
+    trusted = list(server.settings.trusted_proxies)
+    app = ProxyHeadersMiddleware(server.app, trusted_hosts=trusted)  # type: ignore[arg-type]
+
+    async def send() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app, client=peer)  # type: ignore[arg-type]
+        async with httpx.AsyncClient(transport=transport, base_url=f"http://{PUBLIC_HOST}") as http:
+            return await http.request(method, path, headers=headers, json=body)
+
+    return asyncio.run(send())
+
+
+def log_in_from(
+    server: Server,
+    peer: tuple[str, int],
+    client: str,
+    password: str = OWNER_PASSWORD,
+    username: str = OWNER,
+    proto: str = "https",
+) -> httpx.Response:
+    headers = {"x-forwarded-for": client, "x-forwarded-proto": proto}
+    body = {"username": username, "password": password, "remember": False}
+    return from_peer(server, peer, "POST", "/api/session", headers, body)
+
+
+def secure_cookie(response: httpx.Response) -> bool:
+    [header] = [h for h in response.headers.get_list("set-cookie") if SESSION_COOKIE in h]
+    return "secure" in [part.strip().lower() for part in header.split(";")]
+
+
+def test_https_at_a_trusted_proxy_marks_the_session_cookie_secure(lan: Server) -> None:
+    trusted = log_in_from(lan, PROXY, "203.0.113.7")
+    assert trusted.status_code == 204 and secure_cookie(trusted)
+    plain = log_in_from(lan, PROXY, "203.0.113.7", proto="http")
+    assert plain.status_code == 204 and not secure_cookie(plain)
+    stranger = log_in_from(lan, STRANGER, "203.0.113.7")
+    assert stranger.status_code == 204 and not secure_cookie(stranger)
+
+
+def test_the_public_https_origin_passes_the_cross_site_check_only_from_the_proxy(
+    lan: Server,
+) -> None:
+    headers = {
+        "authorization": f"Bearer {lan.token}",
+        "origin": f"https://{PUBLIC_HOST}",
+        "x-forwarded-proto": "https",
+        "x-forwarded-for": "203.0.113.7",
+    }
+    body = {"LIBRARY_SPLIT": 7}
+    refused = from_peer(lan, STRANGER, "PATCH", "/api/settings", headers, body)
+    assert (refused.status_code, refused.content) == (403, CROSS_SITE)
+    assert lan.runtime.settings.current.library_split == 0
+    passed = from_peer(lan, PROXY, "PATCH", "/api/settings", headers, body)
+    assert passed.status_code == 200
+    assert lan.runtime.settings.current.library_split == 7
+
+
+def test_two_clients_behind_the_trusted_proxy_are_throttled_separately(lan: Server) -> None:
+    for number in range(10):
+        assert log_in_from(lan, PROXY, "203.0.113.1", username=f"guess-{number}").status_code == 401
+    assert log_in_from(lan, PROXY, "203.0.113.1").status_code == 429
+    assert log_in_from(lan, PROXY, "203.0.113.2").status_code == 204
+
+
+def test_clients_forwarded_by_an_untrusted_peer_share_its_throttle(lan: Server) -> None:
+    for number in range(10):
+        failed = log_in_from(lan, STRANGER, "203.0.113.1", username=f"guess-{number}")
+        assert failed.status_code == 401
+    assert log_in_from(lan, STRANGER, "203.0.113.2").status_code == 429

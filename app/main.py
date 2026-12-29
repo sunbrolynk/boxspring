@@ -15,12 +15,11 @@ from contextlib import ExitStack, asynccontextmanager
 # Third party
 from fastapi import FastAPI
 from sqlalchemy import Engine
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 # Internal
 from app import __version__
 from app.api import errors
-from app.api.middleware import AuthGate, Guard
+from app.api.middleware import AuthGate, Guard, HostCheck
 from app.api.routes.account.router import router as account_router
 from app.api.routes.health.router import router as health_router
 from app.api.routes.runs.router import router as runs_router
@@ -29,6 +28,7 @@ from app.api.routes.settings.router import router as settings_router
 from app.api.routes.setup.router import router as setup_router
 from app.api.routes.system.router import router as system_router
 from app.api.routes.tokens.router import router as tokens_router
+from app.core.config import allowed_hosts
 from app.services.auth.passwords import dummy_hash
 from app.services.nhentai.client import ImageClient
 from app.services.runs.store import recover_runs
@@ -36,11 +36,6 @@ from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
 API_PREFIX = "/api"
-# The only HOST values serve accepts.
-LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
-# Any port: a page on another site that rebinds its own name to 127.0.0.1 still sends that
-# name as Host, and is refused.
-ALLOWED_HOSTS = [f"[{host}]" if ":" in host else host for host in LOOPBACK_HOSTS]
 
 
 def create_app(
@@ -57,7 +52,8 @@ def create_app(
     """Build the app on an open database whose instance lock the caller holds.
 
     setup_digest is the SHA-256 of the setup code written for this start, None once an
-    account exists.
+    account exists. The Host names it answers to and the proxies it trusts come from the
+    settings' ALLOWED_HOSTS, HOST and TRUSTED_PROXIES.
     """
 
     def start(stack: ExitStack) -> Runtime:
@@ -118,7 +114,10 @@ def create_app(
     for router in routers:
         app.include_router(router, prefix=API_PREFIX)
     app.add_middleware(AuthGate)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    current = settings.current
+    app.add_middleware(HostCheck, allowed_hosts=allowed_hosts(current))
     # Added last, so it wraps everything, the Host refusal included.
-    app.add_middleware(Guard, access_log=settings.current.access_log)
+    app.add_middleware(
+        Guard, access_log=current.access_log, trusted_proxies=current.trusted_proxies
+    )
     return app

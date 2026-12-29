@@ -9,9 +9,12 @@ import pytest
 # Internal
 from app.core.config import (
     IGNORED_KEYS,
+    LOOPBACK_NAMES,
     SETTING_KEYS,
     ConfigError,
     SecretStr,
+    allowed_hosts,
+    is_loopback,
     load_settings,
     parse_setting,
 )
@@ -348,3 +351,177 @@ def test_an_unknown_setting_is_refused_before_its_value_is_looked_at() -> None:
     with pytest.raises(ConfigError, match="^NOPE is not a setting$"):
         parse_setting("NOPE", None)
     assert parse_setting("DOWNLOAD_WORKERS", 3) == 3
+
+
+LONGEST_NAME = ".".join(["a" * 63] * 3 + ["a" * 61])  # 253 characters, every label valid
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("archive.example, Other.Example", ("archive.example", "other.example")),
+        (["ARCHIVE.example", " *.Example.com "], ("archive.example", "*.example.com")),
+        ("xn--bcher-kva.example", ("xn--bcher-kva.example",)),
+        ("192.168.1.5", ("192.168.1.5",)),
+        ("fd00::5", ("[fd00::5]",)),
+        ("[FD00:0::5]", ("[fd00::5]",)),
+        ("[0:0::1]", ("[::1]",)),
+        ("::1", ("[::1]",)),
+        ("a" * 63 + ".example", ("a" * 63 + ".example",)),
+        (LONGEST_NAME, (LONGEST_NAME,)),
+        ("localhost", ("localhost",)),
+        ("", ()),
+        ("   ", ()),
+        ([], ()),
+    ],
+)
+def test_allowed_hosts_are_lowercased_and_ipv6_is_bracketed_and_compressed(
+    value: object, expected: tuple[str, ...]
+) -> None:
+    assert parse_setting("ALLOWED_HOSTS", value) == expected
+
+
+def test_allowed_hosts_come_as_a_toml_list_from_the_file_or_the_environment(
+    config_file: Path,
+) -> None:
+    write(config_file, 'ALLOWED_HOSTS = ["Archive.Example", "*.lan.example", "10.0.0.5"]\n')
+    from_file = load_settings({}, config_file).allowed_hosts
+    assert from_file == ("archive.example", "*.lan.example", "10.0.0.5")
+    env = {"ALLOWED_HOSTS": '["Archive.Example", "fd00::5"]'}
+    assert load_settings(env, config_file).allowed_hosts == ("archive.example", "[fd00::5]")
+    comma = load_settings({"ALLOWED_HOSTS": "a.example,b.example"}, config_file)
+    assert comma.allowed_hosts == ("a.example", "b.example")
+    assert load_settings({}, config_file.with_name("absent.toml")).allowed_hosts == ()
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("*", r"ALLOWED_HOSTS cannot be \*"),
+        ("archive.example, *", r"ALLOWED_HOSTS cannot be \*"),
+        ("*.*.example", r"ALLOWED_HOSTS entry '\*\.\*\.example' must be a host name"),
+        ("*example.com", r"ALLOWED_HOSTS entry '\*example\.com' must be a host name"),
+        ("a:80", "ALLOWED_HOSTS entry 'a:80' must be a host name"),
+        ("archive.example:8000", r"must be a host name, \*\.domain or IP address, without a port"),
+        ("[::1]:80", r"ALLOWED_HOSTS entry '\[::1\]:80' must be a host name"),
+        ("bücher.example", "ALLOWED_HOSTS entry 'bücher.example' is not ASCII"),
+        ("[10.0.0.1]", r"ALLOWED_HOSTS entry '\[10\.0\.0\.1\]' must be a host name"),
+        ("fe80::1%eth0", "ALLOWED_HOSTS entry 'fe80::1%eth0' must be a host name"),
+        ("[fe80::1%eth0]", r"ALLOWED_HOSTS entry '\[fe80::1%eth0\]' must be a host name"),
+        ("1.2.3", "ALLOWED_HOSTS entry '1.2.3' must be a host name"),
+        ("10.0.0.256", "ALLOWED_HOSTS entry '10.0.0.256' must be a host name"),
+        ("-a.example", "ALLOWED_HOSTS entry '-a.example' must be a host name"),
+        ("a-.example", "ALLOWED_HOSTS entry 'a-.example' must be a host name"),
+        ("archive..example", "ALLOWED_HOSTS entry 'archive..example' must be a host name"),
+        ("archive_x.example", "ALLOWED_HOSTS entry 'archive_x.example' must be a host name"),
+        ("a" * 64 + ".example", "ALLOWED_HOSTS entry 'a{64}.example' must be a host name"),
+        (LONGEST_NAME + "a", "ALLOWED_HOSTS entry 'a{63}.* must be a host name"),
+        ("a.example,,b.example", "ALLOWED_HOSTS has an empty entry"),
+        ("a.example,", "ALLOWED_HOSTS has an empty entry"),
+        (["a.example", " "], "ALLOWED_HOSTS has an empty entry"),
+        (5, "ALLOWED_HOSTS must be a comma-separated string or a list of strings"),
+        (["a.example", 5], "ALLOWED_HOSTS must be a comma-separated string or a list of strings"),
+    ],
+)
+def test_allowed_hosts_refuse_wildcards_ports_scopes_and_bad_names_naming_the_key(
+    value: object, message: str
+) -> None:
+    with pytest.raises(ConfigError, match=message):
+        parse_setting("ALLOWED_HOSTS", value)
+
+
+def test_allowed_hosts_refusals_stop_the_load_from_the_environment_and_the_file(
+    config_file: Path,
+) -> None:
+    with pytest.raises(ConfigError, match="ALLOWED_HOSTS cannot be"):
+        load_settings({"ALLOWED_HOSTS": "*"}, config_file)
+    write(config_file, 'ALLOWED_HOSTS = ["archive.example:8000"]\n')
+    with pytest.raises(ConfigError, match="ALLOWED_HOSTS entry 'archive.example:8000'"):
+        load_settings({}, config_file)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10.0.0.2", ("10.0.0.2/32",)),
+        ("fd00::2", ("fd00::2/128",)),
+        ("10.0.0.0/24, fd00::/64", ("10.0.0.0/24", "fd00::/64")),
+        (["10.0.0.2/32", "0.0.0.0/1"], ("10.0.0.2/32", "0.0.0.0/1")),
+        ("", ()),
+    ],
+)
+def test_trusted_proxies_are_networks_with_an_address_as_a_single_host(
+    value: object, expected: tuple[str, ...]
+) -> None:
+    assert parse_setting("TRUSTED_PROXIES", value) == expected
+
+
+def test_trusted_proxies_come_from_the_environment_or_the_file(config_file: Path) -> None:
+    write(config_file, 'TRUSTED_PROXIES = ["10.0.0.2", "fd00::/64"]\n')
+    assert load_settings({}, config_file).trusted_proxies == ("10.0.0.2/32", "fd00::/64")
+    env = {"TRUSTED_PROXIES": "10.0.1.0/24"}
+    assert load_settings(env, config_file).trusted_proxies == ("10.0.1.0/24",)
+    assert load_settings({}, config_file.with_name("absent.toml")).trusted_proxies == ()
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("*", r"TRUSTED_PROXIES entry '\*' must be an IP address or a network"),
+        ("proxy.example", "TRUSTED_PROXIES entry 'proxy.example' must be an IP address"),
+        ("10.0.0.1/24", "TRUSTED_PROXIES entry '10.0.0.1/24' .* with no host bits set"),
+        ("fe80::1%eth0", "TRUSTED_PROXIES entry 'fe80::1%eth0' must be an IP address"),
+        ("0.0.0.0/0", "TRUSTED_PROXIES entry '0.0.0.0/0' would trust every address"),
+        ("10.0.0.2, ::/0", "TRUSTED_PROXIES entry '::/0' would trust every address"),
+        ("10.0.0.2,", "TRUSTED_PROXIES has an empty entry"),
+        ([10], "TRUSTED_PROXIES must be a comma-separated string or a list of strings"),
+    ],
+)
+def test_trusted_proxies_refuse_names_everything_host_bits_and_scopes_naming_the_key(
+    value: object, message: str
+) -> None:
+    with pytest.raises(ConfigError, match=message):
+        parse_setting("TRUSTED_PROXIES", value)
+
+
+@pytest.mark.parametrize(
+    ("host", "loopback"),
+    [
+        ("127.0.0.1", True),
+        ("127.0.0.2", True),
+        ("::1", True),
+        ("localhost", True),
+        ("LocalHost", True),
+        ("0.0.0.0", False),
+        ("::", False),
+        ("192.168.1.5", False),
+        ("archive.example", False),
+        ("localhost.example", False),
+    ],
+)
+def test_only_loopback_addresses_and_localhost_count_as_this_computer(
+    host: str, loopback: bool
+) -> None:
+    assert is_loopback(host) is loopback
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({"ALLOWED_HOSTS": "archive.example"}, [*LOOPBACK_NAMES, "archive.example"]),
+        (
+            {"ALLOWED_HOSTS": "archive.example", "HOST": "0.0.0.0", "TRUSTED_PROXIES": "10.0.0.2"},
+            [*LOOPBACK_NAMES, "archive.example"],
+        ),
+        ({}, list(LOOPBACK_NAMES)),
+        ({"HOST": "::1"}, list(LOOPBACK_NAMES)),
+        ({"TRUSTED_PROXIES": "127.0.0.1"}, list(LOOPBACK_NAMES)),
+        ({"HOST": "0.0.0.0", "TRUSTED_PROXIES": "10.0.0.2"}, list(LOOPBACK_NAMES)),
+        ({"HOST": "0.0.0.0"}, ["*"]),
+        ({"HOST": "192.168.1.5"}, ["*"]),
+    ],
+)
+def test_the_server_answers_to_loopback_plus_allowed_hosts_or_any_name_only_beyond_it_unproxied(
+    env: dict[str, str], expected: list[str], tmp_path: Path
+) -> None:
+    assert allowed_hosts(load_settings(env, tmp_path / "absent.toml")) == expected
