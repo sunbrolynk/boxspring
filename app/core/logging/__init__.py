@@ -16,6 +16,7 @@ from app.core.logging.context import (
 from app.core.logging.format import (
     LEVELS,
     LINE_PATTERN,
+    UNSAFE_CONTROLS,
     LevelName,
     local_time,
     redact,
@@ -52,6 +53,7 @@ __all__ = [
     "SLOW_DB_WRITE_SECONDS",
     "SLOW_GALLERY_SECONDS",
     "SLOW_HTTP_WRITE_SECONDS",
+    "UNSAFE_CONTROLS",
     "LevelName",
     "Op",
     "bound",

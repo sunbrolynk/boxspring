@@ -143,6 +143,11 @@ def test_a_backslash_is_doubled_so_an_escaped_break_stays_readable() -> None:
     assert line.endswith("path=C:\\\\new\\\\x0a and a real\\nbreak")
 
 
+def test_terminal_controls_are_escaped_but_tab_and_printable_text_are_not() -> None:
+    line = formatted("title=\x1b[2J\x9b2J\x7f\x85\tok\xa0\xe9")
+    assert line.endswith("title=\\x1b[2J\\x9b2J\\x7f\\x85\tok\xa0\xe9")
+
+
 def test_a_line_break_in_the_message_cannot_forge_a_line() -> None:
     [line] = formatted("title=" + "\n" + FORGED).split("\n")
     assert line.endswith("title=\\n" + FORGED)

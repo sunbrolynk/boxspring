@@ -14,6 +14,7 @@ from app.cli.shared import guarded, open_store
 from app.core.config import Settings
 from app.core.logging import log_failure, run_logging
 from app.services.library.archive import archive_gallery
+from app.services.logs.reader import last_problem
 from app.services.nhentai.client import ImageClient, NhentaiClient
 from app.services.nhentai.gallery import fetch_gallery
 from app.services.nhentai.validation import parse_gallery_id
@@ -97,39 +98,45 @@ def run_failed(spec: RunSpec, event: str, error: BaseException, outcome: RunOutc
     return outcome.exit_code
 
 
-def _run(spec: RunSpec, engine: Engine, settings: Settings) -> RunResult:
-    """Execute the run on an open database.
+def _run(spec: RunSpec, engine: Engine, settings: Settings) -> tuple[RunResult, str | None]:
+    """Execute the run on an open database; the result and where its last warning or error
+    is in its log.
 
     A download records itself in the run history; it holds the instance lock, so runs left
     running by a dead process are recovered first. A metadata run may share the database
-    with the server, so it records nothing there.
+    with the server, so it records nothing there and has no log of its own to point into.
     """
+    run_id = None
     with NhentaiClient(settings.nhentai_api_key) as client, ExitStack() as stack:
         # Keyed rates wait for GET /user to accept the key; an unchecked key risks 429s.
         client.check_key()
-        run_id = None
         if spec.kind == "download":
             recover_runs(engine)
             run_id = create_run(engine, spec, settings, "cli")
             stack.enter_context(run_logging(run_id, settings.log_path))
         # The names are looked up here, so tests that replace them in this module apply.
         tools = Tools(fetch=fetch_gallery, archive=archive_gallery, image_client=ImageClient)
-        return execute(spec, settings, engine=engine, client=client, run_id=run_id, tools=tools)
+        result = execute(spec, settings, engine=engine, client=client, run_id=run_id, tools=tools)
+    return result, None if run_id is None else last_problem(settings.log_path, run_id)
 
 
 def run_command(spec: RunSpec, loaded: Settings) -> int:
     """_run, under the instance lock for a download; the summary is printed after it."""
 
-    def body() -> RunResult:
+    def body() -> tuple[RunResult, str | None]:
         with open_store(loaded, lock=spec.kind == "download") as (engine, service):
             return _run(spec, engine, service.current)
 
     def failed(error: BaseException, outcome: RunOutcome) -> int:
         return run_failed(spec, f"{spec.kind} run stopped", error, outcome)
 
-    result = guarded(body, failed)
-    if isinstance(result, int):
-        return result
-    if result.completed:
-        print(_summary(spec.kind, result))
+    ended = guarded(body, failed)
+    if isinstance(ended, int):
+        return ended
+    result, problem = ended
+    told = [_summary(spec.kind, result)] if result.completed else []
+    if problem is not None:
+        told.append(f"see {problem}")
+    if told:
+        print("; ".join(told))
     return result.outcome.exit_code

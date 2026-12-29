@@ -9,7 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 # Internal
-from app.core.files import plain_stat, regular_or_absent, remove_regular
+from app.core.files import (
+    LinkLoopError,
+    plain_stat,
+    regular_or_absent,
+    remove_regular,
+    resolves_inside,
+)
 
 
 def in_the_way(tmp_path: Path, kind: str) -> Path:
@@ -100,3 +106,25 @@ def test_plain_stat_returns_the_stat_of_the_kind_asked_for(tmp_path: Path) -> No
     (tmp_path / "link").symlink_to(tmp_path / "folder")
     with pytest.raises(FileExistsError, match="in the way and not a folder"):
         plain_stat(tmp_path / "link", stat.S_ISDIR)
+
+
+def test_resolves_inside_follows_links_both_ways(tmp_path: Path) -> None:
+    folder = tmp_path / "folder"
+    (folder / "sub").mkdir(parents=True)
+    (tmp_path / "into").symlink_to(folder)
+    (folder / "out").symlink_to(tmp_path)
+    assert resolves_inside(folder / "sub" / "new", folder)
+    assert resolves_inside(tmp_path / "into" / "new", folder)
+    assert resolves_inside(folder / "sub" / ".." / "new", folder)
+    assert not resolves_inside(folder / "out" / "new", folder)
+    assert not resolves_inside(folder / ".." / "new", folder)
+    assert not resolves_inside(tmp_path / "folder-beside", folder)
+
+
+def test_resolves_inside_refuses_a_link_loop(tmp_path: Path) -> None:
+    (tmp_path / "a").symlink_to(tmp_path / "b")
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    with pytest.raises(LinkLoopError, match="symlink loop"):
+        resolves_inside(tmp_path / "a" / "x", tmp_path)
+    with pytest.raises(LinkLoopError):
+        resolves_inside(tmp_path / "x", tmp_path / "a")
