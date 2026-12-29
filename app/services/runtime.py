@@ -1,5 +1,6 @@
 """Everything the server holds for its lifetime: one pacer, one API client, one image client,
-one pause and one run worker, plus the run queue and key operations the API calls.
+one pause, one run worker and one login throttle, plus the run queue, key and setup operations
+the API calls.
 """
 
 # Standard library
@@ -17,6 +18,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from app import __version__
 from app.core.config import MAX_WORKERS, ConfigError, SecretStr
 from app.core.logging import log_failure
+from app.db.session import write
+from app.services.auth import setup
+from app.services.auth.accounts import Client
+from app.services.auth.credentials import prune_sessions
+from app.services.auth.errors import SetupClosedError
+from app.services.auth.throttle import Throttle
 from app.services.library.pages import Pause
 from app.services.nhentai.client import ImageClient, KeyState, NhentaiClient, Pacer
 from app.services.runs import store
@@ -62,6 +69,7 @@ class Runtime:
         images: ImageClient | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        setup_digest: bytes | None = None,
     ) -> None:
         self.engine = engine
         self.settings = settings
@@ -75,6 +83,9 @@ class Runtime:
         self.images = ImageClient(MAX_WORKERS) if images is None else images
         self.pause = Pause(sleep=sleep, clock=clock)
         self._healthy: bool | None = None
+        self.throttle = Throttle(clock)
+        self._setup_lock = threading.Lock()
+        self._setup_digest = setup_digest
         self.worker = Worker(
             engine, settings, lambda: self.client, self.images, self.pause, self.housekeeping
         )
@@ -97,6 +108,26 @@ class Runtime:
             self.pacer.key_state = KeyState.NONE if key is None else KeyState.UNVERIFIED
         return self.check_key(KEY_CHECK_WAIT_SECONDS)
 
+    def claim_setup(self, code: str, username: str, password: str, client: Client) -> str:
+        """Create the first account with the setup code; the code works once, then never."""
+        with self._setup_lock:
+            try:
+                secret = setup.claim(
+                    self.engine,
+                    self._setup_digest,
+                    self.throttle,
+                    code,
+                    username,
+                    password,
+                    database_path=self.settings.current.database_path,
+                    client=client,
+                )
+            except SetupClosedError:
+                self._setup_digest = None
+                raise
+            self._setup_digest = None
+        return secret
+
     def housekeeping(self) -> None:
         """After each run: close API clients a key change replaced, prune the run history."""
         with self._client_lock:
@@ -106,6 +137,12 @@ class Runtime:
         self.prune()
 
     def prune(self) -> None:
+        """Drop old run history and ended sessions; a database failure is logged, not raised."""
+        try:
+            with write(self.engine) as connection:
+                prune_sessions(connection)
+        except SQLAlchemyError as error:
+            log_failure(log, "session prune failed", error)
         settings = self.settings.current
         try:
             store.prune(

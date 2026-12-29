@@ -1,6 +1,7 @@
 """Shared fixtures: a fake clock, mocked nhentai and image clients, and the Rust baseline DB."""
 
 # Standard library
+import functools
 import json
 import sqlite3
 import threading
@@ -15,6 +16,7 @@ import pytest
 
 # Internal
 from app.core.config import SecretStr
+from app.services.auth import passwords
 from app.services.nhentai.client import ImageClient, NhentaiClient
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -44,6 +46,25 @@ def no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
     yield
     assert attempts == [], f"real network requests attempted: {attempts}"
+
+
+CHEAP_N_LOG2, CHEAP_PARALLELISM = 10, 1
+
+
+@functools.cache
+def _cheap_dummy_hash() -> str:
+    return passwords.hash_password("no password matches this one 5d1c")
+
+
+@pytest.fixture
+def cheap_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """scrypt at n=2**10, p=1, for tests where the hash itself is not under test.
+
+    The real parameters take about 0.3 s a hash; a stored hash at these counts as current.
+    """
+    monkeypatch.setattr(passwords, "N_LOG2", CHEAP_N_LOG2)
+    monkeypatch.setattr(passwords, "PARALLELISM", CHEAP_PARALLELISM)
+    monkeypatch.setattr(passwords, "dummy_hash", _cheap_dummy_hash)
 
 
 def load_json(name: str) -> Any:

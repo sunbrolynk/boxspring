@@ -12,6 +12,16 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app.core.config import ConfigError
 from app.core.logging import log_failure
+from app.services.auth.errors import (
+    AccountExistsError,
+    AuthError,
+    BusyError,
+    ForbiddenError,
+    NoAccountError,
+    RuleError,
+    SetupClosedError,
+    ThrottledError,
+)
 from app.services.runs.spec import TooManyIdsError
 from app.services.runtime import NotFoundError, QueueFullError, RunStateError
 from app.services.settings import SettingLockedError
@@ -25,6 +35,14 @@ STATUSES: dict[type[Exception], int] = {
     QueueFullError: 409,
     RunStateError: 409,
     TooManyIdsError: 413,
+    AuthError: 401,
+    ForbiddenError: 403,
+    ThrottledError: 429,
+    BusyError: 503,
+    RuleError: 422,
+    AccountExistsError: 409,
+    NoAccountError: 409,
+    SetupClosedError: 404,
 }
 
 
@@ -40,7 +58,8 @@ def _validation_error(_request: Request, error: Exception) -> JSONResponse:
 
 def _domain_error(_request: Request, error: Exception) -> JSONResponse:
     status = next(code for kind, code in STATUSES.items() if isinstance(error, kind))
-    return JSONResponse({"detail": str(error)}, status_code=status)
+    headers: dict[str, str] | None = getattr(error, "headers", None)
+    return JSONResponse({"detail": str(error)}, status_code=status, headers=headers)
 
 
 def _database_error(request: Request, error: Exception) -> JSONResponse:

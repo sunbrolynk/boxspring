@@ -17,6 +17,7 @@ from typing import Literal
 # Third party
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine
 
 # Internal
@@ -53,6 +54,12 @@ def _alembic_config(connection: Connection) -> Config:
     return config
 
 
+def _known_revisions() -> set[str]:
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS_DIR))
+    return {script.revision for script in ScriptDirectory.from_config(config).walk_revisions()}
+
+
 def _pragma(conn: sqlite3.Connection, pragma: Pragma, table: str) -> list[tuple[object, ...]]:
     return conn.execute(_PRAGMA_QUERIES[pragma], (table,)).fetchall()
 
@@ -79,6 +86,9 @@ def _rust_mismatch(conn: sqlite3.Connection, tables: set[str]) -> str | None:
 def inspect_database(path: Path) -> DbState:
     """Classify the file at path without writing to it; raise if it cannot be adopted.
 
+    A revision this build does not know is refused too: an older build would open a newer
+    database without the logins the newer one added.
+
     The read-only open can still create -shm and -wal sidecars beside a WAL database.
     """
     if not path.exists() or path.stat().st_size == 0:
@@ -90,10 +100,20 @@ def inspect_database(path: Path) -> DbState:
                 for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
             if "alembic_version" in tables:
-                return "alembic"
-            if not tables:
+                stamped = {
+                    row for (row,) in conn.execute("SELECT version_num FROM alembic_version")
+                }
+                unknown = stamped - _known_revisions()
+                if not unknown:
+                    return "alembic"
+                problem: str | None = (
+                    f"it was upgraded by a newer version of this app (revision "
+                    f"{', '.join(sorted(map(str, unknown)))}); use that version or newer"
+                )
+            elif not tables:
                 return "fresh"
-            problem = _rust_mismatch(conn, tables)
+            else:
+                problem = _rust_mismatch(conn, tables)
     except sqlite3.Error as error:
         raise DatabaseError(f"{path} could not be read as SQLite: {error}") from error
     if problem:

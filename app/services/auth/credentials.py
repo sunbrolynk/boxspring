@@ -1,0 +1,402 @@
+"""Browser sessions and API tokens: issue, resolve and revoke, all in app_token.
+
+A secret is shown once and only its SHA-256 is stored. Every request reads the database, so a
+revocation or a reset from the command line applies on the very next request.
+"""
+
+# Standard library
+import hashlib
+import logging
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+# Third party
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    CursorResult,
+    Engine,
+    delete,
+    exists,
+    false,
+    insert,
+    literal,
+    or_,
+    select,
+    update,
+)
+
+# Internal
+from app.db.app_models import AppToken, AppUser, as_text
+from app.db.session import write
+from app.services.auth.errors import RuleError, ScopeTooWideError
+from app.services.auth.scopes import Scope, role_scope
+
+log = logging.getLogger("app.auth")
+
+Kind = Literal["session", "token"]
+SESSION_COOKIE = "nha_session"
+TOKEN_PREFIX = "nha_"
+SESSION_IDLE, SESSION_MAX = timedelta(hours=1), timedelta(hours=24)
+REMEMBER_IDLE, REMEMBER_MAX = timedelta(days=7), timedelta(days=30)
+TOUCH_EVERY = timedelta(minutes=1)
+TOKEN_DAYS_DEFAULT, TOKEN_DAYS_MAX = 90, 3650
+NAME_MAX = 64
+USER_AGENT_MAX = 200
+_SECRET = r"[A-Za-z0-9_-]{43}"
+_SHAPES: dict[Kind, re.Pattern[str]] = {
+    "session": re.compile(_SECRET),
+    "token": re.compile(TOKEN_PREFIX + _SECRET),
+}
+_TOKEN_COLUMNS = (
+    AppToken.id,
+    AppToken.user_id,
+    AppToken.name,
+    AppToken.scope,
+    AppToken.display_prefix,
+    AppToken.created_at,
+    AppToken.last_used_at,
+    AppToken.expires_at,
+    AppToken.revoked_at,
+)
+
+
+@dataclass(frozen=True)
+class TokenRequest:
+    """What a new API token is asked to be."""
+
+    name: str
+    scope: Scope
+    expires_days: int = TOKEN_DAYS_DEFAULT
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who sent a request: the account, the credential and what it may do."""
+
+    user_id: int
+    username: str
+    credential_id: int
+    kind: Kind
+    scope: Scope
+
+
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def stamp() -> str:
+    """now() as the text the time columns hold."""
+    return as_text(now())
+
+
+def _parse_time(value: object) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def lifetimes(remember: bool) -> tuple[timedelta, timedelta]:
+    """A session's idle and absolute lifetimes."""
+    return (REMEMBER_IDLE, REMEMBER_MAX) if remember else (SESSION_IDLE, SESSION_MAX)
+
+
+def authenticate(engine: Engine, authorization: str | None, cookie: str | None) -> Caller | None:
+    """The caller behind a request's Authorization header or, only without one, its cookie.
+
+    A header that is there but wrong never falls back to the cookie.
+    """
+    if authorization is not None:
+        scheme, _, secret = authorization.partition(" ")
+        if scheme.lower() != "bearer":
+            return None
+        return resolve(engine, secret.strip(), "token")
+    if cookie is None:
+        return None
+    return resolve(engine, cookie, "session")
+
+
+def resolve(engine: Engine, secret: str, kind: Kind) -> Caller | None:
+    """The live credential of this kind whose secret this is, or None; marks it used."""
+    if not _SHAPES[kind].fullmatch(secret):
+        return None
+    query = (
+        select(
+            AppToken.id,
+            AppToken.user_id,
+            AppToken.kind,
+            AppToken.scope,
+            AppToken.last_used_at,
+            AppToken.expires_at,
+            AppToken.revoked_at,
+            AppToken.remember,
+            AppUser.role,
+            AppUser.username,
+        )
+        .join(AppUser, AppUser.id == AppToken.user_id)
+        .where(AppToken.token_hash == _digest(secret))
+    )
+    with engine.connect() as connection:
+        row = connection.execute(query).first()
+    if row is None or row.kind != kind or row.revoked_at is not None:
+        return None
+    # Rows are read back untrusted: an unknown word or an unreadable time denies.
+    scope, widest = Scope.parse(row.scope), role_scope(row.role)
+    expires, last_used = _parse_time(row.expires_at), _parse_time(row.last_used_at)
+    moment = now()
+    if scope is None or widest is None or expires is None or expires <= moment:
+        return None
+    if kind == "session":
+        idle, _absolute = lifetimes(bool(row.remember))
+        if last_used is None or last_used + idle <= moment:
+            return None
+    # The same rule as the WHERE below: a credential last used a full minute ago is touched.
+    if last_used is None or last_used + TOUCH_EVERY <= moment:
+        with write(engine) as connection:
+            connection.execute(
+                update(AppToken)
+                .where(
+                    AppToken.id == row.id,
+                    or_(
+                        AppToken.last_used_at.is_(None),
+                        AppToken.last_used_at <= as_text(moment - TOUCH_EVERY),
+                    ),
+                )
+                .values(last_used_at=as_text(moment))
+            )
+    return Caller(row.user_id, row.username, row.id, kind, min(scope, widest))
+
+
+def prune_sessions(connection: Connection) -> int:
+    """Delete sessions past their absolute or idle lifetime; returns how many."""
+    moment = now()
+    ended = or_(
+        AppToken.expires_at.is_(None),
+        AppToken.expires_at <= as_text(moment),
+        AppToken.revoked_at.is_not(None),
+        AppToken.last_used_at.is_(None),
+        (AppToken.remember == false()) & (AppToken.last_used_at <= as_text(moment - SESSION_IDLE)),
+        (AppToken.remember != false()) & (AppToken.last_used_at <= as_text(moment - REMEMBER_IDLE)),
+    )
+    return connection.execute(delete(AppToken).where(AppToken.kind == "session", ended)).rowcount
+
+
+def _insert_token(
+    connection: Connection, values: dict[str, object], condition: ColumnElement[bool] | None
+) -> CursorResult[Any]:
+    """INSERT ... SELECT the values, written only when condition holds."""
+    columns = AppToken.__table__.c
+    query = select(*(literal(value, columns[name].type) for name, value in values.items()))
+    if condition is not None:
+        query = query.where(condition)
+    return connection.execute(insert(AppToken).from_select(list(values), query))
+
+
+def insert_session(
+    connection: Connection,
+    user_id: int,
+    *,
+    remember: bool,
+    ip: str | None,
+    user_agent: str | None,
+    verified_hash: str | None = None,
+) -> str | None:
+    """A new session for user_id inside the caller's transaction; returns its secret.
+
+    With verified_hash the row is only written while the account still has that password
+    hash, so a password change that commits first wins; None then means no session.
+    """
+    secret = secrets.token_urlsafe(32)
+    moment = now()
+    _idle, absolute = lifetimes(remember)
+    condition = None
+    if verified_hash is not None:
+        condition = exists().where(AppUser.id == user_id, AppUser.password_hash == verified_hash)
+    values: dict[str, object] = {
+        "user_id": user_id,
+        "kind": "session",
+        "name": None,
+        "scope": Scope.ADMIN.word,
+        "token_hash": _digest(secret),
+        "display_prefix": None,
+        "created_at": as_text(moment),
+        "last_used_at": as_text(moment),
+        "expires_at": as_text(moment + absolute),
+        "revoked_at": None,
+        "remember": remember,
+        "ip": ip,
+        "user_agent": None if user_agent is None else user_agent[:USER_AGENT_MAX],
+    }
+    result = _insert_token(connection, values, condition)
+    return secret if result.rowcount == 1 else None
+
+
+def issue_session(
+    engine: Engine,
+    user_id: int,
+    verified_hash: str,
+    *,
+    remember: bool,
+    ip: str | None,
+    user_agent: str | None,
+) -> str | None:
+    """Prune ended sessions and start a new one, both in one transaction."""
+    with write(engine) as connection:
+        prune_sessions(connection)
+        return insert_session(
+            connection,
+            user_id,
+            remember=remember,
+            ip=ip,
+            user_agent=user_agent,
+            verified_hash=verified_hash,
+        )
+
+
+def list_sessions(engine: Engine, user_id: int, current_id: int) -> list[dict[str, Any]]:
+    query = (
+        select(
+            AppToken.id,
+            AppToken.created_at,
+            AppToken.last_used_at,
+            AppToken.expires_at,
+            AppToken.remember,
+            AppToken.ip,
+            AppToken.user_agent,
+        )
+        .where(AppToken.user_id == user_id, AppToken.kind == "session")
+        .order_by(AppToken.id)
+    )
+    with engine.connect() as connection:
+        rows = connection.execute(query).mappings()
+        return [
+            {**row, "remember": bool(row["remember"]), "current": row["id"] == current_id}
+            for row in rows
+        ]
+
+
+def end_session(engine: Engine, user_id: int, session_id: int, *, reason: str) -> bool:
+    """Delete one of user_id's sessions; False when it has no such session."""
+    with write(engine) as connection:
+        result = connection.execute(
+            delete(AppToken).where(
+                AppToken.id == session_id,
+                AppToken.user_id == user_id,
+                AppToken.kind == "session",
+            )
+        )
+    if result.rowcount:
+        log.info("session ended reason=%s user_id=%d session_id=%d", reason, user_id, session_id)
+    return bool(result.rowcount)
+
+
+def end_every_session(engine: Engine, user_id: int) -> int:
+    """Sign user_id out everywhere, the current session included."""
+    with write(engine) as connection:
+        ended = end_all_sessions(connection, user_id)
+    log.info("sessions ended reason=everywhere user_id=%d count=%d", user_id, ended)
+    return ended
+
+
+def end_all_sessions(connection: Connection, user_id: int) -> int:
+    """Delete every session of user_id inside the caller's transaction."""
+    return connection.execute(
+        delete(AppToken).where(AppToken.user_id == user_id, AppToken.kind == "session")
+    ).rowcount
+
+
+def _checked_name(name: str) -> str:
+    stripped = name.strip()
+    if not 1 <= len(stripped) <= NAME_MAX or not stripped.isprintable():
+        raise RuleError(f"a token name is 1 to {NAME_MAX} printable characters")
+    return stripped
+
+
+def create_token(
+    engine: Engine, user_id: int, token: TokenRequest, *, via: str
+) -> tuple[str, dict[str, Any]]:
+    """A new API token for user_id, no wider than the account's role; the secret and its row."""
+    name, scope, expires_days = _checked_name(token.name), token.scope, token.expires_days
+    if not 1 <= expires_days <= TOKEN_DAYS_MAX:
+        raise RuleError(f"a token expires in 1 to {TOKEN_DAYS_MAX} days")
+    secret = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    moment = now()
+    with write(engine) as connection:
+        role = connection.execute(select(AppUser.role).where(AppUser.id == user_id)).scalar()
+        widest = role_scope(role)
+        if widest is None or scope > widest:
+            raise ScopeTooWideError(widest or Scope.READ)
+        result = connection.execute(
+            insert(AppToken).values(
+                user_id=user_id,
+                kind="token",
+                name=name,
+                scope=scope.word,
+                token_hash=_digest(secret),
+                display_prefix=secret[: len(TOKEN_PREFIX) + 8],
+                created_at=as_text(moment),
+                last_used_at=None,
+                expires_at=as_text(moment + timedelta(days=expires_days)),
+                revoked_at=None,
+                remember=False,
+                ip=None,
+                user_agent=None,
+            )
+        )
+        token_id = result.lastrowid
+    log.info(
+        "token created token_id=%d name=%s scope=%s user_id=%d via=%s",
+        token_id,
+        name,
+        scope.word,
+        user_id,
+        via,
+    )
+    [row] = [token for token in list_tokens(engine) if token["id"] == token_id]
+    return secret, row
+
+
+def list_tokens(engine: Engine, user_id: int | None = None) -> list[dict[str, Any]]:
+    """API tokens, revoked ones included; every account's when user_id is None."""
+    query = select(*_TOKEN_COLUMNS).where(AppToken.kind == "token").order_by(AppToken.id)
+    if user_id is not None:
+        query = query.where(AppToken.user_id == user_id)
+    with engine.connect() as connection:
+        return [dict(row) for row in connection.execute(query).mappings()]
+
+
+def revoke_token(engine: Engine, token_id: int, user_id: int | None = None, *, via: str) -> bool:
+    """Mark a live token revoked; False when there is no such live token (for user_id)."""
+    statement = (
+        update(AppToken)
+        .where(AppToken.id == token_id, AppToken.kind == "token", AppToken.revoked_at.is_(None))
+        .values(revoked_at=stamp())
+    )
+    if user_id is not None:
+        statement = statement.where(AppToken.user_id == user_id)
+    with write(engine) as connection:
+        result = connection.execute(statement)
+    if result.rowcount:
+        log.info("token revoked token_id=%d via=%s", token_id, via)
+    return bool(result.rowcount)
+
+
+def revoke_all_tokens(connection: Connection, user_id: int) -> int:
+    """Revoke every live token of user_id inside the caller's transaction."""
+    return connection.execute(
+        update(AppToken)
+        .where(
+            AppToken.user_id == user_id,
+            AppToken.kind == "token",
+            AppToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=stamp())
+    ).rowcount

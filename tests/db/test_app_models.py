@@ -16,6 +16,7 @@ from app.db.app_models import AppBase
 from app.db.models import Base
 from app.db.rust_schema import TABLE_NAMES
 from app.db.session import make_engine
+from app.services.auth.accounts import username_key
 from tests.conftest import build_rust_db, rows
 
 RUST_TABLES = ("_sqlx_migrations", *TABLE_NAMES)
@@ -86,7 +87,7 @@ def test_upgrading_from_0001_to_0002_keeps_every_rust_row(tmp_path: Path) -> Non
             conn.execute(f"INSERT INTO {table} SELECT * FROM rust.{table}")
     before = rust_state(path)
     assert app_tables(path) == set()
-    upgrade(path, "head")
+    upgrade(path, "0002")
     assert rust_state(path) == before
     assert rows(path, "SELECT version_num FROM alembic_version") == [("0002",)]
     assert app_tables(path) == {"app_setting", "app_run", "app_run_item"}
@@ -126,7 +127,7 @@ def test_the_migration_creates_exactly_what_the_app_models_declare(tmp_path: Pat
         engine.dispose()
 
 
-def test_downgrading_below_0002_raises_and_leaves_the_app_tables(tmp_path: Path) -> None:
+def test_downgrading_from_head_raises_and_leaves_the_app_tables(tmp_path: Path) -> None:
     path = tmp_path / "db.sqlite"
     prepare_database(path).dispose()
     engine = make_engine(path)
@@ -136,5 +137,83 @@ def test_downgrading_below_0002_raises_and_leaves_the_app_tables(tmp_path: Path)
                 command.downgrade(_alembic_config(connection), BASELINE_REVISION)
     finally:
         engine.dispose()
-    assert app_tables(path) == {"app_setting", "app_run", "app_run_item"}
-    assert rows(path, "SELECT version_num FROM alembic_version") == [("0002",)]
+    assert app_tables(path) == {
+        "app_setting",
+        "app_run",
+        "app_run_item",
+        "app_user",
+        "app_token",
+    }
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0003",)]
+
+
+APP_ROWS = {
+    "app_setting": "SELECT * FROM app_setting ORDER BY key",
+    "app_run": "SELECT * FROM app_run ORDER BY id",
+    "app_run_item": "SELECT * FROM app_run_item ORDER BY run_id, gallery_id",
+}
+
+
+def test_upgrading_from_0002_to_0003_keeps_the_rust_state_and_every_app_row(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "db.sqlite"
+    upgrade(path, BASELINE_REVISION)
+    rust = build_rust_db(tmp_path / "rust.sqlite")
+    upgrade(path, "0002")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("ATTACH DATABASE ? AS rust", (str(rust),))
+        for table in TABLE_NAMES:
+            conn.execute(f"INSERT INTO {table} SELECT * FROM rust.{table}")
+        conn.execute("INSERT INTO app_setting (key, value, updated_at) VALUES ('X', '1', 't')")
+        conn.execute(
+            "INSERT INTO app_run (trigger, kind, status, options_json, source_json, ids_total, "
+            "saved, skipped, not_found, failed, truncated, queued_at) "
+            "VALUES ('cli', 'download', 'succeeded', '{}', '{}', 1, 1, 0, 0, 0, 0, 't')"
+        )
+        conn.execute(
+            "INSERT INTO app_run_item (run_id, gallery_id, position, status) "
+            "VALUES (1, 300000, 0, 'saved')"
+        )
+    rust_before = rust_state(path)
+    app_before = {table: rows(path, query) for table, query in APP_ROWS.items()}
+    assert all(app_before.values())
+    upgrade(path, "0003")
+    assert rust_state(path) == rust_before
+    assert {table: rows(path, query) for table, query in APP_ROWS.items()} == app_before
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0003",)]
+    assert {"app_user", "app_token"} <= app_tables(path)
+    assert rows(path, "SELECT count(*) FROM app_user") == [(0,)]
+
+
+def test_two_accounts_with_the_same_casefolded_name_cannot_both_exist(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    prepare_database(path).dispose()
+    insert = (
+        "INSERT INTO app_user (username, username_key, password_hash, password_changed_at, "
+        "created_at, updated_at) VALUES (?, ?, 'h', 't', 't', 't')"
+    )
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(insert, ("Owner", username_key("Owner")))
+        conn.execute(insert, ("Other", username_key("Other")))
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"), conn:
+            conn.execute(insert, ("OWNER", username_key("OWNER")))
+    assert rows(path, "SELECT username, role FROM app_user ORDER BY id") == [
+        ("Owner", "admin"),
+        ("Other", "admin"),
+    ]
+
+
+def test_two_tokens_with_the_same_secret_hash_cannot_both_exist(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    prepare_database(path).dispose()
+    insert = (
+        "INSERT INTO app_token (user_id, kind, scope, token_hash, created_at, remember) "
+        "VALUES (1, 'token', 'read', ?, 't', 0)"
+    )
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(insert, ("a" * 64,))
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"), conn:
+            conn.execute(insert, ("a" * 64,))

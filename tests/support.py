@@ -1,6 +1,7 @@
 """Server test harness: settings under one folder, a fake nhentai and the app under TestClient."""
 
 # Standard library
+import functools
 import logging
 import sqlite3
 import threading
@@ -27,11 +28,17 @@ __all__ = ["TestClient"]
 from app.core.config import SecretStr, Settings, load_settings
 from app.db.adopt import prepare_database
 from app.main import create_app
+from app.services.auth import accounts, credentials, passwords
+from app.services.auth.credentials import SESSION_COOKIE
+from app.services.auth.passwords import hash_password
+from app.services.auth.scopes import Scope
+from app.services.auth.setup import write_setup_code
 from app.services.nhentai.client import ImageClient, NhentaiClient, Pacer
 from app.services.runtime import Runtime
 from app.services.settings import SettingsService
 from tests.conftest import FakeCdn, FakeClock, json_response, load_json
 
+OWNER, OWNER_PASSWORD = "owner", "a long test password 7f3e9c"
 GALLERIES = (300000, 500000, 698330)
 CDN_SERVERS = ["https://i1.nhentai.net"]
 RUN_ROW = (
@@ -120,6 +127,7 @@ class Server:
     clock: FakeClock
     root: Path
     built: list[NhentaiClient] = field(default_factory=list)
+    token: str | None = None
 
     @property
     def runtime(self) -> Runtime:
@@ -150,6 +158,53 @@ class Server:
         return cursor.lastrowid
 
 
+@functools.cache
+def owner_hash() -> str:
+    """OWNER_PASSWORD hashed once per test process; each scrypt takes a noticeable moment."""
+    return hash_password(OWNER_PASSWORD)
+
+
+@functools.cache
+def cheap_owner_hash() -> str:
+    """OWNER_PASSWORD at the cheap_scrypt parameters; call it only under that fixture."""
+    assert passwords.N_LOG2 < 15, "cheap_owner_hash needs the cheap_scrypt fixture"
+    return hash_password(OWNER_PASSWORD)
+
+
+def log_in(
+    http: TestClient,
+    password: str = OWNER_PASSWORD,
+    *,
+    username: str = OWNER,
+    remember: bool = False,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """POST /session; the client keeps no cookie, so each test says which one it sends."""
+    body = {"username": username, "password": password, "remember": remember}
+    response: httpx.Response = http.post("/api/v1/session", json=body, headers=headers)
+    http.cookies.clear()
+    return response
+
+
+def session_of(response: httpx.Response) -> str:
+    """The session secret a response set."""
+    secret = response.cookies.get(SESSION_COOKIE)
+    assert secret, f"no {SESSION_COOKIE} cookie in {response.headers.get_list('set-cookie')}"
+    return secret
+
+
+def cookie(secret: str) -> dict[str, str]:
+    return {"Cookie": f"{SESSION_COOKIE}={secret}"}
+
+
+def add_owner(engine: Engine) -> str:
+    """The account OWNER and an admin API token for it, made through the services."""
+    user_id = accounts.insert_first_account(engine, OWNER, owner_hash(), via="test")
+    request = credentials.TokenRequest("tests", Scope.ADMIN)
+    secret, _row = credentials.create_token(engine, user_id, request, via="test")
+    return secret
+
+
 @contextmanager
 def serve(
     root: Path,
@@ -159,9 +214,14 @@ def serve(
     api: Nhentai | None = None,
     cdn: FakeCdn | None = None,
     access_log: bool = False,
+    auth: bool = True,
     **values: str,
 ) -> Iterator[Server]:
-    """The app under TestClient with its worker not started; drive runtime.worker.run_next()."""
+    """The app under TestClient with its worker not started; drive runtime.worker.run_next().
+
+    With auth the account OWNER exists and every request carries its admin API token; without,
+    there is no account and setup-code.txt holds this start's setup code.
+    """
     env = env or {}
     loaded = settings_for(root, ACCESS_LOG=str(access_log).lower(), **env, **values)
     engine = prepare_database(loaded.database_path)
@@ -171,6 +231,9 @@ def serve(
     cdn = cdn or FakeCdn()
     factory = client_factory(api, clock)
     images = ImageClient(5, transport=httpx.MockTransport(cdn), clock=clock)
+    token = add_owner(engine) if auth else None
+    digest = None if auth else write_setup_code(engine, loaded.database_path)
+    headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     app = create_app(
         engine=engine,
         settings=service,
@@ -179,10 +242,11 @@ def serve(
         clock=clock,
         sleep=clock.sleep,
         start_worker=False,
+        setup_digest=digest,
     )
     try:
         # The app answers only to this computer's own names.
-        with TestClient(app, base_url="http://127.0.0.1") as http:
+        with TestClient(app, base_url="http://127.0.0.1", headers=headers) as http:
             yield Server(
                 app,
                 http,
@@ -193,6 +257,7 @@ def serve(
                 clock,
                 root,
                 factory.built,  # type: ignore[attr-defined]
+                token,
             )
     finally:
         engine.dispose()

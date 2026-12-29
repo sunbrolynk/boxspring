@@ -15,9 +15,9 @@ def is_gallery_id(value: object) -> TypeGuard[int]:
     return is_int_in(value, 1, MAX_ID)
 
 
-def parse_decimal(text: str) -> int | None:
-    """The int in a string of ASCII digits short enough to be an id, else None."""
-    if 0 < len(text) <= MAX_DIGITS and text.isascii() and text.isdigit():
+def parse_decimal(text: str, *, max_digits: int = MAX_DIGITS) -> int | None:
+    """The int in a string of at most max_digits ASCII digits, else None."""
+    if 0 < len(text) <= max_digits and text.isascii() and text.isdigit():
         return int(text)
     return None
 

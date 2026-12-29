@@ -8,13 +8,25 @@ from typing import Any
 
 # Third party
 import pytest
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 # Internal
 from app.core.logging import configure_logging
+from app.services.auth import credentials
+from app.services.auth.credentials import TokenRequest
+from app.services.auth.scopes import Scope
+from app.services.auth.setup import setup_path
 from app.services.runs import store
 from tests.conftest import FakeClock
-from tests.support import Server, restored_logging, serve
+from tests.support import (
+    OWNER_PASSWORD,
+    Server,
+    cookie,
+    log_in,
+    restored_logging,
+    serve,
+    session_of,
+)
 
 SENTINEL = "sentinel-key-6f1d2c9a"
 
@@ -188,3 +200,125 @@ def test_a_database_error_on_any_route_is_a_503_with_one_log_line(
         "request failed on the database path=/api/v1/runs error_type=OperationalError"
     )
     assert server.http.get("/api/v1/system").status_code == 200
+
+
+WRONG_PASSWORD = "sentinel-wrong-password-a81f"
+FIRST_PASSWORD = "sentinel-first-password-73c2"
+SECOND_PASSWORD = "sentinel-second-password-0d5e"
+
+
+@pytest.fixture
+def first_start(tmp_path: Path, clock: FakeClock, cheap_scrypt: None) -> Iterator[Server]:
+    """No account yet, the access log on and every line also in log/server.log."""
+    with restored_logging():
+        configure_logging(True, tmp_path / "log")
+        with serve(tmp_path, clock, auth=False, access_log=True) as running:
+            yield running
+
+
+def test_no_password_code_token_or_cookie_reaches_a_log_an_answer_or_the_database(
+    first_start: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    server, http = first_start, first_start.http
+    code = setup_path(server.settings.database_path).read_text(encoding="ascii").strip()
+    answers: list[str] = []
+    secrets: list[str] = [code, WRONG_PASSWORD, FIRST_PASSWORD, SECOND_PASSWORD]
+
+    def send(
+        method: str, path: str, body: object = None, once: bool = False, **options: Any
+    ) -> Any:
+        response = http.request(method, path, json=body, **options)
+        http.cookies.clear()
+        if once:
+            # Set-Cookie and a new token's body are the one place each secret is handed over.
+            answers.append(repr([(k, v) for k, v in response.headers.items() if k != "set-cookie"]))
+            if "set-cookie" in response.headers:
+                secrets.append(session_of(response))
+        else:
+            answers.append(response.text + repr(dict(response.headers)))
+        return response
+
+    def claim(setup_code: str, once: bool = False) -> Any:
+        body = {"code": setup_code, "username": "sweeper", "password": FIRST_PASSWORD}
+        return send("POST", "/api/v1/setup", body, once=once)
+
+    claim(code[::-1])
+    claim(code, once=True)
+    send("POST", "/api/v1/session", {"username": "sweeper", "password": WRONG_PASSWORD})
+    send("POST", "/api/v1/session", {"username": "nobody", "password": FIRST_PASSWORD})
+    login = {"username": "sweeper", "password": FIRST_PASSWORD, "remember": True}
+    session = cookie(session_of(send("POST", "/api/v1/session", login, once=True)))
+    for scope, extra in (("read", {}), ("admin", {"current_password": FIRST_PASSWORD})):
+        made = send(
+            "POST",
+            "/api/v1/tokens",
+            {"name": scope, "scope": scope, **extra},
+            once=True,
+            headers=session,
+        )
+        secrets.append(made.json()["token"])
+    send(
+        "POST",
+        "/api/v1/tokens",
+        {"name": "x", "scope": "admin", "current_password": WRONG_PASSWORD},
+        headers=session,
+    )
+    send("GET", "/api/v1/system", headers={"Authorization": f"Bearer {secrets[-2]}"})
+    send("GET", "/api/v1/tokens", headers=session)
+    send("GET", "/api/v1/sessions", headers=session)
+    send("GET", "/api/v1/session", headers=session)
+    send(
+        "PUT",
+        "/api/v1/account/password",
+        {"current_password": WRONG_PASSWORD, "new_password": SECOND_PASSWORD},
+        headers=session,
+    )
+    changed = send(
+        "PUT",
+        "/api/v1/account/password",
+        {"current_password": FIRST_PASSWORD, "new_password": SECOND_PASSWORD},
+        once=True,
+        headers=session,
+    )
+    send("GET", "/api/v1/session", headers=session)
+    send("DELETE", "/api/v1/session", headers=cookie(session_of(changed)))
+    # The code, three passwords, three cookies (setup, login, change) and two tokens.
+    assert len(secrets) == 4 + 3 + 2
+    assert all(secret not in text for secret in secrets for text in answers)
+    assert all(secret not in caplog.text for secret in secrets)
+    logs = sorted((server.root / "log").rglob("*.log"))
+    assert [p.name for p in logs] == ["server.log"]
+    log_text = logs[0].read_text(encoding="utf-8")
+    assert "setup code claimed user_id=1" in log_text and "password changed user_id=1" in log_text
+    assert all(secret not in log_text for secret in secrets)
+    database = server.settings.database_path
+    raw = b"".join(p.read_bytes() for p in database.parent.glob(database.name + "*"))
+    assert all(secret.encode() not in raw for secret in secrets)
+
+
+def test_a_failed_session_write_is_a_503_whose_error_text_holds_no_value(
+    browser: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    browser.sql(
+        "CREATE TRIGGER refuse_token BEFORE INSERT ON app_token "
+        "BEGIN SELECT RAISE(ABORT, 'credentials are read-only'); END"
+    )
+    response = log_in(browser.http, headers={"user-agent": SENTINEL})
+    assert response.status_code == 503
+    assert "set-cookie" not in response.headers
+    assert "request failed on the database" in caplog.text
+    assert "credentials are read-only" in caplog.text
+    assert SENTINEL not in caplog.text and OWNER_PASSWORD not in caplog.text
+
+
+def test_str_of_a_failed_token_write_hides_the_values_it_bound(browser: Server) -> None:
+    browser.sql(
+        "CREATE TRIGGER refuse_token BEFORE INSERT ON app_token "
+        "BEGIN SELECT RAISE(ABORT, 'credentials are read-only'); END"
+    )
+    with pytest.raises(SQLAlchemyError) as caught:
+        credentials.create_token(browser.engine, 1, TokenRequest(SENTINEL, Scope.READ), via="test")
+    assert "credentials are read-only" in str(caught.value)
+    assert SENTINEL not in str(caught.value) and "nha_" not in str(caught.value)
