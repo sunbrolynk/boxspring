@@ -1,4 +1,4 @@
-"""The Dockerfile's health check asks the app for a route it serves, and its volumes start writable."""
+"""The Dockerfile's health check asks for a served route, and its volumes start writable."""
 
 # Standard library
 import json
@@ -64,16 +64,13 @@ def instructions(dockerfile: str) -> list[str]:
     return [line for line in joined.splitlines() if line and not line.startswith("#")]
 
 
-def test_every_volume_is_made_before_it_and_owned_by_the_default_puid_and_pgid() -> None:
+def test_every_volume_is_made_before_it_and_owned_by_puid_and_pgid() -> None:
     lines = instructions((ROOT / "Dockerfile").read_text(encoding="utf-8"))
     [volume_at] = [i for i, line in enumerate(lines) if line.startswith("VOLUME ")]
     volumes = json.loads(lines[volume_at].removeprefix("VOLUME "))
-    defaults = dict(re.findall(r"\b(PUID|PGID)=(\d+)", " ".join(lines)))
-    owner = f"{defaults['PUID']}:{defaults['PGID']}"
-    chowned = [
-        line.split(f"chown {owner} ", 1)[1].split("&&")[0].split()
-        for line in lines[:volume_at]
-        if f"chown {owner} " in line
+    made = 'install -d -o "$PUID" -g "$PGID" '
+    owned = [
+        line.split(made, 1)[1].split("&&")[0].split() for line in lines[:volume_at] if made in line
     ]
     assert volumes
-    assert any(set(volumes) <= set(paths) for paths in chowned), (owner, chowned)
+    assert any(set(volumes) <= set(paths) for paths in owned), owned
