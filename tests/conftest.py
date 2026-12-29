@@ -16,7 +16,7 @@ import pytest
 
 # Internal
 from app.core.config import SecretStr
-from app.services.auth import passwords
+from app.services.auth import passwords, second_factor, totp
 from app.services.nhentai.client import ImageClient, NhentaiClient
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -65,6 +65,26 @@ def cheap_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(passwords, "N_LOG2", CHEAP_N_LOG2)
     monkeypatch.setattr(passwords, "PARALLELISM", CHEAP_PARALLELISM)
     monkeypatch.setattr(passwords, "dummy_hash", _cheap_dummy_hash)
+
+
+# Base32 of the RFC 6238 seed: the only form new_secret writes, so decode_secret takes it.
+SENTINEL_SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+SEED_BYTES = b"12345678901234567890"
+# Halfway through a step, so one step either side is a whole step away from the boundary.
+AT = 1_800_000_015.0
+
+
+def code(offset: int = 0, seed: str = SENTINEL_SEED) -> str:
+    """The authenticator code for seed, offset steps from AT."""
+    key = totp.decode_secret(seed)
+    assert key is not None
+    return totp.code_at(key, totp.step_at(AT) + offset)
+
+
+@pytest.fixture
+def wall(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin second_factor's wall clock at AT."""
+    monkeypatch.setattr(second_factor, "wall_clock", lambda: AT)
 
 
 def load_json(name: str) -> Any:

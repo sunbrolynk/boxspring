@@ -54,6 +54,11 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "reset-password", help="set a new password and sign out every session"
     )
     reset.add_argument("--revoke-tokens", action="store_true", help="revoke the API tokens too")
+    reset.add_argument(
+        "--disable-totp",
+        action="store_true",
+        help="turn two-factor sign-in off and delete the recovery codes",
+    )
     for action in (create, reset):
         action.add_argument(
             "--password-stdin", action="store_true", help="read the password from standard input"
@@ -93,9 +98,14 @@ def _user(args: argparse.Namespace, engine: Engine) -> None:
         print("account created; sign in with it")
         return
     ended, revoked = accounts.reset_password(
-        engine, _read_password(args.password_stdin), revoke_tokens=args.revoke_tokens
+        engine,
+        _read_password(args.password_stdin),
+        revoke_tokens=args.revoke_tokens,
+        disable_totp=args.disable_totp,
     )
     print(f"password reset; signed out {ended} sessions, revoked {revoked} tokens")
+    if args.disable_totp:
+        print("two-factor sign-in is off and the recovery codes are deleted")
 
 
 def _token(args: argparse.Namespace, engine: Engine) -> None:

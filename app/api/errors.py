@@ -21,6 +21,7 @@ from app.services.auth.errors import (
     RuleError,
     SetupClosedError,
     ThrottledError,
+    TwoFactorStateError,
 )
 from app.services.runs.spec import TooManyIdsError
 from app.services.runtime import NotFoundError, QueueFullError, RunStateError
@@ -43,6 +44,7 @@ STATUSES: dict[type[Exception], int] = {
     AccountExistsError: 409,
     NoAccountError: 409,
     SetupClosedError: 404,
+    TwoFactorStateError: 409,
 }
 
 
@@ -59,7 +61,11 @@ def _validation_error(_request: Request, error: Exception) -> JSONResponse:
 def _domain_error(_request: Request, error: Exception) -> JSONResponse:
     status = next(code for kind, code in STATUSES.items() if isinstance(error, kind))
     headers: dict[str, str] | None = getattr(error, "headers", None)
-    return JSONResponse({"detail": str(error)}, status_code=status, headers=headers)
+    body = {"detail": str(error)}
+    # A machine-readable word beside the message, such as CODE_REQUIRED for a sign-in form.
+    if code := getattr(error, "code", None):
+        body["code"] = code
+    return JSONResponse(body, status_code=status, headers=headers)
 
 
 def _database_error(request: Request, error: Exception) -> JSONResponse:

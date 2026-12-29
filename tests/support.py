@@ -178,9 +178,12 @@ def log_in(
     username: str = OWNER,
     remember: bool = False,
     headers: dict[str, str] | None = None,
+    code: str | None = None,
 ) -> httpx.Response:
     """POST /session; the client keeps no cookie, so each test says which one it sends."""
-    body = {"username": username, "password": password, "remember": remember}
+    body: dict[str, object] = {"username": username, "password": password, "remember": remember}
+    if code is not None:
+        body["code"] = code
     response: httpx.Response = http.post("/api/session", json=body, headers=headers)
     http.cookies.clear()
     return response

@@ -9,7 +9,8 @@ import hashlib
 import logging
 import re
 import secrets
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -32,7 +33,7 @@ from sqlalchemy import (
 # Internal
 from app.db.app_models import AppToken, AppUser, as_text
 from app.db.session import write
-from app.services.auth.errors import RuleError, ScopeTooWideError
+from app.services.auth.errors import AccountChangedError, RuleError, ScopeTooWideError
 from app.services.auth.scopes import Scope, role_scope
 
 log = logging.getLogger("app.auth")
@@ -100,8 +101,21 @@ def _parse_time(value: object) -> datetime | None:
         return None
 
 
-def _digest(secret: str) -> str:
+def digest(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def unchanged(
+    user_id: int, password_hash: str, totp_secret: str | None
+) -> tuple[ColumnElement[bool], ...]:
+    """WHERE clauses true while the account still has the password hash and two-factor secret
+    (or none) that were verified, so a write after slow checks loses to a change in between.
+    """
+    return (
+        AppUser.id == user_id,
+        AppUser.password_hash == password_hash,
+        AppUser.totp_secret.is_not_distinct_from(totp_secret),
+    )
 
 
 def lifetimes(remember: bool) -> tuple[timedelta, timedelta]:
@@ -142,7 +156,7 @@ def resolve(engine: Engine, secret: str, kind: Kind) -> Caller | None:
             AppUser.username,
         )
         .join(AppUser, AppUser.id == AppToken.user_id)
-        .where(AppToken.token_hash == _digest(secret))
+        .where(AppToken.token_hash == digest(secret))
     )
     with engine.connect() as connection:
         row = connection.execute(query).first()
@@ -208,24 +222,26 @@ def insert_session(
     ip: str | None,
     user_agent: str | None,
     verified_hash: str | None = None,
+    verified_secret: str | None = None,
 ) -> str | None:
     """A new session for user_id inside the caller's transaction; returns its secret.
 
     With verified_hash the row is only written while the account still has that password
-    hash, so a password change that commits first wins; None then means no session.
+    hash and that two-factor secret (none by default), so a password or two-factor change that
+    commits first wins; None then means no session.
     """
     secret = secrets.token_urlsafe(32)
     moment = now()
     _idle, absolute = lifetimes(remember)
     condition = None
     if verified_hash is not None:
-        condition = exists().where(AppUser.id == user_id, AppUser.password_hash == verified_hash)
+        condition = exists().where(*unchanged(user_id, verified_hash, verified_secret))
     values: dict[str, object] = {
         "user_id": user_id,
         "kind": "session",
         "name": None,
         "scope": Scope.ADMIN.word,
-        "token_hash": _digest(secret),
+        "token_hash": digest(secret),
         "display_prefix": None,
         "created_at": as_text(moment),
         "last_used_at": as_text(moment),
@@ -247,10 +263,18 @@ def issue_session(
     remember: bool,
     ip: str | None,
     user_agent: str | None,
+    verified_secret: str | None = None,
+    consume: Callable[[Connection], bool] | None = None,
 ) -> str | None:
-    """Prune ended sessions and start a new one, both in one transaction."""
+    """Prune ended sessions and start a new one, both in one transaction.
+
+    consume, when given, uses up the two-factor code in that same transaction; when it returns
+    False there is no session.
+    """
     with write(engine) as connection:
         prune_sessions(connection)
+        if consume is not None and not consume(connection):
+            return None
         return insert_session(
             connection,
             user_id,
@@ -258,7 +282,30 @@ def issue_session(
             ip=ip,
             user_agent=user_agent,
             verified_hash=verified_hash,
+            verified_secret=verified_secret,
         )
+
+
+def rotate_sessions(
+    connection: Connection, caller: Caller, *, ip: str | None, user_agent: str | None
+) -> tuple[str, bool, int]:
+    """End every session of the caller's account inside the caller's transaction and start one
+    in place of the caller's, keeping its remember-me choice.
+
+    Returns the new secret, that choice and how many sessions ended.
+    """
+    remember = bool(
+        connection.execute(
+            select(AppToken.remember).where(AppToken.id == caller.credential_id)
+        ).scalar()
+    )
+    ended = end_all_sessions(connection, caller.user_id)
+    secret = insert_session(
+        connection, caller.user_id, remember=remember, ip=ip, user_agent=user_agent
+    )
+    # Without verified_hash the insert is unconditional, so it always writes its row.
+    assert secret is not None
+    return secret, remember, ended
 
 
 def list_sessions(engine: Engine, user_id: int, current_id: int) -> list[dict[str, Any]]:
@@ -313,6 +360,13 @@ def end_all_sessions(connection: Connection, user_id: int) -> int:
     ).rowcount
 
 
+def checked_request(token: TokenRequest) -> TokenRequest:
+    """token with its name stripped, when the name and expiry meet the rules; RuleError if not."""
+    if not 1 <= token.expires_days <= TOKEN_DAYS_MAX:
+        raise RuleError(f"a token expires in 1 to {TOKEN_DAYS_MAX} days")
+    return replace(token, name=_checked_name(token.name))
+
+
 def _checked_name(name: str) -> str:
     stripped = name.strip()
     if not 1 <= len(stripped) <= NAME_MAX or not stripped.isprintable():
@@ -321,12 +375,20 @@ def _checked_name(name: str) -> str:
 
 
 def create_token(
-    engine: Engine, user_id: int, token: TokenRequest, *, via: str
+    engine: Engine,
+    user_id: int,
+    token: TokenRequest,
+    *,
+    via: str,
+    verified: tuple[ColumnElement[bool], ...] = (),
 ) -> tuple[str, dict[str, Any]]:
-    """A new API token for user_id, no wider than the account's role; the secret and its row."""
-    name, scope, expires_days = _checked_name(token.name), token.scope, token.expires_days
-    if not 1 <= expires_days <= TOKEN_DAYS_MAX:
-        raise RuleError(f"a token expires in 1 to {TOKEN_DAYS_MAX} days")
+    """A new API token for user_id, no wider than the account's role; the secret and its row.
+
+    verified, the unchanged() clauses of a re-authentication, must still hold when the token
+    is written; AccountChangedError otherwise.
+    """
+    token = checked_request(token)
+    name, scope, expires_days = token.name, token.scope, token.expires_days
     secret = TOKEN_PREFIX + secrets.token_urlsafe(32)
     moment = now()
     with write(engine) as connection:
@@ -334,13 +396,15 @@ def create_token(
         widest = role_scope(role)
         if widest is None or scope > widest:
             raise ScopeTooWideError(widest or Scope.READ)
+        if verified and connection.execute(select(AppUser.id).where(*verified)).first() is None:
+            raise AccountChangedError
         result = connection.execute(
             insert(AppToken).values(
                 user_id=user_id,
                 kind="token",
                 name=name,
                 scope=scope.word,
-                token_hash=_digest(secret),
+                token_hash=digest(secret),
                 display_prefix=secret[: len(TOKEN_PREFIX) + 8],
                 created_at=as_text(moment),
                 last_used_at=None,

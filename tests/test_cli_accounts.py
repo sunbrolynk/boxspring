@@ -1,8 +1,10 @@
 # Standard library
 import argparse
 import io
+import sqlite3
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 # Third party
@@ -12,9 +14,11 @@ import pytest
 from app.cli import main as cli
 from app.core.config import IGNORED_KEYS, SETTING_KEYS
 from app.core.validation import MAX_SQLITE_INTEGER
+from app.db.adopt import prepare_database
 from app.services.auth.passwords import Check, check_password
 from app.services.auth.scopes import SCOPE_WORDS
-from tests.conftest import FakeClock, rows
+from tests.conftest import SENTINEL_SEED, FakeClock, rows
+from tests.services.auth.conftest import turn_on
 from tests.support import cheap_owner_hash, cookie, log_in, restored_logging, serve, session_of
 
 PASSWORD = "the command line passphrase 2f8"
@@ -287,3 +291,44 @@ def test_the_largest_token_id_is_accepted_and_refused_only_as_no_live_token(
         f"cli command refused command=token revoke error_type=RefusedError error=no live token {MAX_SQLITE_INTEGER}"
         in text
     )
+
+
+@pytest.mark.parametrize("disable", [False, True])
+def test_reset_password_turns_two_factor_off_only_with_disable_totp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    disable: bool,
+) -> None:
+    assert create(monkeypatch) == 0
+    database = tmp_path / "db" / "db.sqlite"
+    engine = prepare_database(database)
+    try:
+        codes = turn_on(engine)
+    finally:
+        engine.dispose()
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(
+            "UPDATE app_user SET totp_pending_secret = 'P', totp_last_step = 5, totp_failures = 7"
+        )
+    capsys.readouterr()
+    piped(monkeypatch, OTHER + "\n")
+    argv = ["user", "reset-password", "--password-stdin"]
+    assert cli.main(argv + (["--disable-totp"] if disable else [])) == 0
+    out = capsys.readouterr().out
+    state = rows(
+        database,
+        "SELECT totp_secret, totp_pending_secret, totp_last_step, totp_failures FROM app_user",
+    )
+    left = rows(database, "SELECT count(*) FROM app_recovery_code")
+    text = server_log(tmp_path)
+    if disable:
+        assert (state, left) == ([(None, None, None, 0)], [(0,)])
+        assert "WARNING" in next(
+            line for line in text.splitlines() if "two-factor turned off user_id=1 via=cli" in line
+        )
+        assert "two-factor sign-in is off" in out
+    else:
+        assert (state, left) == ([(SENTINEL_SEED, "P", 5, 7)], [(10,)])
+        assert "two-factor turned off" not in text and "two-factor" not in out
+    assert SENTINEL_SEED not in text and not any(c in text for c in codes)

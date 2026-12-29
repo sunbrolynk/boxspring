@@ -38,6 +38,13 @@ class CurrentPasswordError(ForbiddenError):
         super().__init__("the current password is wrong")
 
 
+class AccountChangedError(ForbiddenError):
+    """The password or two-factor changed between the checks and the write they allowed."""
+
+    def __init__(self) -> None:
+        super().__init__("your account changed while this was being checked; try again")
+
+
 class ThrottledError(Exception):
     """Too many failed attempts; retry after the given seconds."""
 
@@ -73,3 +80,28 @@ class SetupClosedError(Exception):
 
 class SetupCodeError(ForbiddenError):
     """The setup code given is wrong."""
+
+
+class CodeRequiredError(AuthError):
+    """The password was right and the account needs its two-factor code as well."""
+
+    code = "CODE_REQUIRED"
+
+    def __init__(self) -> None:
+        super().__init__("this account needs its two-factor code")
+
+
+class CodeRefusedError(AuthError):
+    """The two-factor code given at sign-in was refused."""
+
+
+class ChangeCodeError(ForbiddenError):
+    """The two-factor code confirming a change was refused."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class TwoFactorStateError(Exception):
+    """Two-factor is not in the state this change needs, or the account changed under it."""
