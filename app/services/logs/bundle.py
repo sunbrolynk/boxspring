@@ -135,9 +135,8 @@ def write_bundle(log_dir: Path, out: Path, names: list[LogName], summary_text: s
     """Write the zip of names and summary_text to out, owner-only; the bytes of log read.
 
     BundleRefusedError when out is inside log_dir, goes through a link loop or already exists,
-    or the files hold more
-    than MAX_INPUT_BYTES; LogNotFoundError when one of them is missing. A zip that fails
-    part-way is removed.
+    or the files hold more than MAX_INPUT_BYTES; LogNotFoundError when one of them is missing.
+    A zip that fails part-way is removed.
     """
     try:
         inside = resolves_inside(out.absolute().parent, log_dir)
