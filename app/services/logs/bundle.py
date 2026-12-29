@@ -1,7 +1,7 @@
 """A zip of log files to attach to a bug report.
 
-Every line is redacted again on the way in, so a secret already on disk does not leave with
-it, and summary.txt never holds a path, a username or a host value.
+Every line is redacted again on the way in, and summary.txt never holds a path, a username or
+a host value.
 """
 
 # Standard library

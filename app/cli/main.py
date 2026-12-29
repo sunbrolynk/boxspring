@@ -43,7 +43,7 @@ Exit codes:
        the password on without --password-stdin
     3  an unexpected error, including a server whose app failed to start
     130  stopped with Ctrl+C before it was done; queued page downloads are dropped;
-       logs follow always ends this way
+       also how logs follow is stopped
 
 serve exits 0 when it is stopped, Ctrl+C included. user, token and logs exit 0 when done.
 """
