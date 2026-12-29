@@ -5,10 +5,12 @@ from app.services.auth.scopes import Scope
 
 BEARER_CHALLENGE = {"WWW-Authenticate": "Bearer"}
 LOGIN_FAILED = "wrong username or password"
+CODE_MISSING = "this account needs its two-factor code"
+SESSION_ENDED = "your session ended; sign in again"
 
 
 class AuthError(Exception):
-    """No valid credential came with the request."""
+    """No valid credential came with the request, or it ended while the request ran."""
 
     headers = BEARER_CHALLENGE
 
@@ -88,7 +90,7 @@ class CodeRequiredError(AuthError):
     code = "CODE_REQUIRED"
 
     def __init__(self) -> None:
-        super().__init__("this account needs its two-factor code")
+        super().__init__(CODE_MISSING)
 
 
 class CodeRefusedError(AuthError):

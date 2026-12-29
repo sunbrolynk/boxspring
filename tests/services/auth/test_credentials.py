@@ -1,19 +1,23 @@
 # Standard library
+import logging
 from contextlib import AbstractContextManager
 from datetime import timedelta
+from typing import Any
 
 # Third party
 import pytest
-from sqlalchemy import Connection, Engine
+from sqlalchemy import Connection, CursorResult, Engine
+from sqlalchemy.exc import OperationalError
 
 from app.db.app_models import as_text
 
 # Internal
 from app.db.session import write
 from app.services.auth import credentials, scopes
-from app.services.auth.credentials import TokenRequest
+from app.services.auth.credentials import Caller, TokenRequest
 from app.services.auth.errors import (
     AccountChangedError,
+    AuthError,
     CurrentPasswordError,
     ForbiddenError,
     RuleError,
@@ -443,3 +447,133 @@ def test_a_new_credential_carries_the_new_prefix_in_full_and_in_its_listed_prefi
     assert made.startswith("bxs_") and len(made) == 47
     assert row["display_prefix"] == made[:12] and row["display_prefix"].startswith("bxs_")
     assert credentials.resolve(engine, made, "token") is not None
+
+
+def rotate(engine: Engine, caller: Caller) -> tuple[str, bool, int]:
+    with write(engine) as connection:
+        return credentials.rotate_sessions(connection, caller, ip="192.0.2.1", user_agent="test")
+
+
+def test_rotating_replaces_every_session_with_one_keeping_the_callers_remember_me(
+    engine: Engine,
+) -> None:
+    other = insert_session(engine)
+    caller = credentials.resolve(engine, insert_session(engine, remember=True), "session")
+    assert caller is not None
+    secret, remember, ended = rotate(engine, caller)
+    assert (remember, ended) == (True, 2)
+    assert credentials.resolve(engine, other, "session") is None
+    assert sql(engine, "SELECT remember FROM app_token WHERE kind = 'session'") == [(1,)]
+    assert credentials.resolve(engine, secret, "session") is not None
+
+
+def crafted_credential(engine: Engine, owner: str) -> int:
+    """The id of a credential row that is not a live session of USER_ID: a token, a row that is
+    gone, or another account's session.
+    """
+    if owner == "token":
+        new_token(engine)
+        found: int = sql(engine, "SELECT id FROM app_token WHERE kind = 'token'")[0][0]
+        return found
+    if owner == "ended":
+        return 99
+    other = add_second_account(engine)
+    with write(engine) as connection:
+        credentials.insert_session(connection, other, remember=True, ip=None, user_agent=None)
+    found = sql(engine, "SELECT id FROM app_token WHERE user_id = ?", other)[0][0]
+    return found
+
+
+CRAFTED = ["token", "ended", "other_account"]
+
+
+@pytest.mark.parametrize("owner", CRAFTED)
+def test_rotating_without_the_callers_own_live_session_row_is_refused_and_writes_nothing(
+    engine: Engine, caplog: pytest.LogCaptureFixture, owner: str
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.auth")
+    kept = insert_session(engine)
+    credential_id = crafted_credential(engine, owner)
+    before = sql(engine, "SELECT * FROM app_token ORDER BY id")
+    caller = Caller(USER_ID, "owner", credential_id, "session", Scope.ADMIN)
+    with pytest.raises(AuthError) as refused:
+        rotate(engine, caller)
+    assert type(refused.value) is AuthError
+    assert str(refused.value) == "your session ended; sign in again"
+    assert sql(engine, "SELECT * FROM app_token ORDER BY id") == before
+    assert credentials.resolve(engine, kept, "session") is not None
+    assert "change refused reason=session_ended user_id=1" in caplog.text
+
+
+@pytest.mark.parametrize("remember", [False, True])
+def test_a_live_session_gives_its_remember_me_choice(engine: Engine, remember: bool) -> None:
+    caller = credentials.resolve(engine, insert_session(engine, remember=remember), "session")
+    assert caller is not None
+    with engine.connect() as connection:
+        assert credentials.live_session(connection, caller) is remember
+
+
+@pytest.mark.parametrize("owner", CRAFTED)
+def test_a_credential_that_is_not_the_callers_live_session_is_an_ended_session(
+    engine: Engine, caplog: pytest.LogCaptureFixture, owner: str
+) -> None:
+    caller = Caller(USER_ID, "owner", crafted_credential(engine, owner), "session", Scope.ADMIN)
+    caplog.set_level(logging.INFO, logger="app.auth")
+    caplog.clear()
+    with engine.connect() as connection, pytest.raises(AuthError, match="sign in again"):
+        credentials.live_session(connection, caller)
+    assert caplog.messages == ["change refused reason=session_ended user_id=1"]
+
+
+def test_a_token_for_a_session_is_written_only_while_that_session_is_live(
+    engine: Engine,
+) -> None:
+    caller = credentials.resolve(engine, insert_session(engine), "session")
+    assert caller is not None
+    request = TokenRequest("admin script", Scope.ADMIN)
+    credentials.create_token(engine, USER_ID, request, via="test", session=caller)
+    assert tokens(engine) == 1
+    credentials.end_every_session(engine, USER_ID)
+    with pytest.raises(AuthError, match="sign in again"):
+        credentials.create_token(engine, USER_ID, request, via="test", session=caller)
+    assert tokens(engine) == 1
+    # Without a session to check, as for a narrower token, none is needed.
+    credentials.create_token(engine, USER_ID, request, via="test")
+    assert tokens(engine) == 2
+
+
+def test_a_new_tokens_row_comes_from_the_insert_without_reading_the_list_back(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed = credentials.list_tokens
+
+    def unreadable(*_args: object, **_options: object) -> list[dict[str, Any]]:
+        raise OperationalError("SELECT app_token", None, Exception("database is locked"))
+
+    monkeypatch.setattr(credentials, "list_tokens", unreadable)
+    secret, row = credentials.create_token(
+        engine, USER_ID, TokenRequest("script", Scope.RUN, 30), via="test"
+    )
+    [stored] = listed(engine)
+    assert list(row.items()) == list(stored.items())
+    assert (row["name"], row["scope"], row["last_used_at"], row["revoked_at"]) == (
+        "script",
+        "run",
+        None,
+        None,
+    )
+    assert secret.startswith(row["display_prefix"])
+    assert credentials.resolve(engine, secret, "token") is not None
+
+
+def test_a_token_row_that_cannot_be_fetched_from_the_insert_is_never_written(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unfetchable(*_args: object) -> Any:
+        raise OperationalError("INSERT INTO app_token", None, Exception("disk I/O error"))
+
+    monkeypatch.setattr(CursorResult, "mappings", unfetchable)
+    with pytest.raises(OperationalError):
+        credentials.create_token(engine, USER_ID, TokenRequest("script", Scope.READ), via="test")
+    monkeypatch.undo()
+    assert tokens(engine) == 0

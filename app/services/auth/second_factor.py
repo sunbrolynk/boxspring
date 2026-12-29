@@ -33,7 +33,7 @@ from app.core.logging import budgeted
 from app.db.app_models import AppRecoveryCode, AppUser
 from app.db.session import write
 from app.services.auth import credentials, totp
-from app.services.auth.errors import TwoFactorStateError
+from app.services.auth.errors import CODE_MISSING, TwoFactorStateError
 
 log = logging.getLogger("app.auth")
 
@@ -51,7 +51,6 @@ FACTOR_COLUMNS = (
     AppUser.totp_pending_secret,
     AppUser.totp_failures,
 )
-MISSING = "this account needs its two-factor code"
 WRONG = "wrong two-factor code"
 REPLAYED = "that code was already used; wait for the next one"
 LOCKED = (
@@ -80,6 +79,10 @@ class Factor:
 
     def unchanged(self) -> tuple[ColumnElement[bool], ...]:
         return credentials.unchanged(self.user_id, self.password_hash, self.secret)
+
+    @property
+    def locked(self) -> bool:
+        return self.failures >= LOCK_AFTER
 
     @classmethod
     def from_row(cls, row: Any) -> "Factor":
@@ -130,7 +133,7 @@ def recovery_hash(code: str) -> str | None:
 
     Case, spaces and dashes are forgiven so a code can be typed back the way it was grouped.
     """
-    typed = code.replace(" ", "").replace("-", "")
+    typed = totp.typed(code)
     # str.upper alone would also turn some non-ASCII letters into code letters.
     if not typed.isascii():
         return None
@@ -140,10 +143,11 @@ def recovery_hash(code: str) -> str | None:
 
 def proof_for(factor: Factor, code: str | None) -> Proof:
     """The proof this code gives for an account with two-factor on; Refused if none."""
-    if code is None:
-        raise Refused("missing", MISSING)
+    code = None if code is None else totp.typed(code)
+    if not code:
+        raise Refused("missing", CODE_MISSING)
     if totp.is_code(code):
-        if factor.failures >= LOCK_AFTER:
+        if factor.locked:
             raise Refused("locked", LOCKED)
         key = totp.decode_secret(factor.secret)
         if key is None:
@@ -162,12 +166,15 @@ def proof_for(factor: Factor, code: str | None) -> Proof:
 
 
 def pending_step(factor: Factor, code: str) -> int:
-    """The step of a right code from the secret waiting to be confirmed; Refused if wrong."""
+    """The step of a right code from the secret waiting to be confirmed; Refused if none."""
     if factor.secret is not None:
         raise TwoFactorStateError("two-factor is already on")
     key = totp.decode_secret(factor.pending)
     if key is None:
         raise TwoFactorStateError("start the two-factor setup first")
+    code = totp.typed(code)
+    if not code:
+        raise Refused("missing", CODE_MISSING)
     step = totp.matching_step(key, code, wall_clock())
     if step is None:
         raise Refused("wrong_code", WRONG)
@@ -176,7 +183,7 @@ def pending_step(factor: Factor, code: str) -> int:
 
 def consume(connection: Connection, factor: Factor, proof: Proof) -> bool:
     """Use the code up inside the caller's transaction; False when it was used already,
-    authenticator codes locked meanwhile, or the password or secret changed.
+    authenticator codes are locked, or the password or secret changed.
     """
     if proof.step is not None:
         return (
@@ -230,13 +237,12 @@ def refused(engine: Engine, factor: Factor, refusal: Refused, ip: str) -> None:
     failures = None
     if refusal.counts and factor.secret is not None:
         with write(engine) as connection:
-            connection.execute(
+            # None when two-factor was turned off meanwhile: there is no run to add to.
+            failures = connection.execute(
                 update(AppUser)
                 .where(AppUser.id == factor.user_id, AppUser.totp_secret.is_not(None))
                 .values(totp_failures=AppUser.totp_failures + 1)
-            )
-            failures = connection.execute(
-                select(AppUser.totp_failures).where(AppUser.id == factor.user_id)
+                .returning(AppUser.totp_failures)
             ).scalar()
     budgeted(
         log,
@@ -274,7 +280,7 @@ def state(engine: Engine, user_id: int) -> dict[str, Any]:
     return {
         "enabled": enabled,
         "pending": factor is not None and not enabled and factor.pending is not None,
-        "locked": enabled and factor is not None and factor.failures >= LOCK_AFTER,
+        "locked": enabled and factor is not None and factor.locked,
         "recovery_codes_left": recovery_codes_left(engine, user_id),
     }
 

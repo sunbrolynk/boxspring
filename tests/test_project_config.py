@@ -21,7 +21,6 @@ SQLITE = "import sqlite3\n\nprint(sqlite3.connect)\n"
 def test_package_version_matches_pyproject() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert __version__ == project["version"]
-    assert __version__ != project["version"] + ".1"
 
 
 def ruff(source: str, filename: str) -> subprocess.CompletedProcess[str]:

@@ -80,6 +80,7 @@ def test_an_api_token_cannot_change_the_password(browser: Server) -> None:
 
 TOTP = "/api/account/totp"
 WRONG_CODE = "000000"
+CODE_REQUIRED = {"detail": "this account needs its two-factor code", "code": "CODE_REQUIRED"}
 
 
 def post(server: Server, path: str, secret: str, **body: object) -> httpx.Response:
@@ -248,7 +249,7 @@ def test_with_two_factor_on_a_password_change_needs_a_code_and_says_so(
     missing = change(browser, secret, OWNER_PASSWORD)
     assert (missing.status_code, missing.json()) == (
         403,
-        {"detail": second_factor.MISSING, "code": "CODE_REQUIRED"},
+        CODE_REQUIRED,
     )
     body = {"current_password": OWNER_PASSWORD, "new_password": NEW_PASSWORD, "code": WRONG_CODE}
     wrong = browser.http.put("/api/account/password", headers=cookie(secret), json=body)
@@ -338,3 +339,85 @@ def test_a_wrong_current_password_is_still_a_wrong_password_and_no_race(
         {"detail": "the current password is wrong"},
     )
     assert changed_meanwhile_lines(caplog) == []
+
+
+@pytest.mark.parametrize("typed", ["", "   "])
+def test_a_blank_code_confirming_a_change_or_the_setup_is_403_code_required(
+    browser: Server, wall: None, typed: str
+) -> None:
+    secret = session_of(log_in(browser.http))
+    seed = post(browser, TOTP, secret).json()["secret"]
+    confirm = post(browser, TOTP + "/confirm", secret, current_password=OWNER_PASSWORD, code=typed)
+    assert (confirm.status_code, confirm.json()) == (403, CODE_REQUIRED)
+    assert browser.sql("SELECT totp_secret, totp_pending_secret FROM app_user") == [(None, seed)]
+    _seed, _codes, confirmed = enrol(browser, secret)
+    body = {"current_password": OWNER_PASSWORD, "new_password": NEW_PASSWORD, "code": typed}
+    headers = cookie(session_of(confirmed))
+    changed = browser.http.put("/api/account/password", headers=headers, json=body)
+    assert (changed.status_code, changed.json()) == (403, CODE_REQUIRED)
+
+
+def end_sessions_once_checked(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sign out everywhere through a separate connection once the current password passed."""
+    real = accounts._checked_password
+
+    def signed_out_meanwhile(*args: Any, **options: Any) -> Any:
+        factor = real(*args, **options)
+        server.sql("DELETE FROM app_token WHERE kind = 'session'")
+        return factor
+
+    monkeypatch.setattr(accounts, "_checked_password", signed_out_meanwhile)
+
+
+SESSION_ENDED_STATE = (
+    "SELECT password_hash, totp_secret, totp_pending_secret, totp_last_step, totp_failures "
+    "FROM app_user"
+)
+
+
+def session_ended_state(server: Server) -> list[list[tuple[Any, ...]]]:
+    return [
+        server.sql(SESSION_ENDED_STATE),
+        server.sql("SELECT code_hash FROM app_recovery_code ORDER BY id"),
+        server.sql("SELECT id FROM app_token WHERE kind = 'token' ORDER BY id"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/account/password",
+        TOTP + "/confirm",
+        TOTP + "/disable",
+        "/api/account/recovery-codes",
+        "/api/tokens",
+    ],
+)
+def test_a_change_whose_session_ended_meanwhile_is_401_and_changes_nothing(
+    browser: Server, wall: None, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    secret = session_of(log_in(browser.http))
+    typed = code(0, post(browser, TOTP, secret).json()["secret"])
+    two_factor = path not in (TOTP + "/confirm", "/api/account/password")
+    if two_factor:
+        seed, _codes, confirmed = enrol(browser, secret)
+        secret, typed = session_of(confirmed), code(1, seed)
+    body = {"current_password": OWNER_PASSWORD, "code": typed}
+    if path == "/api/account/password":
+        body["new_password"] = NEW_PASSWORD
+    if path == "/api/tokens":
+        body.update(name="admin script", scope="admin")
+    before = session_ended_state(browser)
+    end_sessions_once_checked(browser, monkeypatch)
+    method = "PUT" if path == "/api/account/password" else "POST"
+    response = browser.http.request(method, path, headers=cookie(secret), json=body)
+    assert (response.status_code, response.json()) == (
+        401,
+        {"detail": "your session ended; sign in again"},
+    )
+    assert "set-cookie" not in response.headers
+    assert session_ended_state(browser) == before
+    assert browser.sql("SELECT count(*) FROM app_token WHERE kind = 'session'") == [(0,)]
+    if two_factor:
+        # The code was not used up, so it still signs in.
+        assert log_in(browser.http, code=typed).status_code == 204

@@ -21,6 +21,7 @@ WINDOW = 1
 ISSUER = "Boxspring"
 SECRET_BYTES = 20
 _CODE = re.compile(r"[0-9]{6}")
+_GROUPING = re.compile(r"[\s-]")
 # Exactly what new_secret writes; anything else read back is refused, never guessed at.
 _SECRET = re.compile(r"[A-Z2-7]{32}")
 
@@ -35,6 +36,13 @@ def decode_secret(secret: object) -> bytes | None:
     if not isinstance(secret, str) or not _SECRET.fullmatch(secret):
         return None
     return base64.b32decode(secret)
+
+
+def typed(code: str) -> str:
+    """Any typed code without whitespace or dashes, so it can be typed back grouped the way it
+    was shown ("123 456", "ABCD-EFGH").
+    """
+    return _GROUPING.sub("", code)
 
 
 def is_code(code: str) -> bool:

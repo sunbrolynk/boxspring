@@ -19,6 +19,7 @@ from app.services.auth.errors import SetupClosedError, SetupCodeError, Throttled
 from app.services.auth.throttle import Throttle
 from tests.conftest import FakeClock
 from tests.services.auth.conftest import spend_sign_in_budget, sql
+from tests.services.auth.test_accounts_edge_cases import Counted
 from tests.support import OWNER, OWNER_PASSWORD, cheap_owner_hash
 
 CLIENT = Client("192.0.2.30")
@@ -172,6 +173,39 @@ def test_a_wrong_code_spends_the_sign_in_budget(
         assert logged == (
             ["setup claim refused reason=wrong_code ip=192.0.2.30"] if spent == 0 else []
         )
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "{0}{1}{2}{3}",
+        "{0}-{1}-{2}-{3}",
+        "{0}\t{1}\t{2}\t{3}",
+        "{0}{1}\n{2}{3}\n",
+        " {0}- {1}\t-{2} {3} ",
+    ],
+)
+def test_the_setup_code_is_taken_in_any_case_grouped_by_whitespace_or_dashes(
+    empty: Engine, clock: FakeClock, form: str
+) -> None:
+    digest = setup.write_setup_code(empty, database_path(empty))
+    code = code_of(empty).lower()
+    typed = form.format(code[:5], code[5:10], code[10:15], code[15:])
+    claim(empty, digest, typed, Throttle(clock))
+    assert sql(empty, "SELECT username FROM app_user") == [(OWNER,)]
+
+
+def test_a_setup_code_one_letter_off_is_refused_and_counted_however_it_is_typed(
+    empty: Engine, clock: FakeClock
+) -> None:
+    digest = setup.write_setup_code(empty, database_path(empty))
+    code = code_of(empty)
+    wrong = ("B" if code[0] == "A" else "A") + code[1:]
+    throttle = Counted(clock)
+    with pytest.raises(SetupCodeError):
+        claim(empty, digest, f"{wrong[:10].lower()}-{wrong[10:]}", throttle)
+    assert throttle.counted == 1
+    assert sql(empty, "SELECT count(*) FROM app_user") == [(0,)]
 
 
 def test_with_no_code_to_claim_setup_is_closed(empty: Engine, clock: FakeClock) -> None:
