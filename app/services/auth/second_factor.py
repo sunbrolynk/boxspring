@@ -1,9 +1,8 @@
 """Two-factor sign-in: the authenticator code or a recovery code that follows the password.
 
-Two-factor is on exactly when app_user.totp_secret is set. A right code is used up in the same
-transaction as whatever it unlocks, so it never works twice. After LOCK_AFTER wrong codes in a
-row, authenticator codes stop working until two-factor is turned off (a recovery code still
-confirms that) or reset from the command line.
+Two-factor is on exactly when app_user.totp_secret is set, and a code never works twice. After
+LOCK_AFTER wrong codes in a row, authenticator codes stop working until two-factor is turned off
+with a recovery code or from the command line.
 """
 
 # Standard library
@@ -65,8 +64,8 @@ def wall_clock() -> float:
 
 @dataclass(frozen=True)
 class Factor:
-    """An account's password hash and two-factor state, read together, as the guard every
-    write that relies on them repeats.
+    """An account's password hash and two-factor state, read together so a later write can
+    check they are unchanged.
     """
 
     user_id: int
@@ -74,6 +73,9 @@ class Factor:
     secret: str | None
     pending: str | None
     failures: int
+
+    def unchanged(self) -> tuple[ColumnElement[bool], ...]:
+        return credentials.unchanged(self.user_id, self.password_hash, self.secret)
 
     @classmethod
     def from_row(cls, row: Any) -> "Factor":
@@ -168,14 +170,6 @@ def pending_step(factor: Factor, code: str) -> int:
     return step
 
 
-def _unchanged(factor: Factor) -> tuple[ColumnElement[bool], ...]:
-    return (
-        AppUser.id == factor.user_id,
-        AppUser.password_hash == factor.password_hash,
-        AppUser.totp_secret.is_not_distinct_from(factor.secret),
-    )
-
-
 def consume(connection: Connection, factor: Factor, proof: Proof) -> bool:
     """Use the code up inside the caller's transaction; False when it was used already,
     authenticator codes locked meanwhile, or the password or secret changed.
@@ -185,7 +179,7 @@ def consume(connection: Connection, factor: Factor, proof: Proof) -> bool:
             connection.execute(
                 update(AppUser)
                 .where(
-                    *_unchanged(factor),
+                    *factor.unchanged(),
                     AppUser.totp_failures < LOCK_AFTER,
                     or_(AppUser.totp_last_step.is_(None), AppUser.totp_last_step < proof.step),
                 )
@@ -197,7 +191,7 @@ def consume(connection: Connection, factor: Factor, proof: Proof) -> bool:
         delete(AppRecoveryCode).where(
             AppRecoveryCode.user_id == factor.user_id,
             AppRecoveryCode.code_hash == proof.recovery_hash,
-            exists().where(*_unchanged(factor)),
+            exists().where(*factor.unchanged()),
         )
     ).rowcount
     if used != 1:
@@ -212,19 +206,12 @@ def consume(connection: Connection, factor: Factor, proof: Proof) -> bool:
 
 
 def still_on(connection: Connection, factor: Factor) -> bool:
-    """Whether two-factor is still on with the secret factor saw, read inside the caller's
-    write transaction so nothing can change it before that transaction's writes.
+    """Whether two-factor is still on with the secret and password factor saw, read inside the
+    caller's write transaction so nothing can change them before that transaction's writes.
     """
     if factor.secret is None:
         return False
-    return (
-        connection.execute(
-            select(AppUser.id).where(
-                AppUser.id == factor.user_id, AppUser.totp_secret == factor.secret
-            )
-        ).first()
-        is not None
-    )
+    return connection.execute(select(AppUser.id).where(*factor.unchanged())).first() is not None
 
 
 def consume_now(engine: Engine, factor: Factor, proof: Proof) -> bool:
@@ -311,7 +298,7 @@ def activate(connection: Connection, factor: Factor, step: int) -> bool:
         connection.execute(
             update(AppUser)
             .where(
-                *_unchanged(factor),
+                *factor.unchanged(),
                 AppUser.totp_pending_secret == factor.pending,
             )
             .values(

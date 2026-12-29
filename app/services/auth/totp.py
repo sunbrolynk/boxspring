@@ -6,7 +6,6 @@ monotonic clock, because the authenticator app counts from the Unix epoch too.
 
 # Standard library
 import base64
-import binascii
 import hashlib
 import hmac
 import re
@@ -17,7 +16,8 @@ from urllib.parse import quote, urlencode
 DIGITS = 6
 PERIOD = 30
 # One step either side forgives a phone clock up to 30 seconds off, as RFC 6238 section 5.2
-# recommends; ASVS 6.5.5 asks for none, a deviation kept for usability.
+# recommends. ASVS 6.5.5 limits a code to a 30 second lifetime; this window allows longer, for
+# usability.
 WINDOW = 1
 ISSUER = "Boxspring"
 SECRET_BYTES = 20
@@ -35,10 +35,7 @@ def decode_secret(secret: object) -> bytes | None:
     """The key behind a stored secret, or None when it is not one new_secret could have made."""
     if not isinstance(secret, str) or not _SECRET.fullmatch(secret):
         return None
-    try:
-        return base64.b32decode(secret)
-    except binascii.Error:
-        return None
+    return base64.b32decode(secret)
 
 
 def is_code(code: str) -> bool:

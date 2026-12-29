@@ -92,7 +92,7 @@ class AppUser(AppBase):
     """An account. username_key, the casefolded NFC name, is what logins match on.
 
     role: admin, the only role this build knows; any other word denies. Two-factor is on exactly
-    when totp_secret is set; totp_pending_secret waits for its first code before it replaces it.
+    when totp_secret is set; totp_pending_secret waits for its first code to become totp_secret.
     """
 
     __tablename__ = "app_user"

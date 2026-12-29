@@ -1,4 +1,5 @@
-"""The account: create it, check a login, change or reset its password.
+"""The account: create it, check a login with its two-factor code, change or reset its
+password, create admin API tokens, and turn two-factor on and off.
 
 Hashing always happens before any transaction opens, so a slow scrypt never holds the write
 lock. A login costs exactly one scrypt whether or not the username exists.
@@ -19,6 +20,7 @@ from app.db.app_models import AppUser
 from app.db.session import write
 from app.services.auth import credentials, passwords, second_factor
 from app.services.auth.errors import (
+    AccountChangedError,
     AccountExistsError,
     ChangeCodeError,
     CodeRefusedError,
@@ -327,7 +329,7 @@ def reauthenticate(
     if factor.secret is not None:
         proof = _proof(engine, throttle, client, key, factor, code, at_login=False)
         # Used up before the change commits, so no change has to carry the proof; a change
-        # that then loses a race only costs this code, and the next one works 30 s later.
+        # that then loses a race costs this code.
         if not second_factor.consume_now(engine, factor, proof):
             _not_used_up(engine, throttle, client, key, factor, proof, at_login=False)
         _proof_used(engine, factor, proof)
@@ -352,7 +354,13 @@ def create_api_token(
     if token.scope is Scope.ADMIN:
         if current_password is None:
             raise ForbiddenError("an admin token needs current_password")
-        reauthenticate(engine, throttle, caller, current_password, code, client)
+        factor = reauthenticate(engine, throttle, caller, current_password, code, client)
+        try:
+            return credentials.create_token(
+                engine, caller.user_id, token, via="api", verified=factor.unchanged()
+            )
+        except AccountChangedError as error:
+            _changed_meanwhile("create_admin_token", caller.user_id, error)
     return credentials.create_token(engine, caller.user_id, token, via="api")
 
 
@@ -376,11 +384,11 @@ def change_password(
     with write(engine) as connection:
         changed = connection.execute(
             update(AppUser)
-            .where(AppUser.id == caller.user_id, AppUser.password_hash == factor.password_hash)
+            .where(*factor.unchanged())
             .values(password_hash=fresh, password_changed_at=stamp, updated_at=stamp)
         ).rowcount
         if changed != 1:
-            raise CurrentPasswordError
+            _changed_meanwhile("change_password", caller.user_id, AccountChangedError())
         secret, remember, ended = _rotate(connection, caller, client)
     log.info("password changed user_id=%d sessions_ended=%d", caller.user_id, ended)
     return secret, remember
@@ -392,6 +400,19 @@ def _rotate(
     return credentials.rotate_sessions(
         connection, caller, ip=client.ip, user_agent=client.user_agent
     )
+
+
+def _two_factor_on(engine: Engine, caller: credentials.Caller) -> bool:
+    factor = second_factor.read_factor(engine, caller.user_id)
+    return factor is not None and factor.secret is not None
+
+
+def _changed_meanwhile(action: str, user_id: int, error: Exception | None = None) -> NoReturn:
+    """Refuse a change whose checks passed but whose account changed before the write; raised
+    inside that write's transaction, so nothing of it is kept.
+    """
+    log.warning("change refused reason=changed_meanwhile action=%s user_id=%d", action, user_id)
+    raise error or TwoFactorStateError(CHANGED_MEANWHILE)
 
 
 def two_factor_state(engine: Engine, caller: credentials.Caller) -> dict[str, Any]:
@@ -423,7 +444,11 @@ def confirm_two_factor(
         _code_refused(engine, throttle, client, key, factor, refusal, at_login=False)
     with write(engine) as connection:
         if not second_factor.activate(connection, factor, step):
-            raise TwoFactorStateError("the password or the two-factor setup changed; start again")
+            _changed_meanwhile(
+                "turn_on",
+                caller.user_id,
+                TwoFactorStateError("the password or the two-factor setup changed; start again"),
+            )
         codes = second_factor.replace_recovery_codes(connection, caller.user_id)
         secret, remember, ended = _rotate(connection, caller, client)
     throttle.succeeded(client.ip, key)
@@ -442,12 +467,12 @@ def disable_two_factor(
     """Turn two-factor off with the password and a code (a recovery code works while
     authenticator codes are locked); every session ends and the caller's is replaced.
     """
-    if not two_factor_state(engine, caller)["enabled"]:
+    if not _two_factor_on(engine, caller):
         raise TwoFactorStateError("two-factor is already off")
     factor = reauthenticate(engine, throttle, caller, current, code, client)
     with write(engine) as connection:
         if not second_factor.still_on(connection, factor):
-            raise TwoFactorStateError(CHANGED_MEANWHILE)
+            _changed_meanwhile("turn_off", caller.user_id)
         second_factor.clear(connection, caller.user_id)
         secret, remember, ended = _rotate(connection, caller, client)
     log.info("two-factor turned off user_id=%d sessions_ended=%d via=api", caller.user_id, ended)
@@ -465,12 +490,12 @@ def replace_recovery_codes(
     """A new set of recovery codes, every older one gone; every session ends and the caller's
     is replaced. Returns the codes, shown this once, and the new session.
     """
-    if not two_factor_state(engine, caller)["enabled"]:
+    if not _two_factor_on(engine, caller):
         raise TwoFactorStateError("turn two-factor on first")
     factor = reauthenticate(engine, throttle, caller, current, code, client)
     with write(engine) as connection:
         if not second_factor.still_on(connection, factor):
-            raise TwoFactorStateError(CHANGED_MEANWHILE)
+            _changed_meanwhile("replace_recovery_codes", caller.user_id)
         codes = second_factor.replace_recovery_codes(connection, caller.user_id)
         secret, remember, ended = _rotate(connection, caller, client)
     log.info("recovery codes replaced user_id=%d sessions_ended=%d", caller.user_id, ended)

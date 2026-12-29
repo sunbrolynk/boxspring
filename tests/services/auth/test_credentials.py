@@ -12,7 +12,13 @@ from app.db.app_models import as_text
 from app.db.session import write
 from app.services.auth import credentials, scopes
 from app.services.auth.credentials import TokenRequest
-from app.services.auth.errors import RuleError, ScopeTooWideError
+from app.services.auth.errors import (
+    AccountChangedError,
+    CurrentPasswordError,
+    ForbiddenError,
+    RuleError,
+    ScopeTooWideError,
+)
 from app.services.auth.scopes import Scope
 from tests.services.auth.conftest import START, Now, sql
 from tests.support import cheap_owner_hash
@@ -357,3 +363,42 @@ def test_revoke_token_never_touches_a_session(engine: Engine) -> None:
     secret = start_session(engine)
     assert credentials.revoke_token(engine, 1, via="test") is False
     assert credentials.resolve(engine, secret, "session") is not None
+
+
+def tokens(engine: Engine) -> int:
+    count: int = sql(engine, "SELECT count(*) FROM app_token WHERE kind = 'token'")[0][0]
+    return count
+
+
+@pytest.mark.parametrize(
+    "verified",
+    [("not the hash", None), (None, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")],
+    ids=["password", "two-factor"],
+)
+def test_a_token_whose_verified_account_changed_is_refused_and_writes_nothing(
+    engine: Engine, verified: tuple[str | None, str | None]
+) -> None:
+    password_hash, secret = verified
+    clauses = credentials.unchanged(1, password_hash or cheap_owner_hash(), secret)
+    with pytest.raises(AccountChangedError, match="your account changed"):
+        credentials.create_token(
+            engine, 1, TokenRequest("s", Scope.ADMIN), via="test", verified=clauses
+        )
+    assert tokens(engine) == 0
+
+
+def test_a_token_is_written_when_the_verified_account_is_unchanged_or_nothing_was_verified(
+    engine: Engine,
+) -> None:
+    clauses = credentials.unchanged(1, cheap_owner_hash(), None)
+    credentials.create_token(
+        engine, 1, TokenRequest("a", Scope.ADMIN), via="test", verified=clauses
+    )
+    credentials.create_token(engine, 1, TokenRequest("b", Scope.ADMIN), via="test")
+    assert tokens(engine) == 2
+
+
+def test_an_account_change_is_forbidden_and_not_a_wrong_password() -> None:
+    error = AccountChangedError()
+    assert isinstance(error, ForbiddenError) and not isinstance(error, CurrentPasswordError)
+    assert not hasattr(error, "code")

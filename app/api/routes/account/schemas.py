@@ -4,14 +4,14 @@
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 # Internal
-from app.api.schemas import CODE_MAX
+from app.api.schemas import CODE_MAX, PASSWORD_BODY_MAX
 
 
 class PasswordBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    current_password: StrictStr = Field(max_length=1024)
-    new_password: StrictStr = Field(max_length=1024)
+    current_password: StrictStr = Field(max_length=PASSWORD_BODY_MAX)
+    new_password: StrictStr = Field(max_length=PASSWORD_BODY_MAX)
     code: StrictStr | None = Field(default=None, max_length=CODE_MAX)
 
 
@@ -22,5 +22,5 @@ class TwoFactorBody(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    current_password: StrictStr = Field(max_length=1024)
+    current_password: StrictStr = Field(max_length=PASSWORD_BODY_MAX)
     code: StrictStr = Field(max_length=CODE_MAX)

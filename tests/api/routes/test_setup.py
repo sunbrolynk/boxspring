@@ -81,3 +81,15 @@ def test_with_an_account_there_is_no_code_file_and_setup_is_404(
             "/api/setup", json={"code": "A" * 20, "username": "x", "password": "y" * 20}
         )
         assert response.status_code == 404
+
+
+def test_a_1024_character_setup_password_meets_the_rule_and_1025_the_schema(
+    fresh: Server,
+) -> None:
+    code = code_of(fresh)
+    for length, kind in ((1024, str), (1025, list)):
+        body = {"code": code, "username": "me", "password": "p" * length}
+        response = fresh.http.post("/api/setup", json=body)
+        assert response.status_code == 422
+        assert isinstance(response.json()["detail"], kind)
+    assert claim(fresh, code).status_code == 204

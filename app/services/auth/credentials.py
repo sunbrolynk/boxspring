@@ -33,7 +33,7 @@ from sqlalchemy import (
 # Internal
 from app.db.app_models import AppToken, AppUser, as_text
 from app.db.session import write
-from app.services.auth.errors import RuleError, ScopeTooWideError
+from app.services.auth.errors import AccountChangedError, RuleError, ScopeTooWideError
 from app.services.auth.scopes import Scope, role_scope
 
 log = logging.getLogger("app.auth")
@@ -103,6 +103,19 @@ def _parse_time(value: object) -> datetime | None:
 
 def digest(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def unchanged(
+    user_id: int, password_hash: str, totp_secret: str | None
+) -> tuple[ColumnElement[bool], ...]:
+    """WHERE clauses true while the account still has the password hash and two-factor secret
+    (or none) that were verified, so a write after slow checks loses to a change in between.
+    """
+    return (
+        AppUser.id == user_id,
+        AppUser.password_hash == password_hash,
+        AppUser.totp_secret.is_not_distinct_from(totp_secret),
+    )
 
 
 def lifetimes(remember: bool) -> tuple[timedelta, timedelta]:
@@ -222,11 +235,7 @@ def insert_session(
     _idle, absolute = lifetimes(remember)
     condition = None
     if verified_hash is not None:
-        condition = exists().where(
-            AppUser.id == user_id,
-            AppUser.password_hash == verified_hash,
-            AppUser.totp_secret.is_not_distinct_from(verified_secret),
-        )
+        condition = exists().where(*unchanged(user_id, verified_hash, verified_secret))
     values: dict[str, object] = {
         "user_id": user_id,
         "kind": "session",
@@ -366,9 +375,18 @@ def _checked_name(name: str) -> str:
 
 
 def create_token(
-    engine: Engine, user_id: int, token: TokenRequest, *, via: str
+    engine: Engine,
+    user_id: int,
+    token: TokenRequest,
+    *,
+    via: str,
+    verified: tuple[ColumnElement[bool], ...] = (),
 ) -> tuple[str, dict[str, Any]]:
-    """A new API token for user_id, no wider than the account's role; the secret and its row."""
+    """A new API token for user_id, no wider than the account's role; the secret and its row.
+
+    verified, the unchanged() clauses of a re-authentication, must still hold when the token
+    is written; AccountChangedError otherwise.
+    """
     token = checked_request(token)
     name, scope, expires_days = token.name, token.scope, token.expires_days
     secret = TOKEN_PREFIX + secrets.token_urlsafe(32)
@@ -378,6 +396,8 @@ def create_token(
         widest = role_scope(role)
         if widest is None or scope > widest:
             raise ScopeTooWideError(widest or Scope.READ)
+        if verified and connection.execute(select(AppUser.id).where(*verified)).first() is None:
+            raise AccountChangedError
         result = connection.execute(
             insert(AppToken).values(
                 user_id=user_id,

@@ -13,6 +13,7 @@ from app.services.auth import accounts, credentials, passwords, second_factor, t
 from app.services.auth.accounts import Client
 from app.services.auth.credentials import Caller, TokenRequest
 from app.services.auth.errors import (
+    AccountChangedError,
     AccountExistsError,
     ChangeCodeError,
     CodeRefusedError,
@@ -222,7 +223,7 @@ def test_a_password_change_racing_another_changes_nothing_and_raises(
         return real(password)
 
     monkeypatch.setattr(passwords, "hash_password", other_change_lands_first)
-    with pytest.raises(CurrentPasswordError):
+    with pytest.raises(AccountChangedError):
         accounts.change_password(
             engine, Throttle(clock), caller, OWNER_PASSWORD, NEW_PASSWORD, CLIENT
         )
@@ -632,24 +633,55 @@ def test_turning_off_or_replacing_codes_while_two_factor_is_off_is_a_state_error
     assert sessions(engine) == 1
 
 
-def test_a_password_change_racing_the_confirmation_turns_nothing_on(
-    engine: Engine, wall: None, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+OTHER_SEED = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+
+
+def changed_meanwhile_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "changed_meanwhile" in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column", "raced"),
+    [("password_hash", "raced"), ("totp_pending_secret", OTHER_SEED)],
+)
+def test_a_change_racing_the_confirmation_turns_nothing_on(
+    engine: Engine,
+    wall: None,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    column: str,
+    raced: str,
 ) -> None:
-    _old, caller = signed_in(engine, clock)
+    caplog.set_level(logging.INFO, logger="app.auth")
+    old, caller = signed_in(engine, clock)
     sql(engine, "UPDATE app_user SET totp_pending_secret = ?", SENTINEL_SEED)
     real = second_factor.pending_step
 
     def other_change_lands_first(factor: second_factor.Factor, typed: str) -> int:
         step = real(factor, typed)
-        sql(engine, "UPDATE app_user SET password_hash = 'raced'")
+        sql(engine, f"UPDATE app_user SET {column} = ?", raced)
         return step
 
     monkeypatch.setattr(second_factor, "pending_step", other_change_lands_first)
     with pytest.raises(TwoFactorStateError, match="changed"):
         accounts.confirm_two_factor(engine, Throttle(clock), caller, OWNER_PASSWORD, code(), CLIENT)
-    assert sql(engine, TWO_FACTOR_COLUMNS + " FROM app_user") == [(None, SENTINEL_SEED, None, 0)]
+    [(secret, last_step, failures_now)] = sql(
+        engine, "SELECT totp_secret, totp_last_step, totp_failures FROM app_user"
+    )
+    assert (secret, last_step, failures_now) == (None, None, 0)
+    assert sql(engine, f"SELECT {column} FROM app_user") == [(raced,)]
     assert second_factor.recovery_codes_left(engine, 1) == 0
+    assert credentials.resolve(engine, old, "session") is not None
     assert sessions(engine) == 1
+    assert changed_meanwhile_lines(caplog) == [
+        "change refused reason=changed_meanwhile action=turn_on user_id=1"
+    ]
+    assert SENTINEL_SEED not in caplog.text and code() not in caplog.text
 
 
 def test_with_two_factor_on_a_password_change_needs_a_right_code(
@@ -739,33 +771,50 @@ def test_an_unreadable_stored_secret_never_counts_toward_the_throttle(
     assert failures(engine) == 0
 
 
-OTHER_SEED = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
-
-
-@pytest.mark.parametrize("raced", [OTHER_SEED, None])
-@pytest.mark.parametrize("change", [accounts.disable_two_factor, accounts.replace_recovery_codes])
+@pytest.mark.parametrize(
+    ("column", "raced"),
+    [("totp_secret", OTHER_SEED), ("totp_secret", None), ("password_hash", "raced")],
+)
+@pytest.mark.parametrize(
+    ("change", "action"),
+    [
+        (accounts.disable_two_factor, "turn_off"),
+        (accounts.replace_recovery_codes, "replace_recovery_codes"),
+    ],
+)
 def test_two_factor_changed_after_the_code_was_checked_turns_nothing_off_or_over(
     engine: Engine,
     wall: None,
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     change: Any,
+    action: str,
+    column: str,
     raced: str | None,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="app.auth")
     old, caller = signed_in(engine, clock)
-    turn_on(engine)
+    codes = turn_on(engine)
     hashes = sql(engine, "SELECT code_hash FROM app_recovery_code ORDER BY id")
     real = accounts.reauthenticate
 
     def changed_meanwhile(*args: Any, **options: Any) -> second_factor.Factor:
         factor = real(*args, **options)
-        sql(engine, "UPDATE app_user SET totp_secret = ?", raced)
+        sql(engine, f"UPDATE app_user SET {column} = ?", raced)
         return factor
 
     monkeypatch.setattr(accounts, "reauthenticate", changed_meanwhile)
     with pytest.raises(TwoFactorStateError, match="changed meanwhile"):
         change(engine, Throttle(clock), caller, OWNER_PASSWORD, code(), CLIENT)
-    assert sql(engine, "SELECT totp_secret FROM app_user") == [(raced,)]
+    assert sql(engine, f"SELECT {column} FROM app_user") == [(raced,)]
+    if column == "password_hash":
+        assert sql(engine, "SELECT totp_secret FROM app_user") == [(SENTINEL_SEED,)]
     assert sql(engine, "SELECT code_hash FROM app_recovery_code ORDER BY id") == hashes
     assert credentials.resolve(engine, old, "session") is not None
     assert sessions(engine) == 1
+    assert changed_meanwhile_lines(caplog) == [
+        f"change refused reason=changed_meanwhile action={action} user_id=1"
+    ]
+    hidden = [SENTINEL_SEED, OTHER_SEED, *codes]
+    assert not any(h in caplog.text for h in hidden)

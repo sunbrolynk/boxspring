@@ -1,7 +1,7 @@
-"""The account: change the password and manage two-factor sign-in and its recovery codes.
+"""The account: password, two-factor sign-in and recovery codes.
 
-Every change here ends the account's other sessions and hands back a new one. The Guard
-middleware marks every answer no-store, so the secret and codes shown once are never cached.
+Password changes, turning two-factor on or off and new codes end every session and hand back a
+new one. Guard marks every answer no-store, so secrets and codes shown once are never cached.
 """
 
 # Standard library

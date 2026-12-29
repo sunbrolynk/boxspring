@@ -38,6 +38,13 @@ class CurrentPasswordError(ForbiddenError):
         super().__init__("the current password is wrong")
 
 
+class AccountChangedError(ForbiddenError):
+    """The password or two-factor changed between the checks and the write they allowed."""
+
+    def __init__(self) -> None:
+        super().__init__("your account changed while this was being checked; try again")
+
+
 class ThrottledError(Exception):
     """Too many failed attempts; retry after the given seconds."""
 

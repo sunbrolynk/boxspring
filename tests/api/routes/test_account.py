@@ -1,15 +1,19 @@
 # Standard library
 import logging
 import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 # Third party
 import httpx
 import pytest
 
 # Internal
-from app.services.auth import credentials, second_factor
-from tests.conftest import code
+from app.services.auth import accounts, credentials, second_factor
+from app.services.auth.passwords import Check, check_password
+from tests.conftest import SENTINEL_SEED, code
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
 NEW_PASSWORD = "a brand new passphrase for this 9d"
@@ -137,7 +141,7 @@ def test_turning_off_or_replacing_codes_ends_other_sessions_and_keeps_remember_m
     mine = session_of(confirmed)
     other = session_of(log_in(browser.http, code=code(1, seed)))
     response = post(browser, path, mine, current_password=OWNER_PASSWORD, code=codes[0])
-    assert response.status_code in (200, 204)
+    assert response.status_code == (204 if path == TOTP + "/disable" else 200)
     fresh = session_of(response)
     assert "Max-Age=2592000" in response.headers["set-cookie"]
     for ended in (mine, other):
@@ -272,3 +276,65 @@ def test_a_change_code_is_at_most_64_characters(
         response = post(browser, TOTP + "/disable", session_of(confirmed), **body)
     assert response.status_code == status
     assert "A" * length not in response.text
+
+
+ACCOUNT_CHANGED = {"detail": "your account changed while this was being checked; try again"}
+
+
+def changed_meanwhile_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "changed_meanwhile" in r.getMessage()
+    ]
+
+
+def race_after_reauthenticate(
+    server: Server, monkeypatch: pytest.MonkeyPatch, column: str, value: str
+) -> None:
+    """Change column through a separate connection once the re-authentication has passed."""
+    real = accounts.reauthenticate
+
+    def changed_meanwhile(*args: Any, **options: Any) -> Any:
+        factor = real(*args, **options)
+        with closing(sqlite3.connect(server.settings.database_path)) as other, other:
+            other.execute(f"UPDATE app_user SET {column} = ?", (value,))
+        return factor
+
+    monkeypatch.setattr(accounts, "reauthenticate", changed_meanwhile)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("totp_secret", SENTINEL_SEED), ("password_hash", "raced")]
+)
+def test_a_password_change_racing_an_account_change_is_403_and_changes_nothing(
+    browser: Server,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    column: str,
+    value: str,
+) -> None:
+    secret = session_of(log_in(browser.http))
+    race_after_reauthenticate(browser, monkeypatch, column, value)
+    response = change(browser, secret, OWNER_PASSWORD)
+    assert (response.status_code, response.json()) == (403, ACCOUNT_CHANGED)
+    assert "set-cookie" not in response.headers
+    [(stored,)] = browser.sql("SELECT password_hash FROM app_user")
+    assert check_password(NEW_PASSWORD, stored) is not Check.MATCH
+    assert browser.http.get(WHOAMI, headers=cookie(secret)).status_code == 200
+    assert changed_meanwhile_lines(caplog) == [
+        "change refused reason=changed_meanwhile action=change_password user_id=1"
+    ]
+    assert SENTINEL_SEED not in caplog.text and NEW_PASSWORD not in caplog.text
+
+
+def test_a_wrong_current_password_is_still_a_wrong_password_and_no_race(
+    browser: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret = session_of(log_in(browser.http))
+    response = change(browser, secret, "not my password at all")
+    assert (response.status_code, response.json()) == (
+        403,
+        {"detail": "the current password is wrong"},
+    )
+    assert changed_meanwhile_lines(caplog) == []

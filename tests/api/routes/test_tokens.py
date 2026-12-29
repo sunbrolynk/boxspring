@@ -12,9 +12,14 @@ from app.db.app_models import as_text
 from app.services.auth import credentials
 from app.services.auth.credentials import TokenRequest
 from app.services.auth.scopes import SCOPE_WORDS, Scope
-from tests.api.routes.test_account import enrol
+from tests.api.routes.test_account import (
+    ACCOUNT_CHANGED,
+    changed_meanwhile_lines,
+    enrol,
+    race_after_reauthenticate,
+)
 from tests.api.test_scopes import EXPECTED
-from tests.conftest import code
+from tests.conftest import SENTINEL_SEED, code
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
 PATH_VALUES = {"{run_id}": "999", "{session_id}": "999", "{token_id}": "999"}
@@ -222,3 +227,28 @@ def test_an_admin_token_code_is_at_most_64_characters(
     )
     assert response.status_code == status
     assert "A" * length not in response.text
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("totp_secret", SENTINEL_SEED), ("password_hash", "raced")]
+)
+def test_an_admin_token_racing_an_account_change_is_403_and_never_written(
+    browser: Server,
+    session: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    column: str,
+    value: str,
+) -> None:
+    count = "SELECT count(*) FROM app_token WHERE kind = 'token'"
+    before = browser.sql(count)
+    race_after_reauthenticate(browser, monkeypatch, column, value)
+    response = create(browser, session, scope="admin", current_password=OWNER_PASSWORD)
+    assert (response.status_code, response.json()) == (403, ACCOUNT_CHANGED)
+    assert browser.sql(count) == before
+    assert changed_meanwhile_lines(caplog) == [
+        "change refused reason=changed_meanwhile action=create_admin_token user_id=1"
+    ]
+    assert SENTINEL_SEED not in caplog.text
+    for scope in ("read", "run"):
+        assert create(browser, session, scope=scope).status_code == 201

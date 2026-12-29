@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 # Internal
-from app.api.schemas import CODE_MAX
+from app.api.schemas import CODE_MAX, PASSWORD_BODY_MAX
 from app.services.auth import credentials
 from app.services.auth.scopes import SCOPE_WORDS, Scope
 
@@ -34,5 +34,5 @@ class TokenBody(BaseModel):
     expires_days: StrictInt = Field(
         default=credentials.TOKEN_DAYS_DEFAULT, ge=1, le=credentials.TOKEN_DAYS_MAX
     )
-    current_password: StrictStr | None = Field(default=None, max_length=1024)
+    current_password: StrictStr | None = Field(default=None, max_length=PASSWORD_BODY_MAX)
     code: StrictStr | None = Field(default=None, max_length=CODE_MAX)
