@@ -8,11 +8,14 @@ import stat
 from collections.abc import Callable
 from pathlib import Path
 
+# A reparse point that stands in for another path (a link or junction); cloud placeholders,
+# compressed and deduplicated files carry other tags and are ordinary files.
+_NAME_SURROGATE = 0x20000000
+
 
 def plain_stat(path: Path, is_kind: Callable[[int], bool] = stat.S_ISREG) -> os.stat_result | None:
     """path's lstat when it is of the kind (a regular file unless told otherwise), None when
-    nothing is there; FileExistsError for anything else, a link, junction or other reparse point
-    included.
+    nothing is there; FileExistsError for anything else, a link or junction included.
 
     lstat, so a link is in the way rather than followed.
     """
@@ -21,7 +24,8 @@ def plain_stat(path: Path, is_kind: Callable[[int], bool] = stat.S_ISREG) -> os.
     except FileNotFoundError:
         return None
     reparse = getattr(found, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    if not is_kind(found.st_mode) or reparse:
+    linked = reparse and getattr(found, "st_reparse_tag", 0) & _NAME_SURROGATE
+    if not is_kind(found.st_mode) or linked:
         wanted = "folder" if is_kind is stat.S_ISDIR else "regular file"
         raise FileExistsError(errno.EEXIST, f"in the way and not a {wanted}", str(path))
     return found

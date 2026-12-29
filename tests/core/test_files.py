@@ -1,5 +1,6 @@
 # Standard library
 import errno
+import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,18 +56,36 @@ def test_remove_regular_leaves_anything_else_and_refuses(tmp_path: Path, kind: s
     assert (tmp_path / "target").read_bytes() == b"keep me"
 
 
-def test_a_reparse_point_is_in_the_way_as_windows_shows_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def as_windows_shows(found: os.stat_result, tag: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        st_mode=found.st_mode,
+        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+        st_reparse_tag=tag,
+    )
+
+
+# Windows' junction and symlink tags.
+@pytest.mark.parametrize("tag", [0xA0000003, 0xA000000C])
+def test_a_junction_or_link_is_in_the_way_as_windows_shows_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: int
 ) -> None:
     (tmp_path / "file").write_bytes(b"x")
-    found = (tmp_path / "file").lstat()
-    junction = SimpleNamespace(
-        st_mode=found.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+    junction = as_windows_shows((tmp_path / "file").lstat(), tag)
     monkeypatch.setattr(Path, "lstat", lambda _self: junction)
     with pytest.raises(FileExistsError, match="in the way and not a regular file"):
         remove_regular(tmp_path / "file")
     assert (tmp_path / "file").exists()
+
+
+# OneDrive's cloud placeholder and a CompactOS (WOF) file: reparse points that are plain files.
+@pytest.mark.parametrize("tag", [0x9000001A, 0x80000017])
+def test_a_cloud_or_compressed_file_is_a_plain_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: int
+) -> None:
+    (tmp_path / "file").write_bytes(b"x")
+    placeholder = as_windows_shows((tmp_path / "file").lstat(), tag)
+    monkeypatch.setattr(Path, "lstat", lambda _self: placeholder)
+    assert plain_stat(tmp_path / "file") is placeholder
 
 
 def test_plain_stat_returns_the_stat_of_the_kind_asked_for(tmp_path: Path) -> None:

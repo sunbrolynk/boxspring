@@ -154,7 +154,11 @@ def test_a_reparse_point_is_refused_as_windows_shows_one(
         if self.name != "server.log.1":
             return found
         reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT
-        return SimpleNamespace(st_mode=found.st_mode, st_file_attributes=reparse)
+        return SimpleNamespace(
+            st_mode=found.st_mode,
+            st_file_attributes=reparse,
+            st_reparse_tag=0xA0000003,
+        )
 
     monkeypatch.setattr(Path, "lstat", junction)
     with pytest.raises(LogNotFoundError):
@@ -163,9 +167,14 @@ def test_a_reparse_point_is_refused_as_windows_shows_one(
         assert handle.read() == b"server.log\n"
 
 
+def refused(path: Path) -> str:
+    return f"log file left alone: a link or not a plain file or folder path={path}"
+
+
 def test_a_file_swapped_after_the_check_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING)
     make(tmp_path, "server.log.1")
     other = tmp_path / "other"
     other.write_bytes(b"swapped in\n")
@@ -178,11 +187,13 @@ def test_a_file_swapped_after_the_check_is_refused(
     monkeypatch.setattr(names.os, "open", swap_then_open)
     with pytest.raises(LogNotFoundError):
         open_log(tmp_path, parse("server.log.1"))
+    assert [r.getMessage() for r in caplog.records] == [refused(tmp_path / "server.log.1")]
 
 
 def test_a_link_swapped_in_after_the_check_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING)
     make(tmp_path, "server.log.1")
     outside = tmp_path / "outside.txt"
     outside.write_bytes(b"not a log\n")
@@ -196,11 +207,13 @@ def test_a_link_swapped_in_after_the_check_is_refused(
     monkeypatch.setattr(names.os, "open", swap_then_open)
     with pytest.raises(LogNotFoundError):
         open_log(tmp_path, parse("server.log.1"))
+    assert [r.getMessage() for r in caplog.records] == [refused(tmp_path / "server.log.1")]
 
 
 def test_a_link_to_the_checked_file_itself_swapped_in_is_still_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING)
     make(tmp_path, "server.log.1")
     moved = tmp_path / "moved"
     real = os.open
@@ -213,6 +226,7 @@ def test_a_link_to_the_checked_file_itself_swapped_in_is_still_refused(
     monkeypatch.setattr(names.os, "open", swap_then_open)
     with pytest.raises(LogNotFoundError):
         open_log(tmp_path, parse("server.log.1"))
+    assert [r.getMessage() for r in caplog.records] == [refused(tmp_path / "server.log.1")]
 
 
 def test_the_list_holds_only_allowlisted_plain_files_newest_first(tmp_path: Path) -> None:
