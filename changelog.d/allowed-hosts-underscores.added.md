@@ -1,1 +1,0 @@
-- **`ALLOWED_HOSTS` accepts names with underscores**, such as a Docker service name like `boxspring_app` that a reverse proxy passes on as the host. Only the names you list are let in, as before.

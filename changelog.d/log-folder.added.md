@@ -1,1 +1,0 @@
-- **Logs are written to files.** Everything goes to `log/server.log` (10 MB, 5 old files kept), and each run the server starts, and each command line download, gets its own `log/runs/{id}.log`, removed together with the run's history. `LOG_PATH` moves the folder. If the folder cannot be written, the app stops with a message instead of running without logs.
