@@ -9,7 +9,7 @@ clients.
 
 # Standard library
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 
 # Third party
@@ -29,6 +29,7 @@ from app.api.routes.settings.router import router as settings_router
 from app.api.routes.setup.router import router as setup_router
 from app.api.routes.system.router import router as system_router
 from app.api.routes.tokens.router import router as tokens_router
+from app.core.config import LOOPBACK_NAMES
 from app.services.auth.passwords import dummy_hash
 from app.services.nhentai.client import ImageClient
 from app.services.runs.store import recover_runs
@@ -36,11 +37,6 @@ from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
 API_PREFIX = "/api"
-# The only HOST values serve accepts.
-LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
-# Any port: a page on another site that rebinds its own name to 127.0.0.1 still sends that
-# name as Host, and is refused.
-ALLOWED_HOSTS = [f"[{host}]" if ":" in host else host for host in LOOPBACK_HOSTS]
 
 
 def create_app(
@@ -53,11 +49,14 @@ def create_app(
     sleep: Callable[[float], None] = time.sleep,
     start_worker: bool = True,
     setup_digest: bytes | None = None,
+    allowed_hosts: Sequence[str] = LOOPBACK_NAMES,
+    proxied: bool = False,
 ) -> FastAPI:
     """Build the app on an open database whose instance lock the caller holds.
 
     setup_digest is the SHA-256 of the setup code written for this start, None once an
-    account exists.
+    account exists. allowed_hosts is config.allowed_hosts' answer; proxied says uvicorn
+    reads X-Forwarded-For and X-Forwarded-Proto from TRUSTED_PROXIES.
     """
 
     def start(stack: ExitStack) -> Runtime:
@@ -118,7 +117,7 @@ def create_app(
     for router in routers:
         app.include_router(router, prefix=API_PREFIX)
     app.add_middleware(AuthGate)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts, www_redirect=False)
     # Added last, so it wraps everything, the Host refusal included.
-    app.add_middleware(Guard, access_log=settings.current.access_log)
+    app.add_middleware(Guard, access_log=settings.current.access_log, proxied=proxied)
     return app

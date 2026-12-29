@@ -48,6 +48,23 @@ def test_patch_refuses_bootstrap_keys_the_api_key_and_unknown_names(
     assert response.json() == {"detail": f"{key} cannot be changed here"}
 
 
+# Values the parsers accept, so only the bootstrap rule can refuse them.
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("ALLOWED_HOSTS", "archive.example"), ("TRUSTED_PROXIES", "10.0.0.2")],
+)
+def test_patch_refuses_the_lan_keys_and_never_stores_them(
+    server: Server, key: str, value: str
+) -> None:
+    response = server.http.patch("/api/settings", json={key: value, "LIBRARY_SPLIT": 7})
+    assert response.status_code == 422
+    assert response.json() == {"detail": f"{key} cannot be changed here"}
+    assert server.sql("SELECT value FROM app_setting WHERE key = ?", key) == []
+    current = server.runtime.settings.current
+    assert (current.allowed_hosts, current.trusted_proxies, current.library_split) == ((), (), 0)
+    assert key not in server.http.get("/api/settings").json()["values"]
+
+
 def test_patch_of_a_key_set_in_the_environment_is_a_409_naming_it(
     tmp_path: Path, clock: FakeClock
 ) -> None:

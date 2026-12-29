@@ -1,14 +1,17 @@
 """Settings from environment variables, then the old TOML file ./config/.env.
 
 Rust's keys and defaults carry over; DATABASE_PATH, NHENTAI_API_KEY, LOG_PATH, HOST, PORT,
-ACCESS_LOG, FOLLOW_FOLDER_SYMLINKS and the HISTORY_KEEP_* keys are new, and LIBRARY_PATH, required in
-Rust, defaults to ./hentai/. An unset NHENTAI_TAGS is an empty list.
+ALLOWED_HOSTS, TRUSTED_PROXIES, ACCESS_LOG, FOLLOW_FOLDER_SYMLINKS and the HISTORY_KEEP_* keys are
+new, and LIBRARY_PATH, required in Rust, defaults to ./hentai/. An unset NHENTAI_TAGS is an empty
+list. This module also decides which Host names the server answers to.
 """
 
 # Standard library
+import ipaddress
 import logging
 import math
 import os
+import re
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -28,7 +31,20 @@ TITLE_TYPES: tuple[TitleType, ...] = ("English", "Japanese", "Pretty")
 IGNORED_KEYS = ("USER_AGENT", "COOKIE", "CF_CLEARANCE", "CSRFTOKEN")
 MAX_WORKERS = 16
 # Needed before the database is open, so they come from the environment or the file only.
-BOOTSTRAP_KEYS = ("DATABASE_PATH", "DEBUG", "LOG_PATH", "HOST", "PORT", "ACCESS_LOG")
+BOOTSTRAP_KEYS = (
+    "DATABASE_PATH",
+    "DEBUG",
+    "LOG_PATH",
+    "HOST",
+    "PORT",
+    "ALLOWED_HOSTS",
+    "TRUSTED_PROXIES",
+    "ACCESS_LOG",
+)
+# Always accepted as Host, on any port: a page on another site that rebinds its own name to
+# 127.0.0.1 still sends that name, and is refused.
+LOOPBACK_NAMES = ("127.0.0.1", "[::1]", "localhost")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 class ConfigError(Exception):
@@ -81,6 +97,8 @@ class Settings:
     log_path: Path
     host: str
     port: int
+    allowed_hosts: tuple[str, ...]
+    trusted_proxies: tuple[str, ...]
     access_log: bool
 
 
@@ -124,6 +142,70 @@ def _as_port(key: str, value: object) -> int:
     if is_int_in(value, 1, 65535):
         return value
     raise ConfigError(f"{key} must be a whole number from 1 to 65535")
+
+
+def _as_entries(key: str, value: object) -> list[str]:
+    """A comma-separated string or a list of strings, each entry stripped; "" is no entries."""
+    if isinstance(value, str):
+        entries = [entry.strip() for entry in value.split(",")] if value.strip() else []
+    elif isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        entries = [entry.strip() for entry in value]
+    else:
+        raise ConfigError(f"{key} must be a comma-separated string or a list of strings")
+    if "" in entries:
+        raise ConfigError(f"{key} has an empty entry")
+    return entries
+
+
+def _host_pattern(key: str, entry: str) -> str:
+    """One ALLOWED_HOSTS entry as the Host check compares it: lowercase, IPv6 as [compressed]."""
+    refused = ConfigError(
+        f"{key} entry {entry!r} must be a host name, *.domain or IP address, without a port"
+    )
+    if entry == "*":
+        raise ConfigError(f"{key} cannot be *; list the names this server is reached by")
+    if not entry.isascii():
+        raise ConfigError(f"{key} entry {entry!r} is not ASCII; write the name in punycode (xn--)")
+    name = entry.lower()
+    bracketed = name.startswith("[") and name.endswith("]")
+    try:
+        address = ipaddress.ip_address(name[1:-1] if bracketed else name)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv6Address) and not address.scope_id:
+        return f"[{address.compressed}]"
+    if isinstance(address, ipaddress.IPv4Address) and not bracketed:
+        return address.compressed
+    labels = name.removeprefix("*.").split(".")
+    if address is not None or len(name) > 253 or labels[-1].isdigit():
+        raise refused
+    if not all(_HOST_LABEL.fullmatch(label) for label in labels):
+        raise refused
+    return name
+
+
+def _as_allowed_hosts(key: str, value: object) -> tuple[str, ...]:
+    return tuple(_host_pattern(key, entry) for entry in _as_entries(key, value))
+
+
+def _as_proxies(key: str, value: object) -> tuple[str, ...]:
+    networks = []
+    for entry in _as_entries(key, value):
+        try:
+            if "%" in entry:
+                raise ValueError(entry)
+            network = ipaddress.ip_network(entry, strict=True)
+        except ValueError:
+            raise ConfigError(
+                f"{key} entry {entry!r} must be an IP address or a network such as "
+                "10.0.0.0/24 with no host bits set"
+            ) from None
+        if network.prefixlen == 0:
+            raise ConfigError(
+                f"{key} entry {entry!r} would trust every address; use the proxy's own"
+            )
+        networks.append(str(network))
+    return tuple(networks)
 
 
 def _as_title_type(key: str, value: object) -> TitleType:
@@ -172,6 +254,8 @@ _PARSERS: dict[str, Callable[[str, object], Any]] = {
     "LOG_PATH": _as_path,
     "HOST": _as_host,
     "PORT": _as_port,
+    "ALLOWED_HOSTS": _as_allowed_hosts,
+    "TRUSTED_PROXIES": _as_proxies,
     "ACCESS_LOG": _as_bool,
 }
 SETTING_KEYS = tuple(_PARSERS)
@@ -196,6 +280,8 @@ _DEFAULTS: dict[str, object] = {
     "LOG_PATH": "./log/",
     "HOST": "127.0.0.1",
     "PORT": 8000,
+    "ALLOWED_HOSTS": "",
+    "TRUSTED_PROXIES": "",
     "ACCESS_LOG": False,
 }
 
@@ -269,3 +355,24 @@ def load_settings(
             raw = file_values.get(key, _DEFAULTS[key])
         values[key.lower()] = parse_setting(key, raw)
     return Settings(**values)
+
+
+def is_loopback(host: str) -> bool:
+    """True when HOST listens on this computer only."""
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def allowed_hosts(settings: Settings) -> list[str]:
+    """The Host names the server answers to; ["*"] accepts any.
+
+    Unset ALLOWED_HOSTS means the loopback names on a loopback HOST with no proxy, and any name
+    otherwise, which serve warns about on every start.
+    """
+    if settings.allowed_hosts:
+        return [*LOOPBACK_NAMES, *settings.allowed_hosts]
+    if is_loopback(settings.host) and not settings.trusted_proxies:
+        return list(LOOPBACK_NAMES)
+    return ["*"]

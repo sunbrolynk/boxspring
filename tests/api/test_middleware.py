@@ -1,3 +1,7 @@
+# Standard library
+import logging
+from pathlib import Path
+
 # Third party
 import pytest
 from sqlalchemy.exc import OperationalError
@@ -235,3 +239,63 @@ def test_a_declared_length_reads_at_most_19_digits_and_never_raises(
 ) -> None:
     scope = {"headers": [(b"content-length", value)]}
     assert middleware._declared_length(scope) == expected
+
+
+PROXY_WARNING = "a request came through a proxy but TRUSTED_PROXIES is not set"
+SENTINEL_TOKEN = "sentinel-token-3c9e1a"
+
+
+def proxy_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if PROXY_WARNING in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        {"x-forwarded-for": "203.0.113.7"},
+        {"x-forwarded-proto": "https"},
+        {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https"},
+    ],
+)
+def test_forwarded_requests_without_trusted_proxies_warn_once(
+    server: Server, caplog: pytest.LogCaptureFixture, forwarded: dict[str, str]
+) -> None:
+    for _ in range(2):
+        assert server.http.get("/api/system", headers=forwarded).status_code == 200
+    [record] = proxy_warnings(caplog)
+    assert record.levelno == logging.WARNING
+    assert "set TRUSTED_PROXIES to the proxy's address" in record.getMessage()
+
+
+def test_requests_without_forwarding_headers_never_warn(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    for headers in ({}, {"x-forwarded-host": "archive.example"}, {"via": "1.1 proxy"}):
+        assert server.http.get("/api/system", headers=headers).status_code == 200
+    assert proxy_warnings(caplog) == []
+
+
+def test_forwarded_requests_with_trusted_proxies_never_warn(
+    tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    forwarded = {"x-forwarded-for": "203.0.113.7", "x-forwarded-proto": "https"}
+    with restored_logging(), serve(tmp_path, clock, TRUSTED_PROXIES="127.0.0.1") as running:
+        for _ in range(2):
+            assert running.http.get("/api/system", headers=forwarded).status_code == 200
+    assert proxy_warnings(caplog) == []
+
+
+def test_the_proxy_warning_carries_no_header_values(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    headers = {
+        "x-forwarded-for": "203.0.113.77",
+        "cookie": f"session={SENTINEL_TOKEN}",
+        "x-api-key": SENTINEL_TOKEN,
+    }
+    server.http.get("/api/system", headers=headers)
+    [record] = proxy_warnings(caplog)
+    assert SENTINEL_TOKEN not in record.getMessage() and "203.0.113.77" not in record.getMessage()
+    assert SENTINEL_TOKEN not in caplog.text
+    assert server.token and server.token not in caplog.text

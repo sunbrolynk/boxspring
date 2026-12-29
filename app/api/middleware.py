@@ -28,6 +28,7 @@ MAX_BODY_BYTES = 1024 * 1024
 LENGTH_DIGITS = 19
 HEALTH_PATH = "/api/health"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+FORWARDED_HEADERS = frozenset({b"x-forwarded-for", b"x-forwarded-proto"})
 SAME_SITE = (b"same-origin", b"none")
 SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),
@@ -51,16 +52,31 @@ PUBLIC = frozenset(
 
 
 class Guard:
-    """Refuses cross-site writes and bodies over MAX_BODY_BYTES, counting what really arrives."""
+    """Refuses cross-site writes and bodies over MAX_BODY_BYTES, counting what really arrives.
 
-    def __init__(self, app: ASGIApp, access_log: bool) -> None:
+    Without trusted proxies, the first request that carries forwarding headers logs one
+    warning: a proxy is in front that the server does not know about.
+    """
+
+    def __init__(self, app: ASGIApp, access_log: bool, proxied: bool) -> None:
         self.app = app
         self.access_log = access_log
+        self.proxied = proxied
+        self.proxy_warned = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        if not (self.proxied or self.proxy_warned) and any(
+            name in FORWARDED_HEADERS for name, _value in scope["headers"]
+        ):
+            self.proxy_warned = True
+            log.warning(
+                "a request came through a proxy but TRUSTED_PROXIES is not set: every client "
+                "shares the proxy's address for login throttling and cookies are not marked "
+                "Secure; set TRUSTED_PROXIES to the proxy's address"
+            )
         started = time.perf_counter()
         status = 0
 
