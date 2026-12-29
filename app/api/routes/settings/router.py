@@ -5,19 +5,13 @@ from typing import Annotated, Any
 
 # Third party
 from fastapi import APIRouter, Body
-from pydantic import BaseModel, ConfigDict, StrictStr
 
 # Internal
 from app.api.deps import AdminCaller, ReadCaller, RuntimeDep
+from app.api.routes.settings.schemas import ApiKeyBody
 from app.services.runtime import Runtime
 
 router = APIRouter(prefix="/settings")
-
-
-class ApiKeyBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    key: StrictStr
 
 
 def _settings(runtime: Runtime) -> dict[str, Any]:

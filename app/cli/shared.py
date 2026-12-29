@@ -1,0 +1,50 @@
+"""What every command shares: opening the store and the one ladder of failure exits."""
+
+# Standard library
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+
+# Third party
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
+
+# Internal
+from app.core.config import ConfigError, Settings
+from app.core.instance import InstanceLockedError, instance_lock
+from app.db.adopt import DatabaseError, prepare_database
+from app.services.runs.execute import RunOutcome
+from app.services.settings import SettingsService
+
+EXIT_SETUP = RunOutcome.SETUP_FAILED.exit_code
+# Everything opening the database and its settings can fail with; each one exits 2.
+SETUP_ERRORS = (InstanceLockedError, DatabaseError, ConfigError, SQLAlchemyError, OSError)
+
+
+@contextmanager
+def open_store(loaded: Settings, *, lock: bool) -> Iterator[tuple[Engine, SettingsService]]:
+    """The instance lock when asked, the prepared database and its stored settings.
+
+    Raises one of SETUP_ERRORS; the engine is disposed and the lock released on the way out.
+    """
+    with ExitStack() as stack:
+        if lock:
+            stack.enter_context(instance_lock(loaded.database_path))
+        engine = prepare_database(loaded.database_path)
+        stack.callback(engine.dispose)
+        service = SettingsService(engine)
+        service.load(loaded)
+        yield engine, service
+
+
+def guarded[T](
+    body: Callable[[], T], failed: Callable[[BaseException, RunOutcome], int]
+) -> T | int:
+    """body's answer, or failed's exit code for the way it failed: setup, Ctrl+C or a bug."""
+    try:
+        return body()
+    except SETUP_ERRORS as error:
+        return failed(error, RunOutcome.SETUP_FAILED)
+    except KeyboardInterrupt as error:
+        return failed(error, RunOutcome.CANCELLED)
+    except Exception as error:
+        return failed(error, RunOutcome.CRASHED)

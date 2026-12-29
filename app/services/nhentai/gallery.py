@@ -18,9 +18,9 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app.core.logging import log_failure
 from app.core.text import encodes_as_utf8
-from app.core.validation import is_int_in
+from app.core.validation import MAX_SQLITE_INTEGER, is_int_in
 from app.db.models import Hentai, HentaiTag, Tag
-from app.db.session import MAX_SQLITE_INTEGER, write
+from app.db.session import write
 from app.services.nhentai.client import Endpoint, NhentaiClient, NhentaiError
 from app.services.nhentai.validation import is_gallery_id, parse_gallery_id
 

@@ -2,20 +2,12 @@
 
 # Third party
 from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 # Internal
 from app.api.deps import RuntimeDep, client, set_session_cookie
+from app.api.routes.setup.schemas import SetupBody
 
 router = APIRouter()
-
-
-class SetupBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    code: StrictStr = Field(max_length=64)
-    username: StrictStr = Field(max_length=256)
-    password: StrictStr = Field(max_length=1024)
 
 
 @router.post("/setup", status_code=204)

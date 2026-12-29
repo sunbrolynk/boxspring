@@ -5,30 +5,22 @@ from typing import Any
 
 # Third party
 from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 # Internal
 from app.api.deps import (
     ReadCaller,
-    RowId,
     RuntimeDep,
     SessionCaller,
     clear_session_cookie,
     client,
     set_session_cookie,
 )
+from app.api.routes.session.schemas import LoginBody
+from app.api.schemas import RowId
 from app.services.auth import accounts, credentials
 from app.services.runtime import NotFoundError
 
 router = APIRouter()
-
-
-class LoginBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    username: StrictStr = Field(max_length=256)
-    password: StrictStr = Field(max_length=1024)
-    remember: StrictBool = False
 
 
 @router.post("/session", status_code=204)

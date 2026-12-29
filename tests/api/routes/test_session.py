@@ -25,7 +25,7 @@ from tests.support import (
     session_of,
 )
 
-WHOAMI = "/api/v1/session"
+WHOAMI = "/api/session"
 LOGIN_FAILED = b'{"detail":"wrong username or password"}'
 
 
@@ -135,21 +135,21 @@ def test_logging_out_ends_the_session_and_clears_the_cookie(browser: Server) -> 
 
 def test_sessions_are_listed_without_secrets_and_one_can_be_ended(browser: Server) -> None:
     secret, other = session_of(log_in(browser.http)), session_of(log_in(browser.http))
-    listed = browser.http.get("/api/v1/sessions", headers=cookie(secret))
+    listed = browser.http.get("/api/sessions", headers=cookie(secret))
     sessions = listed.json()["sessions"]
     assert [(s["id"], s["current"]) for s in sessions] == [(2, True), (3, False)]
     assert secret not in listed.text and other not in listed.text
     assert "token_hash" not in listed.text
-    assert browser.http.delete("/api/v1/sessions/3", headers=cookie(secret)).status_code == 204
+    assert browser.http.delete("/api/sessions/3", headers=cookie(secret)).status_code == 204
     assert browser.http.get(WHOAMI, headers=cookie(other)).status_code == 401
-    assert browser.http.delete("/api/v1/sessions/3", headers=cookie(secret)).status_code == 404
+    assert browser.http.delete("/api/sessions/3", headers=cookie(secret)).status_code == 404
     # The admin API token's row is no session: it cannot be ended this way.
-    assert browser.http.delete("/api/v1/sessions/1", headers=cookie(secret)).status_code == 404
+    assert browser.http.delete("/api/sessions/1", headers=cookie(secret)).status_code == 404
 
 
 def test_logging_out_everywhere_ends_every_session_but_no_token(browser: Server) -> None:
     secret, other = session_of(log_in(browser.http)), session_of(log_in(browser.http))
-    assert browser.http.delete("/api/v1/sessions", headers=cookie(secret)).status_code == 204
+    assert browser.http.delete("/api/sessions", headers=cookie(secret)).status_code == 204
     for ended in (secret, other):
         assert browser.http.get(WHOAMI, headers=cookie(ended)).status_code == 401
     token = {"Authorization": f"Bearer {browser.token}"}
@@ -225,7 +225,7 @@ def test_a_password_changed_between_check_and_session_answers_401_with_no_sessio
     ],
 )
 def test_a_malformed_login_is_a_422_without_echoing_it(browser: Server, body: Any) -> None:
-    response = browser.http.post("/api/v1/session", json=body)
+    response = browser.http.post("/api/session", json=body)
     assert response.status_code == 422
     assert OWNER_PASSWORD not in response.text and "x" * 100 not in response.text
 

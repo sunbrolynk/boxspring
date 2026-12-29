@@ -62,7 +62,7 @@ def test_each_token_scope_reaches_exactly_the_routes_its_scope_allows(
 def test_a_signed_in_session_reaches_every_route(browser: Server) -> None:
     secret = session_of(log_in(browser.http))
     for method, path in EXPECTED:
-        if (method, path) in {("DELETE", "/api/v1/session"), ("DELETE", "/api/v1/sessions")}:
+        if (method, path) in {("DELETE", "/api/session"), ("DELETE", "/api/sessions")}:
             continue  # each would end the session the loop goes on with
         response = browser.http.request(
             method, concrete(path), headers=cookie(secret), json={"unknown_field": [1]}
@@ -77,7 +77,7 @@ def session(browser: Server) -> dict[str, str]:
 
 def create(browser: Server, session: dict[str, str], **body: object) -> httpx.Response:
     response: httpx.Response = browser.http.post(
-        "/api/v1/tokens", headers=session, json={"name": "s", **body}
+        "/api/tokens", headers=session, json={"name": "s", **body}
     )
     return response
 
@@ -118,12 +118,12 @@ def test_a_new_token_is_shown_once_expires_in_90_days_and_the_list_never_shows_i
     secret = created["token"]
     assert secret.startswith("nha_") and len(secret) == 47
     assert created["expires_at"] == as_text(FIXED + timedelta(days=90))
-    listed = browser.http.get("/api/v1/tokens", headers=session)
+    listed = browser.http.get("/api/tokens", headers=session)
     assert listed.status_code == 200
     assert secret not in listed.text and "token_hash" not in listed.text
     names = [(t["name"], t["scope"]) for t in listed.json()["tokens"]]
     assert names == [("tests", "admin"), ("s", "read")]
-    who = browser.http.get("/api/v1/session", headers={"Authorization": f"Bearer {secret}"})
+    who = browser.http.get("/api/session", headers={"Authorization": f"Bearer {secret}"})
     assert who.json()["scope"] == "read"
 
 
@@ -146,23 +146,23 @@ def test_revoking_a_token_takes_effect_on_the_next_request_and_twice_is_404(
     browser: Server, session: dict[str, str]
 ) -> None:
     token = bearer(browser.engine, Scope.READ)
-    assert browser.http.get("/api/v1/system", headers=token).status_code == 200
-    assert browser.http.delete("/api/v1/tokens/3", headers=session).status_code == 204
-    assert browser.http.get("/api/v1/system", headers=token).status_code == 401
-    assert browser.http.delete("/api/v1/tokens/3", headers=session).status_code == 404
-    listed = browser.http.get("/api/v1/tokens", headers=session).json()["tokens"]
+    assert browser.http.get("/api/system", headers=token).status_code == 200
+    assert browser.http.delete("/api/tokens/3", headers=session).status_code == 204
+    assert browser.http.get("/api/system", headers=token).status_code == 401
+    assert browser.http.delete("/api/tokens/3", headers=session).status_code == 404
+    listed = browser.http.get("/api/tokens", headers=session).json()["tokens"]
     assert [t["revoked_at"] is not None for t in listed] == [False, True]
 
 
 def test_a_session_id_is_not_a_token_to_revoke(browser: Server, session: dict[str, str]) -> None:
     # Row 2 is the session itself.
-    assert browser.http.delete("/api/v1/tokens/2", headers=session).status_code == 404
-    assert browser.http.get("/api/v1/session", headers=session).status_code == 200
+    assert browser.http.delete("/api/tokens/2", headers=session).status_code == 404
+    assert browser.http.get("/api/session", headers=session).status_code == 200
 
 
 def test_the_openapi_schema_lists_exactly_the_scope_words_in_their_order(
     browser: Server, session: dict[str, str]
 ) -> None:
-    schema = browser.http.get("/api/v1/openapi.json", headers=session).json()
+    schema = browser.http.get("/api/openapi.json", headers=session).json()
     scope = schema["components"]["schemas"]["TokenBody"]["properties"]["scope"]
     assert (scope["type"], scope["enum"]) == ("string", list(SCOPE_WORDS))

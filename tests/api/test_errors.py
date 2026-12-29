@@ -53,12 +53,12 @@ def walk(value: Any) -> Iterator[Any]:
 @pytest.mark.parametrize(
     ("method", "path", "body"),
     [
-        ("POST", "/api/v1/runs", {"kind": "download", "ids": [SENTINEL]}),
-        ("POST", "/api/v1/runs", {"kind": SENTINEL, "ids": [1]}),
-        ("POST", "/api/v1/runs", {"kind": "download", "tags": [{"x": SENTINEL}]}),
-        ("PUT", "/api/v1/settings/nhentai-api-key", {"key": [SENTINEL]}),
-        ("PUT", "/api/v1/settings/nhentai-api-key", {"key": {"k": SENTINEL}}),
-        ("PATCH", "/api/v1/settings", [SENTINEL]),
+        ("POST", "/api/runs", {"kind": "download", "ids": [SENTINEL]}),
+        ("POST", "/api/runs", {"kind": SENTINEL, "ids": [1]}),
+        ("POST", "/api/runs", {"kind": "download", "tags": [{"x": SENTINEL}]}),
+        ("PUT", "/api/settings/nhentai-api-key", {"key": [SENTINEL]}),
+        ("PUT", "/api/settings/nhentai-api-key", {"key": {"k": SENTINEL}}),
+        ("PATCH", "/api/settings", [SENTINEL]),
     ],
 )
 def test_a_validation_error_names_where_and_why_but_never_echoes_the_input(
@@ -74,7 +74,7 @@ def test_a_validation_error_names_where_and_why_but_never_echoes_the_input(
 
 def test_malformed_json_is_a_422_without_the_text_sent(logged_server: Server) -> None:
     response = logged_server.http.post(
-        "/api/v1/runs",
+        "/api/runs",
         content=f'{{"kind": "download", "ids": ["{SENTINEL}"'.encode(),
         headers={"content-type": "application/json"},
     )
@@ -109,37 +109,37 @@ def test_the_api_key_shows_up_nowhere_but_its_own_setting_row(
         response = server.http.request(method, path, json=body, **options)
         answers.append(response.text + repr(dict(response.headers)))
 
-    send("PUT", "/api/v1/settings/nhentai-api-key", {"key": SENTINEL})
-    send("PUT", "/api/v1/settings/nhentai-api-key", {"key": f"{SENTINEL} x"})
-    send("PUT", "/api/v1/settings/nhentai-api-key", {"key": [SENTINEL]})
-    send("PATCH", "/api/v1/settings", {"NHENTAI_API_KEY": SENTINEL})
-    send("PATCH", "/api/v1/settings", {"DOWNLOAD_WORKERS": SENTINEL})
-    send("PATCH", "/api/v1/settings", {"FILENAME_TITLE_TYPE": SENTINEL})
-    send("POST", "/api/v1/runs", {"kind": "download", "ids": [SENTINEL]})
+    send("PUT", "/api/settings/nhentai-api-key", {"key": SENTINEL})
+    send("PUT", "/api/settings/nhentai-api-key", {"key": f"{SENTINEL} x"})
+    send("PUT", "/api/settings/nhentai-api-key", {"key": [SENTINEL]})
+    send("PATCH", "/api/settings", {"NHENTAI_API_KEY": SENTINEL})
+    send("PATCH", "/api/settings", {"DOWNLOAD_WORKERS": SENTINEL})
+    send("PATCH", "/api/settings", {"FILENAME_TITLE_TYPE": SENTINEL})
+    send("POST", "/api/runs", {"kind": "download", "ids": [SENTINEL]})
     send(
         "POST",
-        "/api/v1/runs",
+        "/api/runs",
         {"kind": "download", "ids": [1], "overrides": {"download_workers": SENTINEL}},
     )
     send(
         "POST",
-        "/api/v1/runs",
+        "/api/runs",
         {"kind": "download", "ids": [1], "overrides": {"nhentai_api_key": SENTINEL}},
     )
-    send("POST", "/api/v1/runs", {"kind": "download", "ids": [999999]})
+    send("POST", "/api/runs", {"kind": "download", "ids": [999999]})
     assert server.runtime.worker.run_next() is True
     for path in (
-        "/api/v1/settings",
-        "/api/v1/settings/nhentai-api-key",
-        "/api/v1/system",
-        "/api/v1/runs",
-        "/api/v1/runs/1",
-        "/api/v1/runs/1/log",
-        "/api/v1/health",
-        "/api/v1/openapi.json",
+        "/api/settings",
+        "/api/settings/nhentai-api-key",
+        "/api/system",
+        "/api/runs",
+        "/api/runs/1",
+        "/api/runs/1/log",
+        "/api/health",
+        "/api/openapi.json",
     ):
         send("GET", path)
-    assert server.http.get("/api/v1/runs/1").json()["status"] == "succeeded"
+    assert server.http.get("/api/runs/1").json()["status"] == "succeeded"
     assert all(SENTINEL not in text for text in answers)
     assert SENTINEL not in caplog.text
     logs = sorted((server.root / "log").rglob("*.log"))
@@ -165,7 +165,7 @@ def test_a_failed_key_write_is_a_503_and_the_key_reaches_no_log_or_answer(
     caplog.set_level(logging.DEBUG)
     for statement in REFUSE_WRITES:
         logged_server.sql(statement)
-    response = logged_server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
+    response = logged_server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
     assert response.status_code == 503
     assert response.json() == {"detail": "the database is busy or unavailable; try again"}
     assert SENTINEL not in response.text
@@ -177,7 +177,7 @@ def test_a_failed_key_write_is_a_503_and_the_key_reaches_no_log_or_answer(
     server_log = (logged_server.root / "log" / "server.log").read_text(encoding="utf-8")
     assert "settings update failed" in server_log and SENTINEL not in server_log
     assert (
-        logged_server.http.get("/api/v1/settings/nhentai-api-key").json()["nhentai_api_key_set"]
+        logged_server.http.get("/api/settings/nhentai-api-key").json()["nhentai_api_key_set"]
         is False
     )
 
@@ -189,7 +189,7 @@ def test_a_database_error_on_any_route_is_a_503_with_one_log_line(
         raise OperationalError("SELECT app_run", {}, Exception("database is locked"))
 
     monkeypatch.setattr(store, "list_runs", locked)
-    response = server.http.get("/api/v1/runs")
+    response = server.http.get("/api/runs")
     assert response.status_code == 503
     assert response.json() == {"detail": "the database is busy or unavailable; try again"}
     lines = [
@@ -197,9 +197,9 @@ def test_a_database_error_on_any_route_is_a_503_with_one_log_line(
     ]
     assert len(lines) == 1
     assert lines[0].startswith(
-        "request failed on the database path=/api/v1/runs error_type=OperationalError"
+        "request failed on the database path=/api/runs error_type=OperationalError"
     )
-    assert server.http.get("/api/v1/system").status_code == 200
+    assert server.http.get("/api/system").status_code == 200
 
 
 WRONG_PASSWORD = "sentinel-wrong-password-a81f"
@@ -241,18 +241,18 @@ def test_no_password_code_token_or_cookie_reaches_a_log_an_answer_or_the_databas
 
     def claim(setup_code: str, once: bool = False) -> Any:
         body = {"code": setup_code, "username": "sweeper", "password": FIRST_PASSWORD}
-        return send("POST", "/api/v1/setup", body, once=once)
+        return send("POST", "/api/setup", body, once=once)
 
     claim(code[::-1])
     claim(code, once=True)
-    send("POST", "/api/v1/session", {"username": "sweeper", "password": WRONG_PASSWORD})
-    send("POST", "/api/v1/session", {"username": "nobody", "password": FIRST_PASSWORD})
+    send("POST", "/api/session", {"username": "sweeper", "password": WRONG_PASSWORD})
+    send("POST", "/api/session", {"username": "nobody", "password": FIRST_PASSWORD})
     login = {"username": "sweeper", "password": FIRST_PASSWORD, "remember": True}
-    session = cookie(session_of(send("POST", "/api/v1/session", login, once=True)))
+    session = cookie(session_of(send("POST", "/api/session", login, once=True)))
     for scope, extra in (("read", {}), ("admin", {"current_password": FIRST_PASSWORD})):
         made = send(
             "POST",
-            "/api/v1/tokens",
+            "/api/tokens",
             {"name": scope, "scope": scope, **extra},
             once=True,
             headers=session,
@@ -260,29 +260,29 @@ def test_no_password_code_token_or_cookie_reaches_a_log_an_answer_or_the_databas
         secrets.append(made.json()["token"])
     send(
         "POST",
-        "/api/v1/tokens",
+        "/api/tokens",
         {"name": "x", "scope": "admin", "current_password": WRONG_PASSWORD},
         headers=session,
     )
-    send("GET", "/api/v1/system", headers={"Authorization": f"Bearer {secrets[-2]}"})
-    send("GET", "/api/v1/tokens", headers=session)
-    send("GET", "/api/v1/sessions", headers=session)
-    send("GET", "/api/v1/session", headers=session)
+    send("GET", "/api/system", headers={"Authorization": f"Bearer {secrets[-2]}"})
+    send("GET", "/api/tokens", headers=session)
+    send("GET", "/api/sessions", headers=session)
+    send("GET", "/api/session", headers=session)
     send(
         "PUT",
-        "/api/v1/account/password",
+        "/api/account/password",
         {"current_password": WRONG_PASSWORD, "new_password": SECOND_PASSWORD},
         headers=session,
     )
     changed = send(
         "PUT",
-        "/api/v1/account/password",
+        "/api/account/password",
         {"current_password": FIRST_PASSWORD, "new_password": SECOND_PASSWORD},
         once=True,
         headers=session,
     )
-    send("GET", "/api/v1/session", headers=session)
-    send("DELETE", "/api/v1/session", headers=cookie(session_of(changed)))
+    send("GET", "/api/session", headers=session)
+    send("DELETE", "/api/session", headers=cookie(session_of(changed)))
     # The code, three passwords, three cookies (setup, login, change) and two tokens.
     assert len(secrets) == 4 + 3 + 2
     assert all(secret not in text for secret in secrets for text in answers)

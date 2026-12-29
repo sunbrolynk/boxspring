@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import Connection, text
 
 # Internal
-from app.db.session import MAX_SQLITE_INTEGER, is_row_id, make_engine, write
+from app.db.session import make_engine, write
 from tests.conftest import rows
 
 
@@ -131,24 +131,3 @@ def test_a_plain_transaction_still_begins_deferred(tmp_path: Path) -> None:
         engine.dispose()
         other.dispose()
     assert rows(path, "SELECT n FROM t") == [(1,)]
-
-
-@pytest.mark.parametrize(
-    ("value", "ok"),
-    [
-        (1, True),
-        (MAX_SQLITE_INTEGER, True),
-        (0, False),
-        (-1, False),
-        (MAX_SQLITE_INTEGER + 1, False),
-        (True, False),
-        (None, False),
-        ("1", False),
-        (1.0, False),
-    ],
-)
-def test_a_row_id_is_a_whole_number_from_1_to_sqlites_largest_integer(
-    value: object, ok: bool
-) -> None:
-    assert MAX_SQLITE_INTEGER == 2**63 - 1
-    assert is_row_id(value) is ok

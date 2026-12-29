@@ -13,7 +13,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
 
 # Internal
-from app import cli
+from app.cli import main as cli
 from app.core.config import IGNORED_KEYS, SecretStr
 from app.services.library.archive import Outcome
 from app.services.library.pages import Pause
@@ -117,7 +117,7 @@ def api(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> Api:
             api_key, transport=httpx.MockTransport(fake), clock=clock, sleep=clock.sleep
         )
 
-    monkeypatch.setattr("app.cli.NhentaiClient", client)
+    monkeypatch.setattr("app.cli.runs.NhentaiClient", client)
     return fake
 
 
@@ -339,7 +339,7 @@ def test_unexpected_error_exits_3_with_an_end_line(
     def boom(*_args: object) -> bool:
         raise KeyError("surprise")
 
-    monkeypatch.setattr("app.cli.fetch_gallery", boom)
+    monkeypatch.setattr("app.cli.runs.fetch_gallery", boom)
     assert run("--ids", "300000") == 3
     out, err = capsys.readouterr()
     assert "metadata run stopped unexpectedly error_type=KeyError" in err
@@ -529,7 +529,7 @@ def cdn(monkeypatch: pytest.MonkeyPatch, make_images: ImagesFactory) -> FakeCdn:
     def images(workers: int) -> ImageClient:
         return make_images(fake, workers)
 
-    monkeypatch.setattr("app.cli.ImageClient", images)
+    monkeypatch.setattr("app.cli.runs.ImageClient", images)
     return fake
 
 
@@ -675,7 +675,7 @@ def test_an_unexpected_download_error_exits_3(
     def boom(*_args: object, **_kwargs: object) -> object:
         raise KeyError("surprise")
 
-    monkeypatch.setattr("app.cli.archive_gallery", boom)
+    monkeypatch.setattr("app.cli.runs.archive_gallery", boom)
     assert download("--ids", "300000") == 3
     out, err = capsys.readouterr()
     assert "download run stopped unexpectedly error_type=KeyError" in err
@@ -699,7 +699,7 @@ def test_every_gallery_of_a_download_run_shares_one_pause(
         pauses.append(kwargs["pause"])
         return Outcome.SAVED
 
-    monkeypatch.setattr("app.cli.archive_gallery", recording)
+    monkeypatch.setattr("app.cli.runs.archive_gallery", recording)
     assert download("--ids", "1", "2", "3") == 0
     assert len(pauses) == 3
     assert isinstance(pauses[0], Pause)
@@ -718,7 +718,7 @@ def test_ctrl_c_during_a_download_exits_130_with_the_stopped_line_and_no_traceba
     def interrupted(gallery_id: int, **kwargs: object) -> Outcome:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("app.cli.archive_gallery", interrupted)
+    monkeypatch.setattr("app.cli.runs.archive_gallery", interrupted)
     try:
         code = download("--ids", "300000", "500000")
     except KeyboardInterrupt:

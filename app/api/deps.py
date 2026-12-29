@@ -4,11 +4,10 @@
 from typing import Annotated
 
 # Third party
-from fastapi import Depends, Path, Request, Response
+from fastapi import Depends, Request, Response
 from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
 # Internal
-from app.db.session import MAX_SQLITE_INTEGER
 from app.services.auth import credentials
 from app.services.auth.accounts import Client
 from app.services.auth.credentials import SESSION_COOKIE, Caller
@@ -16,7 +15,6 @@ from app.services.auth.errors import AuthError, ForbiddenError
 from app.services.auth.scopes import Scope
 from app.services.runtime import Runtime
 
-RowId = Annotated[int, Path(ge=1, le=MAX_SQLITE_INTEGER)]
 UNAUTHENTICATED = "sign in, or send a valid API token as a Bearer token"
 # Declared so the OpenAPI schema documents both ways in; the raw header and cookie decide.
 _bearer = HTTPBearer(auto_error=False)

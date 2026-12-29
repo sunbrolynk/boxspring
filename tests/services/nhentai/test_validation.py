@@ -7,7 +7,6 @@ from app.services.nhentai.validation import (
     MAX_DIGITS,
     MAX_ID,
     is_gallery_id,
-    parse_decimal,
     parse_gallery_id,
 )
 
@@ -51,31 +50,6 @@ def test_is_int_in_accepts_only_real_ints_inside_the_bounds(value: object, expec
 )
 def test_is_gallery_id_is_1_to_2_31_minus_1(value: object, expected: bool) -> None:
     assert is_gallery_id(value) is expected
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("0", 0),
-        ("007", 7),
-        ("2147483647", MAX_ID),
-        ("9999999999", 9_999_999_999),
-        ("", None),
-        ("12345678901", None),
-        ("-1", None),
-        ("+1", None),
-        (" 1", None),
-        ("1.0", None),
-        ("１２", None),
-        ("١٢٣", None),
-        ("²", None),
-        ("0x1", None),
-    ],
-)
-def test_parse_decimal_reads_only_short_ascii_digit_strings(
-    text: str, expected: int | None
-) -> None:
-    assert parse_decimal(text) == expected
 
 
 @pytest.mark.parametrize(

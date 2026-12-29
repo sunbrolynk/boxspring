@@ -13,7 +13,7 @@ def test_closing_the_runtime_stops_the_worker_and_closes_every_client(
         runtime = running.runtime
         images, client = runtime.images, runtime.client
         assert not images._http.is_closed and not client._http.is_closed
-        running.http.put("/api/v1/settings/nhentai-api-key", json={"key": "k"})
+        running.http.put("/api/settings/nhentai-api-key", json={"key": "k"})
         retired = client
         client = runtime.client
     assert images._http.is_closed

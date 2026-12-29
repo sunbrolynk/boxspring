@@ -181,7 +181,7 @@ def log_in(
 ) -> httpx.Response:
     """POST /session; the client keeps no cookie, so each test says which one it sends."""
     body = {"username": username, "password": password, "remember": remember}
-    response: httpx.Response = http.post("/api/v1/session", json=body, headers=headers)
+    response: httpx.Response = http.post("/api/session", json=body, headers=headers)
     http.cookies.clear()
     return response
 

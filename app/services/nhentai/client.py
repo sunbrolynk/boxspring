@@ -31,7 +31,8 @@ from app import __version__
 from app.core.config import SecretStr
 from app.core.files import remove_regular
 from app.core.logging import log_failure
-from app.services.nhentai.validation import parse_decimal
+from app.core.validation import parse_decimal
+from app.services.nhentai.validation import MAX_DIGITS
 
 log = logging.getLogger(__name__)
 
@@ -166,18 +167,18 @@ def image_servers(data: object) -> list[str]:
 
 def _retry_after(response: httpx.Response) -> float:
     """Retry-After in seconds, capped; the default when absent, an HTTP date or over 10 digits."""
-    seconds = parse_decimal(response.headers.get("Retry-After", ""))
+    seconds = parse_decimal(response.headers.get("Retry-After", ""), max_digits=MAX_DIGITS)
     return min(IMAGE_BACKOFF_DEFAULT if seconds is None else seconds, IMAGE_BACKOFF_MAX)
 
 
 def _api_retry_after(response: httpx.Response, default: float) -> float:
     """The API's Retry-After in seconds, capped at RETRY_AFTER_MAX; default when unusable."""
-    seconds = parse_decimal(response.headers.get("Retry-After", ""))
+    seconds = parse_decimal(response.headers.get("Retry-After", ""), max_digits=MAX_DIGITS)
     return default if seconds is None else min(seconds, RETRY_AFTER_MAX)
 
 
 def _content_length(response: httpx.Response, url: str) -> int:
-    length = parse_decimal(response.headers.get("Content-Length", ""))
+    length = parse_decimal(response.headers.get("Content-Length", ""), max_digits=MAX_DIGITS)
     if length is None:
         raise ImageError(f"{url}: no Content-Length")
     if not 0 < length <= MAX_IMAGE_BYTES:

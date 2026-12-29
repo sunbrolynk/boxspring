@@ -28,14 +28,14 @@ def server(tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture) -
 
 
 def queue(server: Server, ids: list[int], kind: str = "metadata") -> int:
-    response = server.http.post("/api/v1/runs", json={"kind": kind, "ids": ids})
+    response = server.http.post("/api/runs", json={"kind": kind, "ids": ids})
     assert response.status_code == 201
     run_id: int = response.json()["id"]
     return run_id
 
 
 def status(server: Server, run_id: int) -> str:
-    value: str = server.http.get(f"/api/v1/runs/{run_id}").json()["status"]
+    value: str = server.http.get(f"/api/runs/{run_id}").json()["status"]
     return value
 
 
@@ -65,7 +65,7 @@ def test_a_stored_run_that_no_longer_checks_out_fails_without_a_request(
 ) -> None:
     run_id = server.add_run("queued", kind="metadata", source=source, options=options)
     assert server.runtime.worker.run_next() is True
-    run = server.http.get(f"/api/v1/runs/{run_id}").json()
+    run = server.http.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "failed" and run["error"]
     assert server.api.requests == []
     assert f"run refused run_id={run_id}" in caplog.text
@@ -80,7 +80,7 @@ def test_an_error_outside_the_run_loop_fails_that_run_only(
     monkeypatch.setattr(worker, "execute", broken)
     run_id = queue(server, [300000])
     assert server.runtime.worker.run_next() is True
-    run = server.http.get(f"/api/v1/runs/{run_id}").json()
+    run = server.http.get(f"/api/runs/{run_id}").json()
     assert (run["status"], run["error"]) == (
         "failed",
         "unexpected RuntimeError; the log holds the traceback",
@@ -131,7 +131,7 @@ def test_a_failing_step_does_not_end_the_worker_thread_and_stop_joins_it(
 
 
 def test_after_each_run_the_history_is_pruned(server: Server) -> None:
-    server.http.patch("/api/v1/settings", json={"HISTORY_KEEP_DAYS": 0, "HISTORY_KEEP_RUNS": 1})
+    server.http.patch("/api/settings", json={"HISTORY_KEEP_DAYS": 0, "HISTORY_KEEP_RUNS": 1})
     old = server.add_run("succeeded", finished_at="2026-01-01T00:00:00+00:00")
     run_id = queue(server, [300000])
     server.runtime.worker.run_next()
@@ -141,7 +141,7 @@ def test_after_each_run_the_history_is_pruned(server: Server) -> None:
 
 def test_a_key_change_closes_the_old_client_only_after_the_next_run(server: Server) -> None:
     old = server.runtime.client
-    server.http.put("/api/v1/settings/nhentai-api-key", json={"key": "a-new-key"})
+    server.http.put("/api/settings/nhentai-api-key", json={"key": "a-new-key"})
     new = server.runtime.client
     assert new is not old
     assert not old._http.is_closed
@@ -168,12 +168,12 @@ def test_a_cancel_through_the_api_stops_a_download_in_the_middle_of_its_gallery(
         runner.start()
         try:
             assert in_flight.wait(timeout=10)
-            response = running.http.post(f"/api/v1/runs/{run_id}/cancel")
+            response = running.http.post(f"/api/runs/{run_id}/cancel")
             assert (response.status_code, response.json()["status"]) == (200, "running")
         finally:
             release.set()
             runner.join(timeout=30)
-        run = running.http.get(f"/api/v1/runs/{run_id}").json()
+        run = running.http.get(f"/api/runs/{run_id}").json()
         items = running.sql("SELECT gallery_id, status FROM app_run_item ORDER BY position")
         assert run["status"] == "cancelled"
         assert items == [(300000, "interrupted"), (500000, "pending")]
@@ -182,7 +182,7 @@ def test_a_cancel_through_the_api_stops_a_download_in_the_middle_of_its_gallery(
         pages = sorted(p.name for p in (tmp_path / "library" / "300000").iterdir())
         assert pages == [f"300000-0000{n}.jpg" for n in range(1, len(cdn.requests) + 1)]
         assert running.api.paths == ["cdn", "galleries/300000"]
-        assert running.http.post(f"/api/v1/runs/{run_id}/cancel").status_code == 409
+        assert running.http.post(f"/api/runs/{run_id}/cancel").status_code == 409
 
 
 def run_row(server: Server, run_id: int) -> tuple[Any, ...]:
@@ -366,7 +366,7 @@ def test_a_cancel_followed_by_a_shutdown_stays_cancelled(server: Server) -> None
 def search_run(server: Server) -> int:
     server.api.search = [300000]
     server.api.search_pages = 2
-    response = server.http.post("/api/v1/runs", json={"kind": "metadata", "tags": ["tag:a"]})
+    response = server.http.post("/api/runs", json={"kind": "metadata", "tags": ["tag:a"]})
     run_id: int = response.json()["id"]
     return run_id
 
@@ -376,7 +376,7 @@ def test_a_cancel_through_the_api_during_a_search_stops_it_before_the_next_page(
 ) -> None:
     run_id = search_run(server)
     server.api.on_request = lambda path: (
-        server.http.post(f"/api/v1/runs/{run_id}/cancel") if path == "search" else None
+        server.http.post(f"/api/runs/{run_id}/cancel") if path == "search" else None
     )
     server.runtime.worker.run_next()
     assert status(server, run_id) == "cancelled"

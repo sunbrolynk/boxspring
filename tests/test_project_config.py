@@ -40,9 +40,9 @@ def ruff(source: str, filename: str) -> subprocess.CompletedProcess[str]:
     ("source", "filename"),
     [
         (HTTPX, "app/services/nhentai/gallery.py"),
-        (HTTPX_FROM, "app/cli.py"),
+        (HTTPX_FROM, "app/cli/main.py"),
         (SQLITE, "app/services/nhentai/gallery.py"),
-        (SQLITE, "app/cli.py"),
+        (SQLITE, "app/cli/main.py"),
         (SQLITE, "migrations/env.py"),
         (SQLITE, "app/db/new_module.py"),
         (HTTPX, "app/db/new_module.py"),

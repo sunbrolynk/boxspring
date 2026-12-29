@@ -11,7 +11,7 @@ from app.services.auth.setup import setup_path
 from tests.conftest import FakeClock
 from tests.support import OWNER_PASSWORD, Server, cookie, restored_logging, serve, session_of
 
-WHOAMI = "/api/v1/session"
+WHOAMI = "/api/session"
 
 
 @pytest.fixture
@@ -27,7 +27,7 @@ def code_of(server: Server) -> str:
 
 def claim(server: Server, code: str, username: str = "me") -> httpx.Response:
     body = {"code": code, "username": username, "password": OWNER_PASSWORD}
-    response: httpx.Response = server.http.post("/api/v1/setup", json=body)
+    response: httpx.Response = server.http.post("/api/setup", json=body)
     server.http.cookies.clear()
     return response
 
@@ -57,7 +57,7 @@ def test_a_wrong_code_is_403_and_the_right_one_still_works(fresh: Server) -> Non
 def test_a_rule_breaking_password_does_not_use_up_the_code(fresh: Server) -> None:
     code = code_of(fresh)
     body = {"code": code, "username": "me", "password": "short"}
-    assert fresh.http.post("/api/v1/setup", json=body).status_code == 422
+    assert fresh.http.post("/api/setup", json=body).status_code == 422
     assert claim(fresh, code).status_code == 204
 
 
@@ -78,6 +78,6 @@ def test_with_an_account_there_is_no_code_file_and_setup_is_404(
     with restored_logging(), serve(tmp_path, clock) as server:
         assert not setup_path(server.settings.database_path).exists()
         response = server.http.post(
-            "/api/v1/setup", json={"code": "A" * 20, "username": "x", "password": "y" * 20}
+            "/api/setup", json={"code": "A" * 20, "username": "x", "password": "y" * 20}
         )
         assert response.status_code == 404

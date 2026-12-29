@@ -2,20 +2,13 @@
 
 # Third party
 from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 # Internal
 from app.api.deps import RuntimeDep, SessionCaller, client, set_session_cookie
+from app.api.routes.account.schemas import PasswordBody
 from app.services.auth import accounts
 
 router = APIRouter(prefix="/account")
-
-
-class PasswordBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    current_password: StrictStr = Field(max_length=1024)
-    new_password: StrictStr = Field(max_length=1024)
 
 
 @router.put("/password", status_code=204)

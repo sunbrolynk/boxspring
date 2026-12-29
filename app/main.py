@@ -35,7 +35,7 @@ from app.services.runs.store import recover_runs
 from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
-API_PREFIX = "/api/v1"
+API_PREFIX = "/api"
 # The only HOST values serve accepts.
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 # Any port: a page on another site that rebinds its own name to 127.0.0.1 still sends that
