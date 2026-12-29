@@ -6,14 +6,17 @@ the offset, means the file was rotated or replaced and the reader starts again f
 """
 
 # Standard library
+import logging
 import os
+import re
 import threading
 from collections.abc import Collection, Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO
 
 # Internal
-from app.core.logging import LEVELS, LINE_PATTERN, LevelName, local_time
+from app.core.logging import LEVELS, LINE_PATTERN, LevelName, local_time, log_failure
 from app.services.logs.names import LogNotFoundError, list_files, open_log, parse, run_names
 
 MAX_READ_BYTES = 1024 * 1024
@@ -21,6 +24,9 @@ DEFAULT_TAIL_BYTES = 256 * 1024
 MAX_SCAN_BYTES = 8 * 1024 * 1024
 CHUNK_BYTES = 1024 * 1024
 MAX_COUNTED = 256
+_POINTER = re.compile(r"(?P<path>.+):(?P<line>[1-9][0-9]{0,18})")
+
+log = logging.getLogger(__name__)
 
 # (path, device, inode, offset) -> newlines before offset, so a poll never recounts the file.
 _counted: dict[tuple[str, int, int, int], int] = {}
@@ -132,12 +138,14 @@ def read_lines(
     level: LevelName | None = None,
     q: str | None = None,
     after: str | None = None,
+    keep_raw: bool = False,
 ) -> dict[str, Any]:
     """Numbered whole lines of the log file path: the last tail_bytes, or up to
     MAX_READ_BYTES written after the cursor `after`, `<inode>:<offset>` in digits.
 
     With level or q only matching records come back, from at most the last MAX_SCAN_BYTES, and
-    at most tail_bytes of them. truncated says part of the file was left out.
+    at most tail_bytes of them. truncated says part of the file was left out. keep_raw keeps
+    each line's bytes as they are on disk under "raw".
     """
     name = parse(path)
     with open_log(log_dir, name) as handle:
@@ -166,11 +174,77 @@ def read_lines(
         "path": name.relpath,
         "cursor": f"{info.st_ino}:{begin + len(data)}",
         "start_line": newlines + 1,
-        "lines": [{k: v for k, v in line.items() if k != "raw"} for line in lines],
+        "lines": [{k: v for k, v in line.items() if keep_raw or k != "raw"} for line in lines],
         "truncated": cut or (begin > 0 if after is None or reset else end < size),
         "scanned_bytes": end - start,
         "reset": reset,
     }
+
+
+class NoSuchLineError(Exception):
+    """The log file has no finished line by that number."""
+
+
+def pointer(path: str, line: int) -> str:
+    """`<relpath>:<line>`, the one form a line of a log file is pointed at in."""
+    return f"{path}:{line}"
+
+
+def split_pointer(text: str) -> tuple[str, int | None]:
+    """The path and line number of a pointer; text and None when it names no line."""
+    found = _POINTER.fullmatch(text)
+    return (found["path"], int(found["line"])) if found else (text, None)
+
+
+def read_around(
+    log_dir: Path,
+    path: str,
+    line: int,
+    context: int,
+    *,
+    level: LevelName | None = None,
+    q: str | None = None,
+) -> list[dict[str, Any]]:
+    """Lines line-context to line+context of the log file path, numbered and filtered as
+    read_lines numbers and filters them, each with its bytes under "raw".
+
+    NoSuchLineError when the file has no finished line numbered line.
+    """
+    name = parse(path)
+    first = max(1, line - context)
+    with open_log(log_dir, name) as handle:
+        data = b"".join(islice(handle, first - 1, line + context))
+    records = _parsed(data, first)
+    if not any(found["n"] == line for record in records for found in record):
+        raise NoSuchLineError(f"{name.relpath} has no line {line}")
+    return _filtered(records, level, q)
+
+
+def last_problem(log_dir: Path, run_id: int) -> str | None:
+    """A pointer to the last WARNING or worse line in a run's log, None when it has none.
+
+    Counted once the run's handler is closed, so nothing writes the file meanwhile. A log that
+    cannot be read is logged and gives None, so a finished run never fails over its pointer.
+    """
+    least = LEVELS.index("WARNING")
+    for name in reversed(run_names(run_id)):
+        last = None
+        try:
+            with open_log(log_dir, name) as handle:
+                for n, raw in enumerate(handle, 1):
+                    found = raw.startswith(b"[") and LINE_PATTERN.match(
+                        raw.decode("utf-8", "replace")
+                    )
+                    if found and LEVELS.index(found[2]) >= least:
+                        last = n
+        except LogNotFoundError:
+            continue
+        except OSError as error:
+            log_failure(log, "run log not read", error, level=logging.WARNING, path=name.relpath)
+            return None
+        if last is not None:
+            return pointer(name.relpath, last)
+    return None
 
 
 def download(log_dir: Path, path: str) -> tuple[str, Iterator[bytes]]:

@@ -1,6 +1,7 @@
 # Standard library
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -131,8 +132,12 @@ def run(*argv: str) -> int:
 
 
 def test_ids_are_fetched_saved_and_counted(
-    api: Api, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    api: Api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # A metadata run has no log of its own, so an earlier run's error is never pointed at.
+    monkeypatch.setenv("LOG_PATH", str(tmp_path / "logs"))
+    (tmp_path / "logs" / "runs").mkdir(parents=True)
+    (tmp_path / "logs" / "runs" / "1.log").write_text("[t] ERROR   app.x: old\n", encoding="utf-8")
     assert run("--ids", "300000", "500000", "300000") == 0
     assert capsys.readouterr().out == "saved 2, not found 0, failed 0\n"
     assert api.gallery_calls == [300000, 500000]
@@ -545,6 +550,12 @@ def download(*argv: str) -> int:
     return cli.main(["download", *argv])
 
 
+def pointed(out: str, summary: str | None = None) -> bool:
+    """out is the summary, when given, then where the run's last warning or error is."""
+    told = [re.escape(summary)] if summary else []
+    return re.fullmatch("; ".join([*told, r"see runs/1\.log:[0-9]+"]) + "\n", out) is not None
+
+
 def cdn_calls(api: Api) -> int:
     return sum(request.url.path.endswith("/cdn") for request in api.requests)
 
@@ -553,7 +564,7 @@ def test_download_saves_rust_named_cbz_files_and_counts_each_outcome(
     api: Api, cdn: FakeCdn, library: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert download("--ids", "300000", "123", "698330") == 0
-    assert capsys.readouterr().out == "saved 2, skipped 0, not found 1, failed 0\n"
+    assert pointed(capsys.readouterr().out, "saved 2, skipped 0, not found 1, failed 0")
     assert sorted(p.name for p in library.iterdir()) == [RUST_NAMES[300000], RUST_NAMES[698330]]
     assert cdn_calls(api) == 1
     assert api.gallery_calls == [300000, 123, 698330]
@@ -579,7 +590,7 @@ def test_a_gallery_with_a_missing_page_fails_alone_and_exits_1(
 ) -> None:
     cdn.broken["/galleries/1563073/2.jpg"] = 404
     assert download("--ids", "300000", "500000") == 1
-    assert capsys.readouterr().out == "saved 1, skipped 0, not found 0, failed 1\n"
+    assert pointed(capsys.readouterr().out, "saved 1, skipped 0, not found 0, failed 1")
     assert [p.name for p in library.iterdir() if p.suffix == ".cbz"] == [RUST_NAMES[500000]]
 
 
@@ -602,7 +613,7 @@ def test_no_usable_image_servers_stops_the_download_before_any_gallery(
     api.cdn_status, api.cdn = status, answer
     assert download("--ids", "300000") == 1
     out, err = capsys.readouterr()
-    assert out == ""
+    assert pointed(out)
     assert "download run stopped error_type=" in err
     assert api.gallery_calls == []
     assert cdn.requests == []
@@ -680,7 +691,7 @@ def test_an_unexpected_download_error_exits_3(
     assert download("--ids", "300000") == 3
     out, err = capsys.readouterr()
     assert "download run stopped unexpectedly error_type=KeyError" in err
-    assert out == ""
+    assert pointed(out)
 
 
 def test_rust_files_beside_a_slashless_library_path_are_reported_at_start(
@@ -726,7 +737,7 @@ def test_ctrl_c_during_a_download_exits_130_with_the_stopped_line_and_no_traceba
         pytest.fail("Ctrl+C escaped the command line instead of ending the run")
     assert code == 130
     out, err = capsys.readouterr()
-    assert out == ""
+    assert pointed(out)
     assert "download run stopped error_type=KeyboardInterrupt error=" in err
     assert "Traceback" not in err
     monkeypatch.undo()
@@ -738,7 +749,7 @@ def test_a_run_stopping_error_ends_its_gallery_with_a_failed_line_then_stops_the
     api.status[300000] = 429
     assert download("--ids", "500000", "300000", "698330") == 1
     out, err = capsys.readouterr()
-    assert out == "saved 1, skipped 0, not found 0, failed 2\n"
+    assert pointed(out, "saved 1, skipped 0, not found 0, failed 2")
     messages = [line.split(": ", 1)[1] for line in err.splitlines() if ": " in line]
     lifecycle = [
         message.split(" path=")[0].split(" error=")[0]
@@ -777,7 +788,7 @@ def test_a_symlink_loop_fails_its_gallery_and_the_run_goes_on(
         (library / "up").symlink_to(library / "up")
     assert download("--ids", "300000", "500000") == 1
     out, err = capsys.readouterr()
-    assert out == "saved 1, skipped 0, not found 0, failed 1\n"
+    assert pointed(out, "saved 1, skipped 0, not found 0, failed 1")
     assert "gallery download failed id=300000 error_type=LibraryError error=" in err
     assert "goes through a symlink loop" in err
     assert [p.name for p in (library / "500000~500099").iterdir()] == [RUST_NAMES[500000]]
@@ -822,3 +833,30 @@ def test_serve_runs_with_no_actor_or_op_for_its_requests_to_inherit(
     monkeypatch.setattr(cli, "_command", command)
     assert cli.main(["serve"]) == 0
     assert seen == [(None, None)]
+
+
+def test_the_end_line_points_at_the_last_warning_or_error_of_the_run(
+    api: Api,
+    cdn: FakeCdn,
+    library: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("LOG_PATH", str(tmp_path / "logs"))
+    cdn.broken["/galleries/1563073/2.jpg"] = 404
+    assert download("--ids", "300000", "500000") == 1
+    out = capsys.readouterr().out
+    summary, see = out.removesuffix("\n").split("; see ")
+    assert summary == "saved 1, skipped 0, not found 0, failed 1"
+    path, line = see.rsplit(":", 1)
+    assert path == "runs/1.log"
+    lines = (tmp_path / "logs" / path).read_text(encoding="utf-8").split("\n")
+    levels = [
+        n
+        for n, text in enumerate(lines, 1)
+        if re.match(r"\[[^\]]+\] (WARNING|ERROR|CRITICAL) ", text)
+    ]
+    assert levels
+    assert int(line) == levels[-1]
+    assert lines[-2].split("]", 1)[1].startswith(" INFO ")

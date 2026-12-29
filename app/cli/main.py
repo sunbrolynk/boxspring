@@ -8,6 +8,11 @@
     python -m app.cli token create --name NAME --scope read|run|admin [--expires-days DAYS]
     python -m app.cli token list
     python -m app.cli token revoke ID
+    python -m app.cli logs list
+    python -m app.cli logs show PATH[:LINE] [--line N [--context K]] [--level LEVEL]
+                                [--grep TEXT] [--tail BYTES] [--no-numbers]
+    python -m app.cli logs follow [PATH]
+    python -m app.cli logs bundle [--out FILE] [--include PATH ...] [--include-security]
 
 metadata fills the database with gallery metadata; download also builds each gallery's
 cbz in the library, fetching metadata first when it is not in the database. Both print
@@ -18,7 +23,11 @@ that and TRUSTED_PROXIES are unset and HOST is beyond this computer. While no ac
 each start writes a one-time setup code to setup-code.txt beside the database. user and
 token manage the account and its API tokens and work while the server runs; a password is
 asked twice on the terminal, or read as one line from standard input with --password-stdin,
-never from the command line or the environment.
+never from the command line or the environment. logs reads the log folder directly, with
+no server needed: show numbers lines as the web app does, follow prints new lines until
+Ctrl+C, and bundle writes a redacted zip for a bug report, owner-only and never over an
+existing file. A download that logged a warning or error ends with where the last one is,
+for example `see runs/12.log:340`.
 Exit codes:
 
     0  no gallery failed (a gallery nhentai does not have is not a failure),
@@ -26,16 +35,17 @@ Exit codes:
     1  any gallery failed, the run stopped early, or the search failed or was cut off;
        for user and token, the request was refused: a password that breaks a rule or
        two that differ, an account that already exists or does not exist yet, or no such
-       token
+       token; for logs, no such log file or line, or a bundle that is refused
     2  a settings or database error, an id file or log folder that cannot be used,
        a download while another download or the server uses the same database,
        for serve a HOST or PORT it cannot listen on or something other than a regular
        file where the setup code goes, or for user no terminal to ask
        the password on without --password-stdin
     3  an unexpected error, including a server whose app failed to start
-    130  stopped with Ctrl+C before it was done; queued page downloads are dropped
+    130  stopped with Ctrl+C before it was done; queued page downloads are dropped;
+       logs follow always ends this way
 
-serve exits 0 when it is stopped, Ctrl+C included. user and token exit 0 when done.
+serve exits 0 when it is stopped, Ctrl+C included. user, token and logs exit 0 when done.
 """
 
 # Standard library
@@ -43,7 +53,7 @@ import argparse
 from collections.abc import Sequence
 
 # Internal
-from app.cli import accounts, runs, serve
+from app.cli import accounts, logs, runs, serve
 from app.core.config import ConfigError, load_settings
 from app.core.logging import Op, bound, configure_logging
 from app.services.runs.execute import RunOutcome
@@ -57,6 +67,7 @@ def _parser() -> argparse.ArgumentParser:
     runs.add_parsers(commands)
     serve.add_parser(commands)
     accounts.add_parsers(commands)
+    logs.add_parser(commands)
     return parser
 
 
@@ -66,6 +77,8 @@ def _early_failure(
     """A failure before the command could log its start: both lines are logged here."""
     if args.command in accounts.COMMANDS:
         return accounts.account_setup_failed(args, error)
+    if args.command in logs.COMMANDS:
+        return logs.logs_setup_failed(args, error)
     if spec is None:
         return serve.server_failed(error, RunOutcome.SETUP_FAILED, announced=False)
     return runs.run_failed(spec, event, error, RunOutcome.SETUP_FAILED)
@@ -82,6 +95,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as error:
             # The message names the rule, never the value given.
             parser.error(f"argument {'--tags' if args.tags else '--ids'}: {error}")
+    if args.command in logs.COMMANDS and (problem := logs.usage_error(args)):
+        parser.error(problem)
     # The command's own start and end lines are this op's pair. Not for serve: every request
     # would inherit the actor and op.
     if args.command == "serve":
@@ -104,6 +119,8 @@ def _command(args: argparse.Namespace, spec: RunSpec | None) -> int:
         return _early_failure(args, spec, "log folder not writable", error)
     if args.command in accounts.COMMANDS:
         return accounts.account_command(args, loaded)
+    if args.command in logs.COMMANDS:
+        return logs.logs_command(args, loaded)
     if spec is None:
         return serve.serve(loaded)
     return runs.run_command(spec, loaded)
