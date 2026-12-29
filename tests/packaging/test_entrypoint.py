@@ -1,8 +1,6 @@
-"""packaging/entrypoint.sh under /bin/sh, with fake id and setpriv first on PATH.
+"""The container entrypoint under /bin/sh, with fake id and setpriv first on PATH.
 
-The fake setpriv records each call's arguments and umask; for the writable checks it fails
-the folders listed in its `fail` file, and the final call is recorded instead of run. The
-fake record command stands in for the app on the path that runs it directly.
+The fakes record their calls instead of dropping privileges or starting the app.
 """
 
 # Standard library
