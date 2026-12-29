@@ -27,7 +27,7 @@ SALT_BYTES = 16
 MAX_MEMORY = 64 * 1024 * 1024
 SLOT_WAIT_SECONDS = 5.0
 MIN_LENGTH, MAX_LENGTH = 15, 256
-APP_WORDS = ("nhentai", "archivist")
+APP_WORDS = ("nhentai", "archivist", "boxspring")
 BLOCKLIST_PATH = Path(__file__).with_name("common-passwords.txt")
 # Bounds on what a stored hash may ask for, so an edited row cannot make every login hang;
 # _parse also refuses any that would not fit in MAX_MEMORY.

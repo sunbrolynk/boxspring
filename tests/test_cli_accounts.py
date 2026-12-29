@@ -203,7 +203,7 @@ def test_tokens_are_created_shown_once_listed_without_secret_and_revoked_once(
     assert cli.main(["token", "create", "--name", "backup", "--scope", "run"]) == 0
     made = capsys.readouterr()
     secret = made.out.strip()
-    assert secret.startswith("nha_") and len(secret) == 47
+    assert secret.startswith("bxs_") and len(secret) == 47
     assert "token 1 created" in made.err and secret not in made.err
     assert cli.main(["token", "list"]) == 0
     listed = capsys.readouterr().out

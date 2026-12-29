@@ -92,7 +92,7 @@ def create_app(
             stack.close()
 
     app = FastAPI(
-        title="nhentai-archivist",
+        title="Boxspring",
         version=__version__,
         lifespan=lifespan,
         # Served by a route that needs a credential instead.
