@@ -268,8 +268,8 @@ def issue_session(
 ) -> str | None:
     """Prune ended sessions and start a new one, both in one transaction.
 
-    consume, when given, uses up the two-factor code in that same transaction first; when it
-    returns False nothing is written and there is no session.
+    consume, when given, uses up the two-factor code in that same transaction; when it returns
+    False there is no session.
     """
     with write(engine) as connection:
         prune_sessions(connection)

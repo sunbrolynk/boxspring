@@ -408,9 +408,7 @@ def _two_factor_on(engine: Engine, caller: credentials.Caller) -> bool:
 
 
 def _changed_meanwhile(action: str, user_id: int, error: Exception | None = None) -> NoReturn:
-    """Refuse a change whose checks passed but whose account changed before the write; raised
-    inside that write's transaction, so nothing of it is kept.
-    """
+    """Log and refuse a change whose checks passed but whose account changed before the write."""
     log.warning("change refused reason=changed_meanwhile action=%s user_id=%d", action, user_id)
     raise error or TwoFactorStateError(CHANGED_MEANWHILE)
 

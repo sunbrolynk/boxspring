@@ -818,3 +818,70 @@ def test_two_factor_changed_after_the_code_was_checked_turns_nothing_off_or_over
     ]
     hidden = [SENTINEL_SEED, OTHER_SEED, *codes]
     assert not any(h in caplog.text for h in hidden)
+
+
+def account_state(engine: Engine) -> list[list[tuple[Any, ...]]]:
+    return [
+        sql(engine, "SELECT password_hash, totp_secret, totp_last_step FROM app_user"),
+        sql(engine, "SELECT code_hash FROM app_recovery_code ORDER BY id"),
+        sql(engine, "SELECT id, kind, revoked_at FROM app_token ORDER BY id"),
+    ]
+
+
+def reauth_change(path: str, engine: Engine, clock: FakeClock, caller: Caller, typed: str) -> Any:
+    """One change through the re-authentication path named, with the right password."""
+    throttle = Throttle(clock)
+    if path == "change_password":
+        return accounts.change_password(
+            engine, throttle, caller, OWNER_PASSWORD, OWNER_PASSWORD + " x", CLIENT, typed
+        )
+    if path == "create_api_token":
+        request = TokenRequest("admin script", Scope.ADMIN)
+        return accounts.create_api_token(
+            engine, throttle, caller, request, OWNER_PASSWORD, CLIENT, typed
+        )
+    if path == "disable_two_factor":
+        return accounts.disable_two_factor(engine, throttle, caller, OWNER_PASSWORD, typed, CLIENT)
+    return accounts.replace_recovery_codes(engine, throttle, caller, OWNER_PASSWORD, typed, CLIENT)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("change_password", "change_password"),
+        ("create_api_token", "create_api_token"),
+        ("replace_recovery_codes", "disable_two_factor"),
+        ("replace_recovery_codes", "replace_recovery_codes"),
+    ],
+)
+def test_a_code_that_confirmed_a_change_is_used_up_and_never_confirms_another(
+    engine: Engine, wall: None, clock: FakeClock, first: str, second: str
+) -> None:
+    _old, caller = signed_in(engine, clock)
+    turn_on(engine)
+    done = reauth_change(first, engine, clock, caller, code())
+    if first != "create_api_token":
+        found = credentials.resolve(engine, done[-2], "session")
+        assert found is not None
+        caller = found
+    if first == "change_password":
+        # The changed password is what the second change has to confirm with.
+        sql(engine, "UPDATE app_user SET password_hash = ?", cheap_owner_hash())
+    before = account_state(engine)
+    with pytest.raises(ChangeCodeError, match="already used"):
+        reauth_change(second, engine, clock, caller, code())
+    assert account_state(engine) == before
+
+
+def test_a_recovery_code_that_confirmed_a_change_never_confirms_another(
+    engine: Engine, wall: None, clock: FakeClock
+) -> None:
+    _old, caller = signed_in(engine, clock)
+    codes = turn_on(engine)
+    reauth_change("create_api_token", engine, clock, caller, codes[0])
+    before = account_state(engine)
+    assert second_factor.recovery_codes_left(engine, 1) == 9
+    with pytest.raises(ChangeCodeError, match="wrong two-factor code"):
+        reauth_change("create_api_token", engine, clock, caller, codes[0])
+    assert account_state(engine) == before
+    reauth_change("create_api_token", engine, clock, caller, codes[1])
