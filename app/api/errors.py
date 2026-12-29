@@ -24,7 +24,7 @@ from app.services.auth.errors import (
     TwoFactorStateError,
 )
 from app.services.logs.names import LogNotFoundError
-from app.services.logs.retention import LogInUseError
+from app.services.logs.retention import LogAccessError, LogInUseError
 from app.services.runs.spec import TooManyIdsError
 from app.services.runtime import NotFoundError, QueueFullError, RunStateError
 from app.services.settings import SettingLockedError
@@ -49,6 +49,7 @@ STATUSES: dict[type[Exception], int] = {
     TwoFactorStateError: 409,
     LogNotFoundError: 404,
     LogInUseError: 409,
+    LogAccessError: 500,
 }
 
 

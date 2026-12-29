@@ -130,7 +130,8 @@ def test_a_runs_folder_that_is_a_link_is_never_followed(
         open_log(log_dir, parse("runs/1.log"))
     caplog.set_level(logging.WARNING)
     assert [file.name.relpath for file in list_files(log_dir)] == ["server.log"]
-    assert any("runs folder is a link or not a folder" in r.getMessage() for r in caplog.records)
+    refused = f"log file left alone: a link or not a plain file or folder path={log_dir / 'runs'}"
+    assert [r.getMessage() for r in caplog.records] == [refused, refused]
 
 
 def test_a_plain_runs_folder_lists_its_logs_without_a_warning(
@@ -266,3 +267,62 @@ def test_what_is_active_and_what_is_kept(relpath: str, active: bool, reason: str
     assert name.active({5}) is active
     kept = name.kept_because({5})
     assert kept is None if reason is None else kept is not None and reason in kept
+
+
+@pytest.mark.parametrize("relpath", ["server.log", "security.log"])
+def test_a_linked_log_is_left_out_of_the_list_and_refused_with_a_warning(
+    relpath: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    make(tmp_path, "outside.txt", "runs/1.log")
+    (tmp_path / relpath).symlink_to(tmp_path / "outside.txt")
+    caplog.set_level(logging.WARNING)
+    assert [file.name.relpath for file in list_files(tmp_path)] == ["runs/1.log"]
+    with pytest.raises(LogNotFoundError):
+        open_log(tmp_path, parse(relpath))
+    expected = (
+        f"log file left alone: a link or not a plain file or folder path={tmp_path / relpath}"
+    )
+    assert [r.getMessage() for r in caplog.records] == [expected, expected]
+
+
+def test_a_plain_log_is_listed_and_opened_without_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    make(tmp_path, "server.log", "security.log")
+    caplog.set_level(logging.WARNING)
+    assert len(list_files(tmp_path)) == 2
+    open_log(tmp_path, parse("server.log")).close()
+    assert caplog.records == []
+
+
+def test_a_file_gone_between_the_check_and_the_open_is_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make(tmp_path, "server.log.1")
+    real = os.open
+
+    def gone_then_open(path: Path, flags: int) -> int:
+        os.unlink(path)
+        return real(path, flags)
+
+    monkeypatch.setattr(names.os, "open", gone_then_open)
+    with pytest.raises(LogNotFoundError):
+        open_log(tmp_path, parse("server.log.1"))
+
+
+def test_any_other_failure_to_open_is_logged_and_raised_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    make(tmp_path, "server.log.1")
+
+    def refused(path: Path, flags: int) -> int:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(names.os, "open", refused)
+    caplog.set_level(logging.WARNING)
+    with pytest.raises(PermissionError):
+        open_log(tmp_path, parse("server.log.1"))
+    assert [r.getMessage() for r in caplog.records] == [
+        "log file not opened path=server.log.1 error_type=PermissionError "
+        "error=[Errno 13] Permission denied"
+    ]

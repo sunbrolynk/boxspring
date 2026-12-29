@@ -8,7 +8,7 @@ from typing import Any, BinaryIO
 import pytest
 
 # Internal
-from app.services.logs import reader
+from app.services.logs import names, reader
 from app.services.logs.names import LogName, LogNotFoundError, open_log
 from app.services.logs.reader import download, read_lines, read_run_log
 
@@ -305,3 +305,23 @@ def test_a_run_log_that_is_a_link_is_no_log_for_the_old_route(tmp_path: Path) ->
     assert read_run_log(tmp_path, 8, 0) is None
     write(tmp_path, "runs/8.log.1", "rotated\n")
     assert read_run_log(tmp_path, 8, 0) == (b"rotated\n", 8)
+
+
+def test_a_half_that_cannot_be_opened_fails_the_read_instead_of_vanishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(tmp_path, "runs/1.log.1", "old\n")
+    write(tmp_path, "runs/1.log", "new\n")
+    real = os.open
+
+    def refused(path: Path, flags: int) -> int:
+        if str(path).endswith(".log.1"):
+            raise PermissionError(13, "Permission denied")
+        return real(path, flags)
+
+    monkeypatch.setattr(names.os, "open", refused)
+    with pytest.raises(PermissionError):
+        read_run_log(tmp_path, 1, 0)
+    with pytest.raises(PermissionError):
+        read_lines(tmp_path, "runs/1.log.1")
+    assert numbered(read_lines(tmp_path, "runs/1.log")) == [(1, "new")]

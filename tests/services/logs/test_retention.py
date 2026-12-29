@@ -12,8 +12,13 @@ import pytest
 # Internal
 from app.core.logging import handlers, local_time
 from app.services.logs import retention
-from app.services.logs.names import LogNotFoundError
-from app.services.logs.retention import LogInUseError, apply_retention, delete_log
+from app.services.logs.names import LogName, LogNotFoundError
+from app.services.logs.retention import (
+    LogAccessError,
+    LogInUseError,
+    apply_retention,
+    delete_log,
+)
 
 MB = 1024 * 1024
 
@@ -272,11 +277,32 @@ def test_a_file_another_program_holds_open_is_refused(
     make(tmp_path, "runs/3.log")
 
     def held(self: Path, missing_ok: bool = False) -> None:
-        raise PermissionError(13, "The process cannot access the file")
+        error = PermissionError(13, "The process cannot access the file")
+        error.winerror = 32  # type: ignore[attr-defined]
+        raise error
 
     monkeypatch.setattr(Path, "unlink", held)
     with pytest.raises(LogInUseError, match="open in another program"):
         delete_log(tmp_path, "runs/3.log", ())
+
+
+def test_any_other_refused_permission_is_logged_and_never_called_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    make(tmp_path, "runs/3.log")
+
+    def denied(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    caplog.set_level(logging.INFO)
+    with pytest.raises(LogAccessError, match="permission to delete the file was refused"):
+        delete_log(tmp_path, "runs/3.log", ())
+    assert [r.getMessage() for r in caplog.records] == [
+        "log file not deleted path=runs/3.log error_type=PermissionError "
+        "error=[Errno 13] Permission denied"
+    ]
+    assert security_lines(caplog) == []
 
 
 class RecordingHandler:
@@ -307,3 +333,23 @@ def test_a_server_backup_is_unlinked_holding_the_server_handlers_lock(
     delete_log(tmp_path, "server.log.3", ())
     delete_log(tmp_path, "runs/3.log", ())
     assert events == ["acquire", "unlink server.log.3", "release", "unlink 3.log"]
+
+
+def test_a_file_swapped_for_a_link_before_its_turn_is_logged_and_the_rest_still_go(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make(tmp_path, "server.log.8")
+    make(tmp_path, "server.log.9")
+    real = retention.checked
+
+    def swapped(log_dir: Path, name: LogName) -> tuple[Path, os.stat_result | None]:
+        if name.suffix == ".8":
+            raise LogNotFoundError
+        return real(log_dir, name)
+
+    monkeypatch.setattr(retention, "checked", swapped)
+    caplog.set_level(logging.INFO)
+    run(tmp_path)
+    assert left(tmp_path) == {"server.log.8"}
+    [_start, end] = retention_lines(caplog)
+    assert "outcome=failed" in end and "deleted=1" in end

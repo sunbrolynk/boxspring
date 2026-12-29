@@ -13,13 +13,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 # Internal
-from app.core.logging import LINE_PATTERN, local_time
+from app.core.logging import LEVELS, LINE_PATTERN, LevelName, local_time
 from app.services.logs.names import LogNotFoundError, list_files, open_log, parse, run_names
 
 MAX_READ_BYTES = 1024 * 1024
 DEFAULT_TAIL_BYTES = 256 * 1024
 MAX_SCAN_BYTES = 8 * 1024 * 1024
-LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 CHUNK_BYTES = 1024 * 1024
 MAX_COUNTED = 256
 
@@ -107,7 +106,7 @@ def _parsed(data: bytes, first: int) -> list[list[dict[str, Any]]]:
 
 
 def _filtered(
-    records: list[list[dict[str, Any]]], level: str | None, q: str | None
+    records: list[list[dict[str, Any]]], level: LevelName | None, q: str | None
 ) -> list[dict[str, Any]]:
     """The lines of every record at level or above whose lines hold q, ignoring case."""
     least = LEVELS.index(level) if level else 0
@@ -130,7 +129,7 @@ def read_lines(
     path: str,
     *,
     tail_bytes: int = DEFAULT_TAIL_BYTES,
-    level: str | None = None,
+    level: LevelName | None = None,
     q: str | None = None,
     after: str | None = None,
 ) -> dict[str, Any]:
@@ -196,7 +195,7 @@ def download(log_dir: Path, path: str) -> tuple[str, Iterator[bytes]]:
 
 def read_run_log(log_dir: Path, run_id: int, offset: int) -> tuple[bytes, int] | None:
     """Up to MAX_READ_BYTES from offset across a run's rotated file then its current one, and
-    the next offset: the reading GET /runs/{id}/log has always given.
+    the next offset.
 
     None when neither file exists. Each file is opened, read and closed here, so no handle
     stays open to block a rotation.

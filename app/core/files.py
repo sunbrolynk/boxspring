@@ -1,23 +1,35 @@
-"""The one rule for files the app writes or removes: a regular file, or nothing at all."""
+"""The one rule for files the app writes or removes: a plain entry of the kind wanted, or
+nothing at all."""
 
 # Standard library
 import errno
+import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 
-def regular_or_absent(path: Path) -> bool:
-    """True for a regular file, False when nothing is there; FileExistsError for anything else.
+def plain_stat(path: Path, is_kind: Callable[[int], bool] = stat.S_ISREG) -> os.stat_result | None:
+    """path's lstat when it is of the kind (a regular file unless told otherwise), None when
+    nothing is there; FileExistsError for anything else, a link, junction or other reparse point
+    included.
 
-    lstat, so a symlink is in the way rather than followed.
+    lstat, so a link is in the way rather than followed.
     """
     try:
-        mode = path.lstat().st_mode
+        found = path.lstat()
     except FileNotFoundError:
-        return False
-    if not stat.S_ISREG(mode):
-        raise FileExistsError(errno.EEXIST, "in the way and not a regular file", str(path))
-    return True
+        return None
+    reparse = getattr(found, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if not is_kind(found.st_mode) or reparse:
+        wanted = "folder" if is_kind is stat.S_ISDIR else "regular file"
+        raise FileExistsError(errno.EEXIST, f"in the way and not a {wanted}", str(path))
+    return found
+
+
+def regular_or_absent(path: Path) -> bool:
+    """True for a regular file, False when nothing is there; FileExistsError for anything else."""
+    return plain_stat(path) is not None
 
 
 def remove_regular(path: Path) -> None:

@@ -14,7 +14,9 @@ from app.core.logging.context import (
     new_id,
 )
 from app.core.logging.format import (
+    LEVELS,
     LINE_PATTERN,
+    LevelName,
     local_time,
     redact,
     set_redacted_values,
@@ -42,6 +44,7 @@ from app.core.logging.operation import (
 )
 
 __all__ = [
+    "LEVELS",
     "LINE_PATTERN",
     "SECURITY_LOG",
     "SECURITY_LOGGER",
@@ -49,6 +52,7 @@ __all__ = [
     "SLOW_DB_WRITE_SECONDS",
     "SLOW_GALLERY_SECONDS",
     "SLOW_HTTP_WRITE_SECONDS",
+    "LevelName",
     "Op",
     "bound",
     "budgeted",

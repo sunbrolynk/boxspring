@@ -5,7 +5,6 @@ link is never followed and a file the app did not write is never touched.
 """
 
 # Standard library
-import errno
 import logging
 import time
 from collections import defaultdict
@@ -35,21 +34,21 @@ from app.services.logs.names import (
 
 log = logging.getLogger(__name__)
 security_log = logging.getLogger(SECURITY_LOGGER + ".logs")
+WINDOWS_SHARING_VIOLATION = 32
 
 
 class LogInUseError(Exception):
     """The log file is being written, or is kept by a rule; the message says which."""
 
 
+class LogAccessError(Exception):
+    """The system refused the app permission to remove a log file."""
+
+
 def _remove(log_dir: Path, name: LogName) -> int | None:
-    """Unlink name and return the bytes it held, None when it is not there; FileExistsError
+    """Unlink name and return the bytes it held, None when it is not there; LogNotFoundError
     when something other than a plain file is in its place."""
-    try:
-        path, found = checked(log_dir, name)
-    except LogNotFoundError:
-        raise FileExistsError(
-            errno.EEXIST, "in the way and not a regular file", str(name.path(log_dir))
-        ) from None
+    path, found = checked(log_dir, name)
     if found is None:
         return None
     with server_log_lock() if name.kind == "server" else nullcontext():
@@ -58,7 +57,8 @@ def _remove(log_dir: Path, name: LogName) -> int | None:
 
 
 def remove_run_log(log_dir: Path, run_id: int) -> None:
-    """Remove both files of a run whose history row is gone."""
+    """Remove both files of a run whose history row is gone; LogNotFoundError when something
+    other than a plain file is in the place of either."""
     for name in run_names(run_id):
         _remove(log_dir, name)
 
@@ -70,9 +70,11 @@ def _security_line(message: str, **fields: object) -> None:
 
 def delete_log(log_dir: Path, path: str, active_runs: Collection[int]) -> None:
     """Delete the log file path; LogInUseError when a handler may be writing it or a rule
-    keeps it, LogNotFoundError when there is no such plain file.
+    keeps it, LogNotFoundError when there is no such plain file, LogAccessError when the system
+    refuses the app permission.
 
-    Every deletion and every refusal is a security.log line.
+    Every deletion and every refusal is a security.log line; a refused permission is logged as
+    a failure instead.
     """
     try:
         name = parse(path)
@@ -81,10 +83,16 @@ def delete_log(log_dir: Path, path: str, active_runs: Collection[int]) -> None:
             raise LogInUseError(reason)
         try:
             freed = _remove(log_dir, name)
-        except FileExistsError:
-            raise LogNotFoundError from None
-        except PermissionError:
-            raise LogInUseError("the file is open in another program; try again later") from None
+        except PermissionError as error:
+            if getattr(error, "winerror", None) == WINDOWS_SHARING_VIOLATION:
+                raise LogInUseError(
+                    "the file is open in another program; try again later"
+                ) from None
+            log_failure(log, "log file not deleted", error, path=name.relpath)
+            raise LogAccessError(
+                "permission to delete the file was refused; check who owns the log folder "
+                "and its permissions"
+            ) from None
         if freed is None:
             raise LogNotFoundError
     except (LogInUseError, LogNotFoundError) as error:
@@ -164,7 +172,7 @@ def apply_retention(
         for file in doomed:
             try:
                 removed = _remove(log_dir, file.name)
-            except OSError as error:
+            except (OSError, LogNotFoundError) as error:
                 failed += 1
                 log_failure(
                     log,

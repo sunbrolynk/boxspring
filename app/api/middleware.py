@@ -128,7 +128,7 @@ class Guard:
                 await self.app(scope, receive_capped, send_guarded)
         finally:
             # The path only: a query string could carry something private.
-            if self.access_log and not _quiet(scope):
+            if self.access_log and not (200 <= status < 300 and _quiet(scope)):
                 log.info(
                     "request method=%s path=%s status=%d ms=%d",
                     scope["method"],
@@ -233,7 +233,8 @@ def _ignored_peer(
 
 def _quiet(scope: Scope) -> bool:
     """True for a live log view's poll, which would otherwise fill the log it shows with its own
-    lines."""
+    lines. Only an answered poll stays out of the log: a refused one is logged like any request.
+    """
     query = parse_qs(scope["query_string"].decode("latin-1"))
     return scope["method"] == "GET" and scope["path"] == LOG_FILE_PATH and "after" in query
 

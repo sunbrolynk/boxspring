@@ -23,6 +23,7 @@ from app.core.logging import log_failure, operation
 from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
 from app.db.session import write
 from app.services.library.paths import split_folder
+from app.services.logs.names import LogNotFoundError
 from app.services.logs.retention import remove_run_log
 from app.services.nhentai.validation import is_gallery_id
 from app.services.runs.spec import RunKind, RunSpec, snapshot
@@ -378,7 +379,7 @@ def prune(engine: Engine, keep_days: int, keep_runs: int, log_dir: Path) -> list
     for run_id in ids:
         try:
             remove_run_log(log_dir, run_id)
-        except OSError as error:
+        except (OSError, LogNotFoundError) as error:
             log_failure(log, "run log not removed", error, level=logging.WARNING, run_id=run_id)
     log.info("run history pruned runs=%d", len(ids))
     return ids

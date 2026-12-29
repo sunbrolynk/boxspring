@@ -5,12 +5,13 @@ import logging
 import re
 from collections.abc import Iterable
 from datetime import datetime, tzinfo
+from typing import Literal, get_args
 
 FORMAT = "[%(asctime)s] %(levelname)-7s %(name)s%(context)s: %(message)s"
+LevelName = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+LEVELS: tuple[LevelName, ...] = get_args(LevelName)
 # A line starts with this; a physical line that does not continues the one before it.
-LINE_PATTERN = re.compile(
-    r"^\[([^\]]+)\] (DEBUG|INFO|WARNING|ERROR|CRITICAL) +(\S+)((?: \w+=\S+)*): "
-)
+LINE_PATTERN = re.compile(rf"^\[([^\]]+)\] ({'|'.join(LEVELS)}) +(\S+)((?: \w+=\S+)*): ")
 REDACTED = "***"
 MIN_REDACTED_LENGTH = 8
 

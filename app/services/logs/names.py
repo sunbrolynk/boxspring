@@ -6,17 +6,19 @@ else in the folder (the Rust version's dated logs, a user's own files) is never 
 """
 
 # Standard library
+import errno
 import logging
 import os
 import re
 import stat
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal
 
 # Internal
-from app.core.logging import SECURITY_LOG, SERVER_LOG, budgeted
+from app.core.files import plain_stat
+from app.core.logging import SECURITY_LOG, SERVER_LOG, budgeted, log_failure
 
 log = logging.getLogger(__name__)
 
@@ -97,46 +99,50 @@ def run_names(run_id: int) -> list[LogName]:
     return [LogName("run", run_id, ".1"), LogName("run", run_id)]
 
 
-def _is_plain(found: os.stat_result, is_kind: Callable[[int], bool]) -> bool:
-    """True when an lstat result is of the kind and no link, junction or other reparse point."""
-    reparse = getattr(found, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    return is_kind(found.st_mode) and not reparse
-
-
-def _plain(path: Path, is_kind: Callable[[int], bool]) -> os.stat_result | None:
-    """lstat path: None when absent, LogNotFoundError when it is not plain and of the kind."""
-    try:
-        found = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not _is_plain(found, is_kind):
-        raise LogNotFoundError
-    return found
+def _refused(path: Path) -> None:
+    budgeted(
+        log,
+        "refused log file",
+        "log file left alone: a link or not a plain file or folder path=%s",
+        path,
+    )
 
 
 def checked(log_dir: Path, name: LogName) -> tuple[Path, os.stat_result | None]:
-    """name's path and its lstat, None when absent; LogNotFoundError when the runs folder or
-    the file is anything but a plain folder and a plain file."""
+    """name's path and its lstat, None when absent; LogNotFoundError, with a warning, when the
+    runs folder or the file is anything but a plain folder and a plain file."""
     path = name.path(log_dir)
-    if name.kind == "run" and _plain(path.parent, stat.S_ISDIR) is None:
-        return path, None
-    return path, _plain(path, stat.S_ISREG)
+    try:
+        if name.kind == "run" and plain_stat(path.parent, stat.S_ISDIR) is None:
+            return path, None
+        return path, plain_stat(path)
+    except FileExistsError as error:
+        _refused(Path(error.filename))
+        raise LogNotFoundError from None
 
 
 def open_log(log_dir: Path, name: LogName) -> BinaryIO:
     """name opened for reading; LogNotFoundError when it is absent, not a plain file, or was
-    swapped for another file between the check and the open."""
+    swapped for another file between the check and the open. Any other failure to open is
+    logged and raised as it is."""
     path, before = checked(log_dir, name)
     if before is None:
         raise LogNotFoundError
     try:
         descriptor = os.open(path, _OPEN_FLAGS)
-    except OSError:
+    except FileNotFoundError:
         raise LogNotFoundError from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            _refused(path)
+            raise LogNotFoundError from None
+        log_failure(log, "log file not opened", error, path=name.relpath)
+        raise
     handle = os.fdopen(descriptor, "rb")
     try:
         opened = os.fstat(handle.fileno())
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            _refused(path)
             raise LogNotFoundError
     except BaseException:
         handle.close()
@@ -157,10 +163,14 @@ def _files_in(folder: Path, prefix: str) -> list[LogFile]:
         for entry in entries:
             try:
                 name = parse(prefix + entry.name)
-                info = entry.stat(follow_symlinks=False)
-            except (LogNotFoundError, FileNotFoundError):
+            except LogNotFoundError:
                 continue
-            if _is_plain(info, stat.S_ISREG):
+            try:
+                info = plain_stat(Path(entry.path))
+            except FileExistsError:
+                _refused(Path(entry.path))
+                continue
+            if info is not None:
                 found.append(LogFile(name, info.st_size, info.st_mtime))
     return found
 
@@ -168,21 +178,16 @@ def _files_in(folder: Path, prefix: str) -> list[LogFile]:
 def list_files(log_dir: Path) -> list[LogFile]:
     """Every allowlisted plain file in log_dir and its runs folder, newest first.
 
-    A runs folder that is a link or not a folder is left out with everything in it, and a
-    warning says so.
+    An allowlisted name that is a link or not a plain file is left out, and so is a runs folder
+    that is a link or not a folder, with everything in it; a warning says so.
     """
     files: list[LogFile] = []
     if log_dir.is_dir():
         files += _files_in(log_dir, "")
         try:
-            runs = _plain(log_dir / RUNS_FOLDER, stat.S_ISDIR)
-        except LogNotFoundError:
-            budgeted(
-                log,
-                "refused runs folder",
-                "run logs left out: the runs folder is a link or not a folder path=%s",
-                log_dir / RUNS_FOLDER,
-            )
+            runs = plain_stat(log_dir / RUNS_FOLDER, stat.S_ISDIR)
+        except FileExistsError:
+            _refused(log_dir / RUNS_FOLDER)
             runs = None
         if runs is not None:
             files += _files_in(log_dir / RUNS_FOLDER, f"{RUNS_FOLDER}/")

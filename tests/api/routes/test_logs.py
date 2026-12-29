@@ -10,7 +10,15 @@ from app.core.logging import local_time
 from app.services.auth.scopes import Scope
 from tests.api.routes.test_tokens import bearer
 from tests.conftest import FakeClock
-from tests.support import Server, cookie, log_in, restored_logging, serve, session_of
+from tests.support import (
+    Server,
+    cheap_owner_hash,
+    cookie,
+    log_in,
+    restored_logging,
+    serve,
+    session_of,
+)
 
 SERVER_LINES = b"[2026-12-29T10:00:00+00:00] INFO    app.x: one\n" + (
     b"[2026-12-29T10:00:01+00:00] WARNING app.x: two\n"
@@ -224,3 +232,51 @@ def test_every_log_read_is_an_access_line_but_a_live_poll_is_not(
         "request method=GET path=/api/logs/download",
         "request method=GET path=/api/logs",
     ]
+
+
+def test_a_poll_that_is_refused_or_not_a_get_is_still_an_access_line(
+    tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture, cheap_scrypt: None
+) -> None:
+    caplog.set_level(logging.INFO)
+    with restored_logging(), serve(tmp_path, clock, access_log=True) as running:
+        make(running, "server.log", SERVER_LINES)
+        make(running, "server.log.1")
+        poll = {"path": "server.log", "after": "1:1"}
+        running.http.get("/api/logs/file", params=poll, headers={"Authorization": "Bearer x"})
+        running.http.get("/api/logs/file", params={**poll, "path": "../../etc/passwd"})
+        running.http.get("/api/logs/file", params={**poll, "after": "x"})
+        running.http.delete("/api/logs/file", params={"path": "server.log.1", "after": "1:1"})
+        running.sql("UPDATE app_user SET password_hash = ?", cheap_owner_hash())
+        del running.http.headers["Authorization"]
+        session = cookie(session_of(log_in(running.http)))
+        running.http.delete(
+            "/api/logs/file", params={"path": "server.log.1", "after": "1:1"}, headers=session
+        )
+    lines = [line.split(" ms=")[0] for line in access_lines(caplog)]
+    assert lines[:4] == [
+        "request method=GET path=/api/logs/file status=401",
+        "request method=GET path=/api/logs/file status=404",
+        "request method=GET path=/api/logs/file status=422",
+        "request method=DELETE path=/api/logs/file status=403",
+    ]
+    assert lines[-1] == "request method=DELETE path=/api/logs/file status=204"
+
+
+def test_a_delete_the_system_refuses_is_a_500_that_ends_failed(
+    browser: Server, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make(browser, "server.log.1")
+    session = cookie(session_of(log_in(browser.http)))
+
+    def denied(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    caplog.clear()
+    response = browser.http.delete(
+        "/api/logs/file", params={"path": "server.log.1"}, headers=session
+    )
+    assert response.status_code == 500
+    assert "permission to delete the file was refused" in response.json()["detail"]
+    [end] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("delete_log end")]
+    assert "outcome=failed" in end
