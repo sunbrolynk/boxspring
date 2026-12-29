@@ -17,8 +17,8 @@ from sqlalchemy import Engine
 
 # Internal
 from app.core.files import remove_regular
-from app.core.logging import log_failure
-from app.services.auth import accounts, credentials
+from app.core.logging import budgeted, log_failure
+from app.services.auth import accounts, credentials, second_factor
 from app.services.auth.errors import AccountExistsError, SetupClosedError, SetupCodeError
 from app.services.auth.throttle import Throttle
 
@@ -77,7 +77,12 @@ def claim(
     typed = code.strip().upper().replace("-", "").replace(" ", "")
     if not hmac.compare_digest(_digest(typed), digest):
         throttle.failed(client.ip)
-        log.warning("setup claim refused reason=wrong_code ip=%s", client.ip)
+        budgeted(
+            log,
+            second_factor.REFUSED_SIGN_IN,
+            "setup claim refused reason=wrong_code ip=%s",
+            client.ip,
+        )
         raise SetupCodeError("wrong setup code")
     username, password_hash = accounts.new_account(username, password)
     try:

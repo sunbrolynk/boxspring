@@ -318,7 +318,13 @@ def _checked_password(
         or passwords.check_password(current, factor.password_hash) != Check.MATCH
     ):
         throttle.failed(client.ip, username_key(caller.username))
-        log.warning("password confirmation refused user_id=%d ip=%s", caller.user_id, client.ip)
+        budgeted(
+            log,
+            second_factor.REFUSED_SIGN_IN,
+            "password confirmation refused user_id=%d ip=%s",
+            caller.user_id,
+            client.ip,
+        )
         raise CurrentPasswordError
     return factor
 

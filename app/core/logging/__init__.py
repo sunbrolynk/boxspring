@@ -86,9 +86,8 @@ def log_failure(
     """Log `{event} {key}={value} ... error_type={class} error={error}{suffix}`.
 
     Values go in as logging arguments, never into the format string, quoted as fields_text
-    quotes them. error_type replaces
-    the class name when the error wraps a more telling cause. exc_info adds the traceback
-    of the exception being handled.
+    quotes them. error_type replaces the class name when the error wraps a more telling cause.
+    exc_info adds the traceback of the exception being handled.
     """
     names, values = fields_text(fields)
     logger.log(

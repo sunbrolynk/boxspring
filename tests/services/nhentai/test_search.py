@@ -133,13 +133,38 @@ def test_empty_result_warns_with_the_uploaded_hint_and_a_full_one_does_not(
         assert search_ids(client, ["uploaded:<1d"]) == SearchResult([], truncated=False)
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert [r.getMessage() for r in warnings] == [
-        "search found nothing query='uploaded:<1d'; check the terms "
-        "(uploaded:<Nd finds nothing, uploaded:<24h works)"
+        "search found nothing; check the terms "
+        "(uploaded:<Nd finds nothing, uploaded:<24h works) query=uploaded:<1d"
     ]
     caplog.clear()
     with make_client(Pages(1, {1: [1]})) as client:
         search_ids(client, ["a"])
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    ("pages", "lines"),
+    [
+        (Pages(50, {n: [n] for n in range(1, 51)}), ("search start", "search has", "search done")),
+        (Pages(1, {}), ("search start", "search found nothing", "search done")),
+    ],
+    ids=["cut off", "empty"],
+)
+def test_every_search_line_quotes_the_query_the_same_way(
+    make_client: ClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pages: Pages,
+    lines: tuple[str, ...],
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.services.nhentai.search")
+    monkeypatch.setattr("app.services.nhentai.search.MAX_SEARCH_PAGES", 2)
+    with make_client(pages) as client:
+        search_ids(client, ["tag:a", "b"])
+    quoted = [r.getMessage() for r in caplog.records if "query=" in r.getMessage()]
+    assert [m for m in quoted if m.startswith(lines)] == quoted
+    assert len(quoted) == len(lines)
+    assert all('query="tag:a b"' in m for m in quoted)
 
 
 def test_a_failing_page_aborts_the_whole_search(

@@ -7,7 +7,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from logging.handlers import BaseRotatingHandler, RotatingFileHandler
 from pathlib import Path
 
@@ -43,7 +43,9 @@ def set_rotation(max_bytes: int, backups: int) -> None:
 def _day_of(timestamp: float) -> tuple[str, float]:
     """The date at timestamp in the log zone and when the next day starts there."""
     now = local_time(timestamp)
-    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Through the zone itself, not now's offset: that changes on a DST day, and a midnight the
+    # change skips resolves to the first instant of the next day.
+    midnight = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), log_zone())
     return now.date().isoformat(), midnight.timestamp()
 
 

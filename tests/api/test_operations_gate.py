@@ -297,6 +297,39 @@ def test_the_request_id_is_gone_once_the_request_is_answered() -> None:
     assert len(inside) == 1 and re.fullmatch(r"[0-9a-f]{8}", inside[0] or "")
 
 
+async def silent(_scope: ASGIScope, _receive: Receive, _send: Send) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    ("app", "ending"),
+    [
+        (silent, ' outcome=failed status=0 reason="no response started"'),
+        (no_content, " outcome=success status=204"),
+    ],
+)
+def test_a_write_answered_with_no_response_at_all_ends_failed(
+    seen: Lines,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    app: Any,
+    ending: str,
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.operation")
+    monkeypatch.setattr(middleware, "_write_route", lambda _scope: "create_run")
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message: Message) -> None:
+        return None
+
+    scope = {"type": "http", "method": "POST", "path": "/api/runs", "headers": []}
+    asyncio.run(middleware.WriteOperation(app)(scope, receive, send))
+    [end] = seen.operations()
+    assert re.sub(r" duration_ms=\d+", "", end.message) == "create_run end" + ending
+
+
 class Clock:
     def __init__(self) -> None:
         self.now = 0.0

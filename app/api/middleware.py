@@ -333,8 +333,8 @@ class AuthGate:
 
 class WriteOperation:
     """One operation, named by its route, around every write a route answers: 4xx ends it
-    refused, 5xx or an exception failed. A write without a credential logs only its end line,
-    and its refusals have a warning budget of their own.
+    refused, 5xx, an exception or no response at all failed. A write without a credential logs
+    only its end line, and its refusals have a warning budget of their own.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -362,7 +362,9 @@ class WriteOperation:
         ) as op:
             await self.app(scope, receive, send_status)
             op.set(status=status)
-            if status >= 500:
+            if status == 0:
+                op.failed("no response started")
+            elif status >= 500:
                 op.failed(f"status {status}")
             elif status >= 400:
                 op.refused(f"status {status}")

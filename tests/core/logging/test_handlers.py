@@ -2,7 +2,9 @@
 import importlib
 import logging
 import os
-from datetime import datetime
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +77,41 @@ def test_security_log_rolls_at_midnight_in_the_log_zone_into_the_day_it_holds(
     assert held == ["late on the 15th"]
     assert [line.split(": ", 1)[1] for line in lines(path)] == ["early on the 16th"]
     assert lines(path)[0].startswith("[2026-01-16T00:00:01-05:00] ")
+
+
+@pytest.fixture
+def system_zone() -> Iterator[None]:
+    """TZ, and the system zone it sets, put back after the test."""
+    before = os.environ.get("TZ")
+    try:
+        yield
+    finally:
+        if before is None:
+            del os.environ["TZ"]
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
+
+
+# Santiago ends DST at 24:00 on 2026-04-04 and starts it by skipping 00:00 on 2026-09-06;
+# Havana repeats 00:00 to 01:00 on 2026-11-01. Each next day starts at 04:00 UTC.
+@pytest.mark.parametrize("stored", [True, False], ids=["stored zone", "system zone"])
+@pytest.mark.parametrize(
+    ("zone", "noon", "next_day"),
+    [
+        ("America/Santiago", "2026-04-04T12:00:00-03:00", datetime(2026, 4, 5, 4, tzinfo=UTC)),
+        ("America/Santiago", "2026-09-05T12:00:00-04:00", datetime(2026, 9, 6, 4, tzinfo=UTC)),
+        ("America/Havana", "2026-10-31T12:00:00-04:00", datetime(2026, 11, 1, 4, tzinfo=UTC)),
+    ],
+)
+def test_the_day_ends_at_the_first_instant_of_the_next_local_date_across_a_midnight_dst_change(
+    system_zone: None, stored: bool, zone: str, noon: str, next_day: datetime
+) -> None:
+    os.environ["TZ"] = zone
+    time.tzset()
+    set_zone(ZoneInfo(zone) if stored else None)
+    timestamp = datetime.fromisoformat(noon).timestamp()
+    assert handlers._day_of(timestamp) == (noon[:10], next_day.timestamp())
 
 
 def test_a_file_left_by_an_earlier_start_rolls_under_the_day_it_was_last_written(

@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 # Internal
 from app.core.cancel import RunCancelledError, raise_if_stopped
-from app.core.logging import log_failure
+from app.core.logging import fields_text, log_failure
 from app.core.validation import is_int_in
 from app.services.nhentai.client import ApiResponseError, Endpoint, NhentaiClient, NhentaiError
 from app.services.nhentai.validation import MAX_ID, is_gallery_id
@@ -54,7 +54,8 @@ def search_ids(
     raised before the next page request.
     """
     query = " ".join(terms)
-    log.info("search start query=%r", query)
+    names, values = fields_text({"query": query})
+    log.info("search start" + names, *values)
     try:
         found, pages, truncated = _collect(client, query, stop)
     except NhentaiError as error:
@@ -65,12 +66,16 @@ def search_ids(
         raise
     if not found:
         log.warning(
-            "search found nothing query=%r; check the terms "
-            "(uploaded:<Nd finds nothing, uploaded:<24h works)",
-            query,
+            "search found nothing; check the terms "
+            "(uploaded:<Nd finds nothing, uploaded:<24h works)" + names,
+            *values,
         )
     log.info(
-        "search done query=%r ids=%d pages=%d truncated=%s", query, len(found), pages, truncated
+        "search done" + names + " ids=%d pages=%d truncated=%s",
+        *values,
+        len(found),
+        pages,
+        truncated,
     )
     return SearchResult(sorted(found), truncated)
 
@@ -84,11 +89,12 @@ def _collect(
     num_pages, ids = _page(client, query, 1)
     truncated = num_pages > MAX_SEARCH_PAGES
     if truncated:
+        names, values = fields_text({"query": query})
         log.warning(
-            "search has %d pages, reading only the first %d query=%r",
+            "search has %d pages, reading only the first %d" + names,
             num_pages,
             MAX_SEARCH_PAGES,
-            query,
+            *values,
         )
         num_pages = MAX_SEARCH_PAGES
     page = 1

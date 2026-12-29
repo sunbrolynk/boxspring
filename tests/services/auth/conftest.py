@@ -1,4 +1,5 @@
 # Standard library
+import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
@@ -11,6 +12,7 @@ import pytest
 from sqlalchemy import Engine, update
 
 # Internal
+from app.core.logging import budgeted
 from app.db.adopt import prepare_database
 from app.db.app_models import AppUser
 from app.db.session import write
@@ -24,6 +26,12 @@ def sql(engine: Engine, statement: str, *args: object) -> list[tuple[Any, ...]]:
     assert database is not None
     with closing(sqlite3.connect(database)) as connection, connection:
         return connection.execute(statement, args).fetchall()
+
+
+def spend_sign_in_budget(lines: int) -> None:
+    """Spend lines of the refused sign-in warning budget, as a flood of guesses would."""
+    for _ in range(lines):
+        budgeted(logging.getLogger("app.auth"), second_factor.REFUSED_SIGN_IN, "spent")
 
 
 START = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
