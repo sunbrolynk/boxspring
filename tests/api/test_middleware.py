@@ -411,12 +411,14 @@ def test_with_any_host_allowed_nothing_is_refused_or_logged(
 def test_a_refused_host_is_shown_escaped_and_cut(caplog: pytest.LogCaptureFixture) -> None:
     check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1"])
     long_name = b"a" * (middleware.SHOWN_HOST_CHARS + 50)
-    for host in (b"evil\x1b[2J\n.example \xe9", long_name):
+    exact_name = b"b" * middleware.SHOWN_HOST_CHARS
+    for host in (b"evil\x1b[2J\n.example \xe9", long_name, exact_name):
         assert through_host_check(check, host) == 400
     shown = [line.removeprefix(REFUSED).split(": add")[0] for line in refused_lines(caplog)]
     assert shown == [
         "evil\\x1b[2J\\x0a.example\\x20\\xe9",
         "a" * middleware.SHOWN_HOST_CHARS + "...",
+        "b" * middleware.SHOWN_HOST_CHARS,
     ]
 
 

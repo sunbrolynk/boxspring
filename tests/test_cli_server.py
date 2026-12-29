@@ -220,7 +220,7 @@ def free_port(host: str) -> int:
 PLAIN_HTTP = "serves plain HTTP beyond this computer: passwords and cookies can be read"
 BYPASS = "serves plain HTTP beyond this computer: clients on the network can bypass the proxy"
 ANY_HOST = "any host name is accepted"
-PROXY_REFUSED = "requests through the proxy are refused until ALLOWED_HOSTS names the host"
+PROXY_REFUSED = "but a loopback one are refused until ALLOWED_HOSTS names the host"
 
 
 @pytest.fixture

@@ -141,8 +141,8 @@ class Guard:
 class HostCheck(TrustedHostMiddleware):
     """Starlette's Host check, with a warning naming each refused Host.
 
-    Once per distinct name and MAX_REFUSED_NAMES names per process, so a flood of made-up
-    names cannot fill the log.
+    Each name is logged once, up to MAX_REFUSED_NAMES, so a flood of made-up names cannot
+    fill the log.
     """
 
     def __init__(self, app: ASGIApp, allowed_hosts: list[str]) -> None:

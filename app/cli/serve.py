@@ -1,7 +1,7 @@
 """serve: the web API on HOST:PORT until it is stopped.
 
 A HOST beyond this computer serves plain HTTP, which every start warns about, as it does while
-any Host name is accepted or a proxy's requests would all be refused.
+any Host name is accepted or a proxy forwards names that ALLOWED_HOSTS does not list.
 """
 
 # Standard library
@@ -53,7 +53,6 @@ def _bind(loaded: Settings) -> socket.socket:
 
 
 def _log_exposure(loaded: Settings, hosts: list[str]) -> None:
-    """Warn about what this HOST and these settings expose, then name them."""
     if not is_loopback(loaded.host):
         log.warning(
             "HOST=%s serves plain HTTP beyond this computer: %s",
@@ -68,8 +67,8 @@ def _log_exposure(loaded: Settings, hosts: list[str]) -> None:
         log.warning("any host name is accepted; set ALLOWED_HOSTS to the names you use")
     elif loaded.trusted_proxies and not loaded.allowed_hosts:
         log.warning(
-            "requests through the proxy are refused until ALLOWED_HOSTS names the host the "
-            "proxy forwards"
+            "requests through the proxy for any name but a loopback one are refused until "
+            "ALLOWED_HOSTS names the host the proxy forwards"
         )
     log.info(
         "server hosts bind=%s:%d allowed=%s trusted_proxies=%s",
