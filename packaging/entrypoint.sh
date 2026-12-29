@@ -3,7 +3,7 @@ set -eu
 
 fail() {
     echo "entrypoint: $1" >&2
-    exit 1
+    exit 2
 }
 
 umask_value="${UMASK:-022}"
