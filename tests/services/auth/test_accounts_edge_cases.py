@@ -159,7 +159,8 @@ def test_a_failed_rehash_is_logged_and_never_fails_the_sign_in(
     assert credentials.resolve(engine, secret, "session") is not None
     assert sql(engine, "SELECT password_hash FROM app_user") == [(cheap_owner_hash(),)]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert warnings == [f"password rehash skipped user_id=1 error={error}"]
+    [warning] = warnings
+    assert warning.startswith(f"password rehash skipped user_id=1 error_type={error} error=")
     assert "login ok user_id=1" in caplog.text
     assert OWNER_PASSWORD not in caplog.text and cheap_owner_hash() not in caplog.text
 
@@ -195,9 +196,11 @@ def test_a_recovery_sign_in_logs_the_codes_left_or_unknown_when_they_cannot_be_c
             (logging.INFO, "recovery code used user_id=1 left=9")
         ]
     else:
-        assert [(r.levelno, r.getMessage()) for r in used] == [
-            (logging.WARNING, "recovery code used user_id=1 left=unknown error=OperationalError")
-        ]
+        [(level, message)] = [(r.levelno, r.getMessage()) for r in used]
+        assert level == logging.WARNING
+        assert message.startswith(
+            "recovery code used user_id=1 left=unknown error_type=OperationalError error="
+        )
 
 
 class Counted(Throttle):

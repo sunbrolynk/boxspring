@@ -17,7 +17,7 @@ from sqlalchemy import Connection, Engine, exists, insert, literal, select, upda
 from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
-from app.core.logging import budgeted
+from app.core.logging import budgeted, log_failure
 from app.db.app_models import AppUser
 from app.db.session import write
 from app.services.auth import credentials, passwords, second_factor
@@ -182,7 +182,7 @@ def _rehashed(engine: Engine, user_id: int, password: str, stored: str) -> None:
                 .values(password_hash=fresh)
             )
     except (BusyError, SQLAlchemyError) as error:
-        log.warning("password rehash skipped user_id=%d error=%s", user_id, type(error).__name__)
+        log_failure(log, "password rehash skipped", error, level=logging.WARNING, user_id=user_id)
         return
     if result.rowcount == 1:
         log.info("password rehashed with stronger parameters user_id=%d", user_id)
@@ -265,10 +265,13 @@ def _proof_used(engine: Engine, factor: second_factor.Factor, proof: second_fact
     try:
         left = second_factor.recovery_codes_left(engine, factor.user_id)
     except SQLAlchemyError as error:
-        log.warning(
-            "recovery code used user_id=%d left=unknown error=%s",
-            factor.user_id,
-            type(error).__name__,
+        log_failure(
+            log,
+            "recovery code used",
+            error,
+            level=logging.WARNING,
+            user_id=factor.user_id,
+            left="unknown",
         )
         return
     log.info("recovery code used user_id=%d left=%d", factor.user_id, left)
