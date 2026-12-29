@@ -25,7 +25,7 @@ for id in "$puid" "$pgid"; do
     # setpriv leaves an id it cannot represent unchanged, which would keep root. The length
     # check comes first so the comparison never sees a number the shell cannot hold.
     case "$id" in
-        '' | *[!0-9]* | 0*) fail "$bad" ;;
+        *[!0-9]* | 0*) fail "$bad" ;;
     esac
     if [ "${#id}" -gt 10 ] || [ "$id" -gt 2147483646 ]; then
         fail "$bad"
