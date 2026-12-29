@@ -1,4 +1,4 @@
-# Only what the image needs enters the build context; everything else stays out.
+# An allowlist, so a library, database or key lying in the checkout never reaches the build.
 *
 !requirements.txt
 !app/

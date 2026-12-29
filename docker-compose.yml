@@ -8,13 +8,21 @@ services:
         mem_limit: "1G"
         # A run gets 30 seconds to stop after the server's own shutdown.
         stop_grace_period: "45s"
+        security_opt:
+            - "no-new-privileges:true"
+        # The entrypoint only needs to switch to PUID:PGID.
+        cap_drop:
+            - "ALL"
+        cap_add:
+            - "SETUID"
+            - "SETGID"
         ports:
             - "8000:8000"
         environment:
             PUID: "1000"
             PGID: "1000"
             UMASK: "022"
-            # Without it the server answers to any Host name, so a web page can point its own name at it.
+            # Without it, and without TRUSTED_PROXIES, the server answers to any Host name.
             # ALLOWED_HOSTS: "boxspring.lan, 192.168.1.20"
             # Only behind a reverse proxy: its address, so each client is seen and cookies are marked Secure.
             # TRUSTED_PROXIES: "172.18.0.2"
