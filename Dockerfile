@@ -24,6 +24,10 @@ COPY --from=build /opt/venv /opt/venv
 COPY migrations/ migrations/
 COPY app/ app/
 COPY --chmod=0755 packaging/entrypoint.sh /usr/local/bin/entrypoint.sh
+# A volume Docker makes itself (docker run with no mounts) copies this owner, so the default
+# PUID:PGID can write to it without a chown on the host.
+RUN mkdir /app/config /app/db /app/hentai /app/log \
+    && chown 1000:1000 /app/config /app/db /app/hentai /app/log
 VOLUME ["/app/config", "/app/db", "/app/hentai", "/app/log"]
 EXPOSE 8000
 # uvicorn re-raises SIGTERM after its shutdown, which kills the process before its stop line
