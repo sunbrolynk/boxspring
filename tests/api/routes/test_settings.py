@@ -15,7 +15,7 @@ SENTINEL = "sentinel-key-6f1d2c9a"
 
 
 def test_get_shows_every_stored_setting_and_only_whether_a_key_is_set(server: Server) -> None:
-    body = server.http.get("/api/v1/settings").json()
+    body = server.http.get("/api/settings").json()
     values = body["values"]
     assert values["DOWNLOAD_WORKERS"] == 5
     assert values["LIBRARY_PATH"] == str(server.root / "library")
@@ -25,17 +25,13 @@ def test_get_shows_every_stored_setting_and_only_whether_a_key_is_set(server: Se
 
 
 def test_patch_stores_every_change_or_none(server: Server) -> None:
-    refused = server.http.patch(
-        "/api/v1/settings", json={"DOWNLOAD_WORKERS": 2, "LIBRARY_SPLIT": -1}
-    )
+    refused = server.http.patch("/api/settings", json={"DOWNLOAD_WORKERS": 2, "LIBRARY_SPLIT": -1})
     assert refused.status_code == 422
     assert refused.json() == {"detail": "LIBRARY_SPLIT must be a whole number of 0 or more"}
-    assert server.http.get("/api/v1/settings").json()["values"]["DOWNLOAD_WORKERS"] == 5
+    assert server.http.get("/api/settings").json()["values"]["DOWNLOAD_WORKERS"] == 5
     stored = "SELECT value FROM app_setting WHERE key = 'DOWNLOAD_WORKERS'"
     assert server.sql(stored) == [("5",)]
-    accepted = server.http.patch(
-        "/api/v1/settings", json={"DOWNLOAD_WORKERS": 2, "LIBRARY_SPLIT": 1}
-    )
+    accepted = server.http.patch("/api/settings", json={"DOWNLOAD_WORKERS": 2, "LIBRARY_SPLIT": 1})
     assert accepted.status_code == 200
     assert accepted.json()["values"]["DOWNLOAD_WORKERS"] == 2
     assert server.sql(stored) == [("2",)]
@@ -47,7 +43,7 @@ def test_patch_stores_every_change_or_none(server: Server) -> None:
 def test_patch_refuses_bootstrap_keys_the_api_key_and_unknown_names(
     server: Server, key: str
 ) -> None:
-    response = server.http.patch("/api/v1/settings", json={key: "x"})
+    response = server.http.patch("/api/settings", json={key: "x"})
     assert response.status_code == 422
     assert response.json() == {"detail": f"{key} cannot be changed here"}
 
@@ -56,13 +52,13 @@ def test_patch_of_a_key_set_in_the_environment_is_a_409_naming_it(
     tmp_path: Path, clock: FakeClock
 ) -> None:
     with restored_logging(), serve(tmp_path, clock, env={"DOWNLOAD_WORKERS": "9"}) as running:
-        body = running.http.get("/api/v1/settings").json()
+        body = running.http.get("/api/settings").json()
         assert body["values"]["DOWNLOAD_WORKERS"] == 9
         assert body["sources"]["DOWNLOAD_WORKERS"] == "env"
-        response = running.http.patch("/api/v1/settings", json={"DOWNLOAD_WORKERS": 2})
+        response = running.http.patch("/api/settings", json={"DOWNLOAD_WORKERS": 2})
         assert response.status_code == 409
         assert "DOWNLOAD_WORKERS is set in the environment" in response.json()["detail"]
-        ok = running.http.patch("/api/v1/settings", json={"LIBRARY_SPLIT": 10})
+        ok = running.http.patch("/api/settings", json={"LIBRARY_SPLIT": 10})
         assert ok.status_code == 200
 
 
@@ -82,7 +78,7 @@ def test_a_library_path_at_a_root_relative_or_near_the_db_or_logs_is_refused(
 ) -> None:
     value = where.format(root=server.root)
     for key in ("LIBRARY_PATH", "DONTDOWNLOADME_FILEPATH"):
-        response = server.http.patch("/api/v1/settings", json={key: value})
+        response = server.http.patch("/api/settings", json={key: value})
         assert response.status_code == 422
         assert message in response.json()["detail"] and key in response.json()["detail"]
     assert server.runtime.settings.current.library_path == server.root / "library"
@@ -90,13 +86,13 @@ def test_a_library_path_at_a_root_relative_or_near_the_db_or_logs_is_refused(
 
 def test_a_library_path_beside_the_db_and_logs_is_accepted(server: Server) -> None:
     target = server.root / "other-library"
-    response = server.http.patch("/api/v1/settings", json={"LIBRARY_PATH": str(target)})
+    response = server.http.patch("/api/settings", json={"LIBRARY_PATH": str(target)})
     assert response.status_code == 200
     assert response.json()["values"]["LIBRARY_PATH"] == str(target)
 
 
 def key_state(server: Server) -> dict[str, object]:
-    found: dict[str, object] = server.http.get("/api/v1/settings/nhentai-api-key").json()
+    found: dict[str, object] = server.http.get("/api/settings/nhentai-api-key").json()
     return found
 
 
@@ -106,7 +102,7 @@ def test_put_key_rebuilds_the_client_and_checks_it_with_get_user(server: Server)
         "source": "stored",
         "key_state": "none",
     }
-    response = server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
+    response = server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
     assert response.status_code == 200
     assert response.json() == {
         "nhentai_api_key_set": True,
@@ -122,7 +118,7 @@ def test_put_key_rebuilds_the_client_and_checks_it_with_get_user(server: Server)
 
 def test_a_key_nhentai_refuses_is_stored_but_shown_rejected(server: Server) -> None:
     server.api.user = lambda: json_response({"detail": "Invalid API key"}, 401)
-    response = server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
+    response = server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
     assert response.json()["key_state"] == "rejected"
     assert server.runtime.pacer.key_state is KeyState.REJECTED
 
@@ -131,14 +127,14 @@ def test_a_key_check_that_cannot_get_a_slot_in_time_answers_unverified_at_once(
     server: Server,
 ) -> None:
     server.runtime.pacer.cool_down(120)
-    response = server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
+    response = server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
     assert response.json()["key_state"] == "unverified"
     assert server.api.requests == [] and server.clock.sleeps == []
 
 
 def test_delete_key_clears_it_and_the_state(server: Server) -> None:
-    server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
-    response = server.http.delete("/api/v1/settings/nhentai-api-key")
+    server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
+    response = server.http.delete("/api/settings/nhentai-api-key")
     assert response.json() == {
         "nhentai_api_key_set": False,
         "source": "stored",
@@ -153,7 +149,7 @@ def test_delete_key_clears_it_and_the_state(server: Server) -> None:
     [{"key": f"{SENTINEL} with space"}, {"key": [SENTINEL]}, {"key": SENTINEL, "extra": 1}, {}],
 )
 def test_a_bad_key_body_is_a_422_and_changes_nothing(server: Server, body: object) -> None:
-    response = server.http.put("/api/v1/settings/nhentai-api-key", json=body)
+    response = server.http.put("/api/settings/nhentai-api-key", json=body)
     assert response.status_code == 422
     assert SENTINEL not in response.text
     assert key_state(server)["nhentai_api_key_set"] is False
@@ -167,7 +163,7 @@ def test_an_env_key_shows_its_source_and_cannot_be_changed(
     with restored_logging(), serve(tmp_path, clock, env=env) as running:
         assert key_state(running)["source"] == "env"
         assert key_state(running)["nhentai_api_key_set"] is True
-        response = running.http.put("/api/v1/settings/nhentai-api-key", json={"key": "other"})
+        response = running.http.put("/api/settings/nhentai-api-key", json={"key": "other"})
         assert response.status_code == 409
         assert running.sql("SELECT count(*) FROM app_setting WHERE key = 'NHENTAI_API_KEY'") == [
             (0,)
@@ -179,10 +175,10 @@ def test_the_key_never_reaches_a_settings_answer_or_the_log(
     server: Server, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    server.http.put("/api/v1/settings/nhentai-api-key", json={"key": SENTINEL})
+    server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
     answers = [
         server.http.get(path).text
-        for path in ("/api/v1/settings", "/api/v1/settings/nhentai-api-key", "/api/v1/system")
+        for path in ("/api/settings", "/api/settings/nhentai-api-key", "/api/system")
     ]
     assert all(SENTINEL not in text for text in answers)
     assert SENTINEL not in repr(server.runtime.settings.public())
@@ -191,7 +187,7 @@ def test_the_key_never_reaches_a_settings_answer_or_the_log(
 
 @pytest.mark.parametrize("key", STORED_KEYS)
 def test_patch_null_is_refused_naming_the_key(server: Server, key: str) -> None:
-    response = server.http.patch("/api/v1/settings", json={key: None})
+    response = server.http.patch("/api/settings", json={key: None})
     assert response.status_code == 422
     assert key in response.json()["detail"]
     assert server.sql(f"SELECT value FROM app_setting WHERE key = '{key}'") != [("null",)]

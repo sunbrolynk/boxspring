@@ -13,7 +13,8 @@ import httpx
 import pytest
 
 # Internal
-from app import cli
+from app.cli import main as cli
+from app.cli import runs
 from app.core.config import IGNORED_KEYS, SETTING_KEYS, SecretStr
 from app.core.instance import LOCKED_MESSAGE, InstanceLockedError, instance_lock
 from app.db.adopt import prepare_database
@@ -52,7 +53,7 @@ def api(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> Nhentai:
             api_key, transport=httpx.MockTransport(fake), clock=clock, sleep=clock.sleep
         )
 
-    monkeypatch.setattr("app.cli.NhentaiClient", client)
+    monkeypatch.setattr("app.cli.runs.NhentaiClient", client)
     return fake
 
 
@@ -128,7 +129,7 @@ def test_a_download_takes_the_lock_for_the_run_and_frees_it_after(
 ) -> None:
     database = tmp_path / "db" / "db.sqlite"
     held: list[bool] = []
-    real = cli.execute  # type: ignore[attr-defined]
+    real = runs.execute
 
     def execute(*args: Any, **kwargs: Any) -> Any:
         try:
@@ -138,7 +139,7 @@ def test_a_download_takes_the_lock_for_the_run_and_frees_it_after(
             held.append(True)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "execute", execute)
+    monkeypatch.setattr(runs, "execute", execute)
     assert cli.main(["download", "--ids", "999999"]) == 0
     assert held == [True]
     with instance_lock(database):
@@ -198,7 +199,7 @@ def servers(monkeypatch: pytest.MonkeyPatch) -> list[FakeServer]:
         built.append(FakeServer(config))
         return built[-1]
 
-    monkeypatch.setattr("app.cli.uvicorn.Server", build)
+    monkeypatch.setattr("app.cli.serve.uvicorn.Server", build)
     return built
 
 
@@ -335,7 +336,7 @@ def raising(error: BaseException) -> Setup:
         def prepare(_path: Path) -> None:
             raise error
 
-        monkeypatch.setattr("app.cli.prepare_database", prepare)
+        monkeypatch.setattr("app.cli.shared.prepare_database", prepare)
 
     return setup
 
@@ -399,7 +400,7 @@ def lifespan_fails(_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         raise RuntimeError("lifespan broke")
 
     monkeypatch.setattr("app.main.recover_runs", broken)
-    monkeypatch.setattr("app.cli.uvicorn.Server", LifespanServer)
+    monkeypatch.setattr("app.cli.serve.uvicorn.Server", LifespanServer)
 
 
 def host_refused(_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -474,7 +475,7 @@ def test_a_broken_pipe_on_the_summary_logs_no_second_start_or_done_line(
     def closed_pipe(*_args: object, **_kwargs: object) -> None:
         raise BrokenPipeError(32, "Broken pipe")
 
-    monkeypatch.setattr(cli, "print", closed_pipe, raising=False)
+    monkeypatch.setattr(runs, "print", closed_pipe, raising=False)
     with pytest.raises(BrokenPipeError):
         cli.main(["metadata", "--ids", "300000"])
     err = capsys.readouterr().err
@@ -487,7 +488,7 @@ def broken_create_app(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken(**_kwargs: object) -> None:
         raise RuntimeError("app build broke")
 
-    monkeypatch.setattr("app.cli.create_app", broken)
+    monkeypatch.setattr("app.cli.serve.create_app", broken)
 
 
 def broken_settings_load(monkeypatch: pytest.MonkeyPatch) -> None:

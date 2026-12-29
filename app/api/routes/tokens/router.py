@@ -4,42 +4,19 @@ Only a signed-in browser session can manage tokens; a token never can.
 """
 
 # Standard library
-from typing import Annotated, Any
+from typing import Any
 
 # Third party
 from fastapi import APIRouter, Request, Response
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    PlainValidator,
-    StrictInt,
-    StrictStr,
-    WithJsonSchema,
-)
 
 # Internal
-from app.api.deps import AdminSessionCaller, RowId, RuntimeDep, client
+from app.api.deps import AdminSessionCaller, RuntimeDep, client
+from app.api.routes.tokens.schemas import TokenBody
+from app.api.schemas import RowId
 from app.services.auth import accounts, credentials
-from app.services.auth.scopes import SCOPE_WORDS, Scope
 from app.services.runtime import NotFoundError
 
 router = APIRouter(prefix="/tokens")
-
-
-class TokenBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: StrictStr = Field(max_length=256)
-    scope: Annotated[
-        Scope,
-        PlainValidator(Scope.from_word),
-        WithJsonSchema({"type": "string", "enum": list(SCOPE_WORDS)}),
-    ]
-    expires_days: StrictInt = Field(
-        default=credentials.TOKEN_DAYS_DEFAULT, ge=1, le=credentials.TOKEN_DAYS_MAX
-    )
-    current_password: StrictStr | None = Field(default=None, max_length=1024)
 
 
 @router.get("")

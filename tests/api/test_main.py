@@ -32,20 +32,20 @@ SECURITY = {
 def test_there_are_no_docs_pages_but_the_openapi_schema_is_served(server: Server) -> None:
     for path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"):
         assert server.http.get(path).status_code == 404
-    schema = server.http.get("/api/v1/openapi.json")
+    schema = server.http.get("/api/openapi.json")
     assert schema.status_code == 200
-    assert "/api/v1/runs" in schema.json()["paths"]
+    assert "/api/runs" in schema.json()["paths"]
 
 
 @pytest.mark.parametrize(
     ("method", "path", "body", "status"),
     [
-        ("GET", "/api/v1/health", None, 200),
-        ("GET", "/api/v1/runs/999", None, 404),
+        ("GET", "/api/health", None, 200),
+        ("GET", "/api/runs/999", None, 404),
         ("GET", "/nowhere", None, 404),
-        ("POST", "/api/v1/runs", {"kind": "nope"}, 422),
-        ("PATCH", "/api/v1/settings", {"DOWNLOAD_WORKERS": 0}, 422),
-        ("POST", "/api/v1/runs/999/cancel", None, 404),
+        ("POST", "/api/runs", {"kind": "nope"}, 422),
+        ("PATCH", "/api/settings", {"DOWNLOAD_WORKERS": 0}, 422),
+        ("POST", "/api/runs/999/cancel", None, 404),
     ],
 )
 def test_every_answer_carries_the_security_headers(
@@ -59,13 +59,13 @@ def test_every_answer_carries_the_security_headers(
 def test_a_declared_body_over_the_cap_is_refused_before_it_is_read(server: Server) -> None:
     oversize = b"{" + b" " * MAX_BODY_BYTES + b"}"
     response = server.http.patch(
-        "/api/v1/settings", content=oversize, headers={"content-type": "application/json"}
+        "/api/settings", content=oversize, headers={"content-type": "application/json"}
     )
     assert response.status_code == 413
     assert response.json() == {"detail": f"request body larger than {MAX_BODY_BYTES} bytes"}
     assert {k: response.headers.get(k) for k in SECURITY} == SECURITY
     unreadable = server.http.patch(
-        "/api/v1/settings", content=b"{}", headers={"content-length": "abc"}
+        "/api/settings", content=b"{}", headers={"content-length": "abc"}
     )
     assert unreadable.status_code == 413
 
@@ -81,14 +81,14 @@ def test_a_chunked_body_over_the_cap_is_refused_by_the_bytes_that_arrive(server:
         yield b'"}'
 
     over = server.http.patch(
-        "/api/v1/settings",
+        "/api/settings",
         content=chunks(MAX_BODY_BYTES + 10),
         headers={"content-type": "application/json"},
     )
     assert over.status_code == 413
     assert server.runtime.settings.current.download_workers == 5
     under = server.http.patch(
-        "/api/v1/settings",
+        "/api/settings",
         content=chunks(MAX_BODY_BYTES - 100),
         headers={"content-type": "application/json"},
     )
@@ -97,7 +97,7 @@ def test_a_chunked_body_over_the_cap_is_refused_by_the_bytes_that_arrive(server:
 
 
 def test_health_answers_ok_with_the_version_and_nothing_else(server: Server) -> None:
-    response = server.http.get("/api/v1/health")
+    response = server.http.get("/api/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "version": __version__}
 
@@ -113,12 +113,12 @@ def test_health_failing_many_times_logs_once_and_recovery_logs_once(
     real = server.runtime.engine
     monkeypatch.setattr(server.runtime, "engine", BrokenEngine())
     for _ in range(5):
-        response = server.http.get("/api/v1/health")
+        response = server.http.get("/api/health")
         assert response.status_code == 503
         assert response.json() == {"status": "unavailable"}
     monkeypatch.setattr(server.runtime, "engine", real)
     for _ in range(3):
-        assert server.http.get("/api/v1/health").status_code == 200
+        assert server.http.get("/api/health").status_code == 200
     messages = [r.getMessage() for r in caplog.records if r.name == "app.services.runtime"]
     assert [m.split(" error_type")[0] for m in messages if "health" in m] == [
         "health check failed",
@@ -131,7 +131,7 @@ def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def test_the_access_log_is_off_by_default(server: Server, caplog: pytest.LogCaptureFixture) -> None:
-    server.http.get("/api/v1/system")
+    server.http.get("/api/system")
     assert access_lines(caplog) == []
 
 
@@ -140,17 +140,17 @@ def test_the_access_log_when_on_has_no_query_string_and_skips_health(
 ) -> None:
     caplog.set_level(logging.INFO)
     with restored_logging(), serve(tmp_path, clock, access_log=True) as running:
-        running.http.get("/api/v1/health?probe=1")
-        running.http.get("/api/v1/runs?limit=5&token=secret-in-query")
+        running.http.get("/api/health?probe=1")
+        running.http.get("/api/runs?limit=5&token=secret-in-query")
     [line] = access_lines(caplog)
-    assert line.startswith("request method=GET path=/api/v1/runs status=200 ms=")
+    assert line.startswith("request method=GET path=/api/runs status=200 ms=")
     app_text = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("app"))
     assert "secret-in-query" not in app_text and "token" not in line
 
 
 def test_system_shows_version_log_folder_uptime_and_key_state_only(server: Server) -> None:
     server.clock.now += 42
-    assert server.http.get("/api/v1/system").json() == {
+    assert server.http.get("/api/system").json() == {
         "version": __version__,
         "log_dir": str(server.settings.log_path),
         "uptime_seconds": 42,

@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 # Internal
-from app import cli
+from app.cli import main as cli
 from app.core.config import IGNORED_KEYS, SETTING_KEYS
-from app.db.session import MAX_SQLITE_INTEGER
+from app.core.validation import MAX_SQLITE_INTEGER
 from app.services.auth.passwords import Check, check_password
 from app.services.auth.scopes import SCOPE_WORDS
 from tests.conftest import FakeClock, rows
@@ -49,7 +49,7 @@ def typed(monkeypatch: pytest.MonkeyPatch, *answers: str) -> list[str]:
         return queue.pop(0)
 
     monkeypatch.setattr(sys, "stdin", Terminal())
-    monkeypatch.setattr("app.cli.getpass.getpass", getpass)
+    monkeypatch.setattr("app.cli.accounts.getpass.getpass", getpass)
     return prompts
 
 
@@ -238,12 +238,12 @@ def test_a_reset_while_serving_signs_out_on_the_very_next_request(
         server.sql("UPDATE app_user SET password_hash = ?", cheap_owner_hash())
         token = {"Authorization": server.http.headers.pop("Authorization")}
         secret = session_of(log_in(server.http))
-        assert server.http.get("/api/v1/session", headers=cookie(secret)).status_code == 200
+        assert server.http.get("/api/session", headers=cookie(secret)).status_code == 200
         piped(monkeypatch, PASSWORD + "\n")
         argv = ["user", "reset-password", "--password-stdin"]
         assert cli.main(argv + (["--revoke-tokens"] if revoke else [])) == 0
-        assert server.http.get("/api/v1/session", headers=cookie(secret)).status_code == 401
-        token_status = server.http.get("/api/v1/session", headers=token).status_code
+        assert server.http.get("/api/session", headers=cookie(secret)).status_code == 401
+        token_status = server.http.get("/api/session", headers=token).status_code
         assert token_status == (401 if revoke else 200)
         assert log_in(server.http).status_code == 401
         assert log_in(server.http, PASSWORD).status_code == 204
@@ -271,7 +271,7 @@ def test_a_token_id_past_sqlites_largest_integer_exits_2_before_the_database_ope
     def never(_path: Path) -> None:
         raise AssertionError("the database was opened")
 
-    monkeypatch.setattr("app.cli.prepare_database", never)
+    monkeypatch.setattr("app.cli.shared.prepare_database", never)
     with pytest.raises(SystemExit) as stopped:
         cli.main(["token", "revoke", str(MAX_SQLITE_INTEGER + 1)])
     assert stopped.value.code == 2

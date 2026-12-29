@@ -21,10 +21,10 @@ SECURITY = {
 }
 # One request per write route; each is harmless when it gets through.
 WRITES = [
-    ("POST", "/api/v1/runs/999/cancel", None),
-    ("PUT", "/api/v1/settings/nhentai-api-key", {"key": [1]}),
-    ("PATCH", "/api/v1/settings", {"LIBRARY_SPLIT": 7}),
-    ("DELETE", "/api/v1/settings/nhentai-api-key", None),
+    ("POST", "/api/runs/999/cancel", None),
+    ("PUT", "/api/settings/nhentai-api-key", {"key": [1]}),
+    ("PATCH", "/api/settings", {"LIBRARY_SPLIT": 7}),
+    ("DELETE", "/api/settings/nhentai-api-key", None),
 ]
 PASSED = {"POST": 404, "PUT": 422, "PATCH": 200, "DELETE": 200}
 
@@ -34,7 +34,7 @@ def security(response: object) -> dict[str, str | None]:
     return {k: headers.get(k) for k in SECURITY}
 
 
-@pytest.mark.parametrize(("method", "path", "body"), [("GET", "/api/v1/system", None), *WRITES])
+@pytest.mark.parametrize(("method", "path", "body"), [("GET", "/api/system", None), *WRITES])
 def test_a_host_that_is_not_this_computer_is_refused_with_400(
     server: Server, method: str, path: str, body: object
 ) -> None:
@@ -49,10 +49,8 @@ def test_a_host_that_is_not_this_computer_is_refused_with_400(
     "host", ["127.0.0.1", "127.0.0.1:8000", "localhost", "localhost:51234", "[::1]", "[::1]:9000"]
 )
 def test_this_computers_names_pass_on_any_port(server: Server, host: str) -> None:
-    assert server.http.get("/api/v1/system", headers={"host": host}).status_code == 200
-    patched = server.http.patch(
-        "/api/v1/settings", json={"LIBRARY_SPLIT": 0}, headers={"host": host}
-    )
+    assert server.http.get("/api/system", headers={"host": host}).status_code == 200
+    patched = server.http.patch("/api/settings", json={"LIBRARY_SPLIT": 0}, headers={"host": host})
     assert patched.status_code == 200
 
 
@@ -90,7 +88,7 @@ def test_a_write_from_another_site_is_refused_with_403(
 
 def test_a_write_is_refused_before_it_takes_effect(server: Server) -> None:
     response = server.http.patch(
-        "/api/v1/settings", json={"LIBRARY_SPLIT": 5}, headers={"origin": "http://evil.example"}
+        "/api/settings", json={"LIBRARY_SPLIT": 5}, headers={"origin": "http://evil.example"}
     )
     assert response.status_code == 403
     assert server.runtime.settings.current.library_split == 0
@@ -98,18 +96,18 @@ def test_a_write_is_refused_before_it_takes_effect(server: Server) -> None:
 
 def test_a_read_from_another_site_passes(server: Server) -> None:
     for headers in ({"origin": "http://evil.example"}, {"sec-fetch-site": "cross-site"}):
-        assert server.http.get("/api/v1/system", headers=headers).status_code == 200
+        assert server.http.get("/api/system", headers=headers).status_code == 200
 
 
 def test_the_origin_matches_the_host_with_its_port(server: Server) -> None:
     response = server.http.patch(
-        "/api/v1/settings",
+        "/api/settings",
         json={"LIBRARY_SPLIT": 0},
         headers={"host": "localhost:8123", "origin": "http://localhost:8123"},
     )
     assert response.status_code == 200
     other = server.http.patch(
-        "/api/v1/settings",
+        "/api/settings",
         json={"LIBRARY_SPLIT": 0},
         headers={"host": "localhost:8123", "origin": "http://localhost:8124"},
     )
@@ -118,7 +116,7 @@ def test_the_origin_matches_the_host_with_its_port(server: Server) -> None:
 
 UNAUTHENTICATED = {"detail": "sign in, or send a valid API token as a Bearer token"}
 PRIVATE_ROUTES = [key for key, rule in EXPECTED.items() if rule is not None]
-UNKNOWN_API = ["/api/v1/nope", "/api/v1/runs/1/nope", "/api/v2/runs", "/api/", "/api/v1/health/"]
+UNKNOWN_API = ["/api/nope", "/api/runs/1/nope", "/api/v2/runs", "/api/", "/api/health/"]
 PAGES = ["/", "/login", "/setup", "/index.html", "/favicon.ico", "/assets/app.js", "/api"]
 
 
@@ -151,7 +149,7 @@ def test_an_unknown_api_path_is_401_not_404_without_a_credential(
 
 def test_an_unknown_api_path_is_404_once_signed_in(browser: Server) -> None:
     secret = session_of(log_in(browser.http))
-    assert browser.http.get("/api/v1/nope", headers=cookie(secret)).status_code == 404
+    assert browser.http.get("/api/nope", headers=cookie(secret)).status_code == 404
 
 
 @pytest.mark.parametrize("method", ["GET", "POST", "HEAD"])
@@ -176,7 +174,7 @@ def test_a_page_before_any_account_exists_goes_to_setup(
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("GET", "/api/v1/health"), ("POST", "/api/v1/session"), ("POST", "/api/v1/setup")],
+    [("GET", "/api/health"), ("POST", "/api/session"), ("POST", "/api/setup")],
 )
 def test_the_public_routes_answer_without_a_credential(
     browser: Server, method: str, path: str
@@ -185,14 +183,12 @@ def test_the_public_routes_answer_without_a_credential(
 
 
 def test_the_openapi_schema_needs_the_read_scope(browser: Server) -> None:
-    assert_unauthenticated(browser.http.get("/api/v1/openapi.json"))
+    assert_unauthenticated(browser.http.get("/api/openapi.json"))
     secret, _row = credentials.create_token(
         browser.engine, 1, TokenRequest("reader", Scope.READ), via="test"
     )
-    response = browser.http.get(
-        "/api/v1/openapi.json", headers={"Authorization": f"Bearer {secret}"}
-    )
-    assert response.status_code == 200 and "/api/v1/runs" in response.json()["paths"]
+    response = browser.http.get("/api/openapi.json", headers={"Authorization": f"Bearer {secret}"})
+    assert response.status_code == 200 and "/api/runs" in response.json()["paths"]
 
 
 @pytest.mark.parametrize("failing", ["authenticate", "has_account"])
@@ -206,7 +202,7 @@ def test_a_database_failure_in_the_gate_is_503_with_one_log_line(
         raise OperationalError("SELECT app_token", {}, Exception("database is locked"))
 
     monkeypatch.setattr(middleware, failing, locked)
-    for path in ("/api/v1/system", "/"):
+    for path in ("/api/system", "/"):
         if failing == "has_account" and path.startswith("/api/"):
             continue
         response = browser.http.get(path, follow_redirects=False)
@@ -220,6 +216,22 @@ def test_a_database_failure_in_the_gate_is_503_with_one_log_line(
 
 def test_a_websocket_is_closed_with_policy_violation_before_it_opens(browser: Server) -> None:
     with pytest.raises(WebSocketDisconnect) as closed:
-        with browser.http.websocket_connect("/api/v1/ws", headers={"host": "127.0.0.1"}):
+        with browser.http.websocket_connect("/api/ws", headers={"host": "127.0.0.1"}):
             pass
     assert closed.value.code == 1008
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (b"0" * 18 + b"7", 7),
+        (b"1" * 20, middleware.MAX_BODY_BYTES + 1),
+        (b"9" * 5000, middleware.MAX_BODY_BYTES + 1),
+        (b"\xb2", middleware.MAX_BODY_BYTES + 1),
+    ],
+)
+def test_a_declared_length_reads_at_most_19_digits_and_never_raises(
+    value: bytes, expected: int
+) -> None:
+    scope = {"headers": [(b"content-length", value)]}
+    assert middleware._declared_length(scope) == expected

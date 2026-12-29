@@ -1,27 +1,18 @@
 """Queue, list, cancel and read runs; ids come in the body, never as a server file path."""
 
 # Standard library
-from typing import Annotated, Any, Literal
+from typing import Any
 
 # Third party
-from fastapi import APIRouter, Query
+from fastapi import APIRouter
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
 # Internal
-from app.api.deps import ReadCaller, RowId, RunCaller, RuntimeDep
-from app.db.session import MAX_SQLITE_INTEGER
+from app.api.deps import ReadCaller, RunCaller, RuntimeDep
+from app.api.routes.runs.schemas import BeforeId, LogOffset, PageLimit, RunCreate
+from app.api.schemas import RowId
 
 router = APIRouter(prefix="/runs")
-
-
-class RunCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    kind: Literal["metadata", "download"]
-    ids: list[StrictInt] | None = None
-    tags: list[StrictStr] | None = None
-    overrides: dict[str, Any] = {}
 
 
 @router.post("", status_code=201)
@@ -33,8 +24,8 @@ def create_run(runtime: RuntimeDep, _caller: RunCaller, body: RunCreate) -> dict
 def list_runs(
     runtime: RuntimeDep,
     _caller: ReadCaller,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    before: Annotated[int | None, Query(ge=1, le=MAX_SQLITE_INTEGER)] = None,
+    limit: PageLimit = 50,
+    before: BeforeId = None,
 ) -> dict[str, Any]:
     return {"runs": runtime.runs(limit, before)}
 
@@ -51,7 +42,7 @@ def cancel_run(runtime: RuntimeDep, _caller: RunCaller, run_id: RowId) -> dict[s
 
 @router.get("/{run_id}/log")
 def read_log(
-    runtime: RuntimeDep, _caller: ReadCaller, run_id: RowId, offset: Annotated[int, Query(ge=0)] = 0
+    runtime: RuntimeDep, _caller: ReadCaller, run_id: RowId, offset: LogOffset = 0
 ) -> Response:
     data, next_offset = runtime.run_log(run_id, offset)
     return Response(

@@ -14,7 +14,7 @@ from tests.support import RUN_ROW, Server
 
 
 def post(server: Server, body: object) -> Any:
-    return server.http.post("/api/v1/runs", json=body)
+    return server.http.post("/api/runs", json=body)
 
 
 def test_a_run_is_queued_with_its_source_and_effective_options(server: Server) -> None:
@@ -97,19 +97,19 @@ def test_runs_list_newest_first_and_page_back_with_before(server: Server) -> Non
         post(server, {"kind": "metadata", "ids": [1]})
 
     def ids(query: str) -> list[int]:
-        return [run["id"] for run in server.http.get(f"/api/v1/runs{query}").json()["runs"]]
+        return [run["id"] for run in server.http.get(f"/api/runs{query}").json()["runs"]]
 
     assert ids("") == [5, 4, 3, 2, 1]
     assert ids("?limit=2") == [5, 4]
     assert ids("?limit=2&before=4") == [3, 2]
     assert ids("?before=1") == []
     for query in ("?limit=0", "?limit=201", "?before=0", "?limit=x"):
-        assert server.http.get(f"/api/v1/runs{query}").status_code == 422
+        assert server.http.get(f"/api/runs{query}").status_code == 422
 
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("GET", "/api/v1/runs/9"), ("POST", "/api/v1/runs/9/cancel"), ("GET", "/api/v1/runs/9/log")],
+    [("GET", "/api/runs/9"), ("POST", "/api/runs/9/cancel"), ("GET", "/api/runs/9/log")],
 )
 def test_an_unknown_run_is_a_404_and_a_bad_id_a_422(server: Server, method: str, path: str) -> None:
     response = server.http.request(method, path)
@@ -120,11 +120,11 @@ def test_an_unknown_run_is_a_404_and_a_bad_id_a_422(server: Server, method: str,
 
 def test_cancelling_a_queued_run_cancels_it_at_once(server: Server) -> None:
     run_id = post(server, {"kind": "download", "ids": [1]}).json()["id"]
-    response = server.http.post(f"/api/v1/runs/{run_id}/cancel")
+    response = server.http.post(f"/api/runs/{run_id}/cancel")
     assert response.status_code == 200
     assert response.json()["status"] == "cancelled"
     assert response.json()["error"] == "cancelled before it started"
-    again = server.http.post(f"/api/v1/runs/{run_id}/cancel")
+    again = server.http.post(f"/api/runs/{run_id}/cancel")
     assert again.status_code == 409
     assert again.json() == {"detail": f"run {run_id} is cancelled"}
     assert server.runtime.worker.run_next() is False
@@ -135,7 +135,7 @@ def test_cancelling_a_run_that_is_not_waiting_or_being_run_is_a_409(
     server: Server, status: str
 ) -> None:
     run_id = server.add_run(status)
-    response = server.http.post(f"/api/v1/runs/{run_id}/cancel")
+    response = server.http.post(f"/api/runs/{run_id}/cancel")
     assert response.status_code == 409
     assert server.sql(f"SELECT status FROM app_run WHERE id = {run_id}") == [(status,)]
 
@@ -154,31 +154,31 @@ def test_the_log_reads_the_rotated_file_then_the_current_one_from_an_offset(
     run_id = server.add_run("succeeded")
     rotated, current = "first ☃\n".encode(), b"second\nthird\n"
     write_log(server, run_id, rotated, current)
-    whole = server.http.get(f"/api/v1/runs/{run_id}/log")
+    whole = server.http.get(f"/api/runs/{run_id}/log")
     assert whole.status_code == 200
     assert whole.headers["content-type"] == "text/plain; charset=utf-8"
     assert whole.content == rotated + current
     assert whole.headers["x-log-offset"] == str(len(rotated + current))
-    middle = server.http.get(f"/api/v1/runs/{run_id}/log?offset={len(rotated) - 2}")
+    middle = server.http.get(f"/api/runs/{run_id}/log?offset={len(rotated) - 2}")
     assert middle.content == rotated[-2:] + current
-    tail = server.http.get(f"/api/v1/runs/{run_id}/log?offset={len(rotated) + 7}")
+    tail = server.http.get(f"/api/runs/{run_id}/log?offset={len(rotated) + 7}")
     assert tail.content == b"third\n"
     end = len(rotated + current)
-    done = server.http.get(f"/api/v1/runs/{run_id}/log?offset={end}")
+    done = server.http.get(f"/api/runs/{run_id}/log?offset={end}")
     assert (done.content, done.headers["x-log-offset"]) == (b"", str(end))
     (server.settings.log_path / "runs" / f"{run_id}.log").write_bytes(current + b"fourth\n")
-    more = server.http.get(f"/api/v1/runs/{run_id}/log?offset={end}")
+    more = server.http.get(f"/api/runs/{run_id}/log?offset={end}")
     assert (more.content, more.headers["x-log-offset"]) == (b"fourth\n", str(end + 7))
-    assert server.http.get(f"/api/v1/runs/{run_id}/log?offset=-1").status_code == 422
+    assert server.http.get(f"/api/runs/{run_id}/log?offset=-1").status_code == 422
 
 
 def test_a_run_whose_log_is_missing_or_pruned_answers_404(server: Server) -> None:
     run_id = server.add_run("succeeded")
-    missing = server.http.get(f"/api/v1/runs/{run_id}/log")
+    missing = server.http.get(f"/api/runs/{run_id}/log")
     assert missing.status_code == 404
     assert missing.json() == {"detail": f"run {run_id} has no log"}
     write_log(server, 77, b"", b"orphan file\n")
-    assert server.http.get("/api/v1/runs/77/log").status_code == 404
+    assert server.http.get("/api/runs/77/log").status_code == 404
 
 
 def test_a_log_over_1_mib_is_read_in_1_mib_pieces_through_the_route(server: Server) -> None:
@@ -187,9 +187,9 @@ def test_a_log_over_1_mib_is_read_in_1_mib_pieces_through_the_route(server: Serv
     body = b"".join(b"line %07d\n" % n for n in range(100_000))
     assert cap < len(body) < 2 * cap
     write_log(server, run_id, b"", body)
-    first = server.http.get(f"/api/v1/runs/{run_id}/log")
+    first = server.http.get(f"/api/runs/{run_id}/log")
     assert len(first.content) == cap and first.headers["x-log-offset"] == str(cap)
-    rest = server.http.get(f"/api/v1/runs/{run_id}/log?offset={cap}")
+    rest = server.http.get(f"/api/runs/{run_id}/log?offset={cap}")
     assert first.content + rest.content == body
     assert rest.headers["x-log-offset"] == str(len(body))
 
@@ -219,8 +219,8 @@ def test_a_running_run_shows_its_progress_from_its_galleries(server: Server) -> 
         run_id,
         ["saved", "saved", "skipped", "not_found", "failed", "started", "pending", "pending"],
     )
-    one = server.http.get(f"/api/v1/runs/{run_id}").json()
-    [listed] = server.http.get("/api/v1/runs").json()["runs"]
+    one = server.http.get(f"/api/runs/{run_id}").json()
+    [listed] = server.http.get("/api/runs").json()["runs"]
     assert counts(one) == counts(listed) == (2, 1, 1, 1)
 
 
@@ -230,13 +230,13 @@ def test_a_finished_run_shows_its_stored_counts(server: Server) -> None:
         "UPDATE app_run SET saved = 7, skipped = 6, not_found = 5, failed = 4 WHERE id = ?", run_id
     )
     add_items(server, run_id, ["saved"])
-    assert counts(server.http.get(f"/api/v1/runs/{run_id}").json()) == (7, 6, 5, 4)
-    assert counts(server.http.get("/api/v1/runs").json()["runs"][0]) == (7, 6, 5, 4)
+    assert counts(server.http.get(f"/api/runs/{run_id}").json()) == (7, 6, 5, 4)
+    assert counts(server.http.get("/api/runs").json()["runs"][0]) == (7, 6, 5, 4)
 
 
 def test_a_null_override_is_refused_naming_it(server: Server) -> None:
     body = {"kind": "download", "ids": [1], "overrides": {"download_workers": None}}
-    response = server.http.post("/api/v1/runs", json=body)
+    response = server.http.post("/api/runs", json=body)
     assert response.status_code == 422
     assert "DOWNLOAD_WORKERS" in response.json()["detail"]
     assert server.sql("SELECT count(*) FROM app_run") == [(0,)]
@@ -248,10 +248,10 @@ BIG = 2**63
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("GET", f"/api/v1/runs/{BIG}"),
-        ("GET", f"/api/v1/runs?before={BIG}"),
-        ("POST", f"/api/v1/runs/{BIG}/cancel"),
-        ("GET", f"/api/v1/runs/{BIG}/log"),
+        ("GET", f"/api/runs/{BIG}"),
+        ("GET", f"/api/runs?before={BIG}"),
+        ("POST", f"/api/runs/{BIG}/cancel"),
+        ("GET", f"/api/runs/{BIG}/log"),
     ],
 )
 def test_a_run_id_past_sqlites_largest_integer_is_a_422(

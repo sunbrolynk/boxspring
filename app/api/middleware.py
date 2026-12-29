@@ -16,6 +16,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 # Internal
 from app.api.deps import UNAUTHENTICATED
 from app.core.logging import log_failure
+from app.core.validation import parse_decimal
 from app.services.auth.accounts import has_account
 from app.services.auth.credentials import SESSION_COOKIE, authenticate
 
@@ -23,7 +24,9 @@ log = logging.getLogger("app.access")
 gate_log = logging.getLogger("app.auth")
 
 MAX_BODY_BYTES = 1024 * 1024
-HEALTH_PATH = "/api/v1/health"
+# A longer Content-Length counts as too large without being read: int() refuses over 4300 digits.
+LENGTH_DIGITS = 19
+HEALTH_PATH = "/api/health"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 SAME_SITE = (b"same-origin", b"none")
 SECURITY_HEADERS = [
@@ -41,8 +44,8 @@ DATABASE_BUSY = b'{"detail":"the database is busy or unavailable; try again"}'
 PUBLIC = frozenset(
     {
         ("GET", HEALTH_PATH),
-        ("POST", "/api/v1/setup"),
-        ("POST", "/api/v1/session"),
+        ("POST", "/api/setup"),
+        ("POST", "/api/session"),
     }
 )
 
@@ -122,7 +125,8 @@ def _declared_length(scope: Scope) -> int:
     """Content-Length, 0 when absent; an unreadable value counts as too large."""
     for name, value in scope["headers"]:
         if name == b"content-length":
-            return int(value) if value.isdigit() else MAX_BODY_BYTES + 1
+            length = parse_decimal(value.decode("latin-1"), max_digits=LENGTH_DIGITS)
+            return MAX_BODY_BYTES + 1 if length is None else length
     return 0
 
 

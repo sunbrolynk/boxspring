@@ -6,13 +6,13 @@ import pytest
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
 NEW_PASSWORD = "a brand new passphrase for this 9d"
-WHOAMI = "/api/v1/session"
+WHOAMI = "/api/session"
 
 
 def change(server: Server, secret: str, current: str, new: str = NEW_PASSWORD) -> httpx.Response:
     body = {"current_password": current, "new_password": new}
     response: httpx.Response = server.http.put(
-        "/api/v1/account/password", headers=cookie(secret), json=body
+        "/api/account/password", headers=cookie(secret), json=body
     )
     return response
 
@@ -62,6 +62,6 @@ def test_a_refused_change_leaves_the_password_and_sessions_alone(
 def test_an_api_token_cannot_change_the_password(browser: Server) -> None:
     body = {"current_password": OWNER_PASSWORD, "new_password": NEW_PASSWORD}
     token = {"Authorization": f"Bearer {browser.token}"}
-    response = browser.http.put("/api/v1/account/password", headers=token, json=body)
+    response = browser.http.put("/api/account/password", headers=token, json=body)
     assert response.status_code == 403
     assert log_in(browser.http).status_code == 204
