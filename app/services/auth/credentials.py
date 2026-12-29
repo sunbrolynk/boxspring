@@ -33,7 +33,13 @@ from sqlalchemy import (
 # Internal
 from app.db.app_models import AppToken, AppUser, as_text
 from app.db.session import write
-from app.services.auth.errors import AccountChangedError, RuleError, ScopeTooWideError
+from app.services.auth.errors import (
+    SESSION_ENDED,
+    AccountChangedError,
+    AuthError,
+    RuleError,
+    ScopeTooWideError,
+)
 from app.services.auth.scopes import Scope, role_scope
 
 log = logging.getLogger("app.auth")
@@ -294,20 +300,26 @@ def rotate_sessions(
     """End every session of the caller's account inside the caller's transaction and start one
     in place of the caller's, keeping its remember-me choice.
 
-    Returns the new secret, that choice and how many sessions ended.
+    Returns the new secret, that choice and how many sessions ended. AuthError, with nothing
+    written, when the caller's session ended after the request was let in.
     """
-    remember = bool(
-        connection.execute(
-            select(AppToken.remember).where(AppToken.id == caller.credential_id)
-        ).scalar()
-    )
+    remember = connection.execute(
+        select(AppToken.remember).where(
+            AppToken.id == caller.credential_id,
+            AppToken.user_id == caller.user_id,
+            AppToken.kind == "session",
+        )
+    ).first()
+    if remember is None:
+        log.warning("change refused reason=session_ended user_id=%d", caller.user_id)
+        raise AuthError(SESSION_ENDED)
     ended = end_all_sessions(connection, caller.user_id)
     secret = insert_session(
-        connection, caller.user_id, remember=remember, ip=ip, user_agent=user_agent
+        connection, caller.user_id, remember=bool(remember[0]), ip=ip, user_agent=user_agent
     )
     # Without verified_hash the insert is unconditional, so it always writes its row.
     assert secret is not None
-    return secret, remember, ended
+    return secret, bool(remember[0]), ended
 
 
 def list_sessions(engine: Engine, user_id: int, current_id: int) -> list[dict[str, Any]]:
@@ -400,8 +412,10 @@ def create_token(
             raise ScopeTooWideError(widest or Scope.READ)
         if verified and connection.execute(select(AppUser.id).where(*verified)).first() is None:
             raise AccountChangedError
-        result = connection.execute(
-            insert(AppToken).values(
+        # The row comes back from the insert itself, so nothing is read after the commit.
+        inserted = connection.execute(
+            insert(AppToken)
+            .values(
                 user_id=user_id,
                 kind="token",
                 name=name,
@@ -416,8 +430,10 @@ def create_token(
                 ip=None,
                 user_agent=None,
             )
+            .returning(*_TOKEN_COLUMNS)
         )
-        token_id = result.lastrowid
+        row = dict(inserted.mappings().one())
+    token_id = row["id"]
     log.info(
         "token created token_id=%d name=%s scope=%s user_id=%d via=%s",
         token_id,
@@ -426,7 +442,6 @@ def create_token(
         user_id,
         via,
     )
-    [row] = [token for token in list_tokens(engine) if token["id"] == token_id]
     return secret, row
 
 

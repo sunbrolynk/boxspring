@@ -37,6 +37,11 @@ def decode_secret(secret: object) -> bytes | None:
     return base64.b32decode(secret)
 
 
+def typed(code: str) -> str:
+    """The code without spaces or surrounding whitespace, as apps show it grouped ("123 456")."""
+    return code.strip().replace(" ", "")
+
+
 def is_code(code: str) -> bool:
     """Six ASCII digits; str.isdigit would also take digits from other scripts."""
     return _CODE.fullmatch(code) is not None

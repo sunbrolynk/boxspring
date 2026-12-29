@@ -1,0 +1,6 @@
+- **Two-factor codes typed with spaces work.** A code typed as "123 456", the way authenticator apps show it, or pasted with spaces around it, is accepted instead of counted as wrong.
+- **An empty code field asks for the code** with `"code": "CODE_REQUIRED"` instead of counting as a wrong code, when signing in, confirming a change and turning two-factor on.
+- **Creating an API token never loses the token.** A database hiccup right after the token was saved used to answer with an error and never show you the token, while it still worked; now it is shown, or it was never saved.
+- **A sign-in is never failed by the password upgrade step.** When the server is too busy to store a stronger hash of your password right after you sign in, you stay signed in and the upgrade waits for a later sign-in.
+- **A right code is not counted as wrong** when your password or two-factor changed at the same moment somewhere else. The sign-in or change is refused as a changed account, and it does not count toward the lock or the sign-in slowdown.
+- **A password or two-factor change from a session that was just signed out is refused** with 401 and changes nothing, instead of starting a new session.

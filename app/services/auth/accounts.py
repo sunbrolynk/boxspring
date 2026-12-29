@@ -14,6 +14,7 @@ from typing import Any, NoReturn
 
 # Third party
 from sqlalchemy import Connection, Engine, exists, insert, literal, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.logging import budgeted
@@ -23,6 +24,7 @@ from app.services.auth import credentials, passwords, second_factor
 from app.services.auth.errors import (
     AccountChangedError,
     AccountExistsError,
+    BusyError,
     ChangeCodeError,
     CodeRefusedError,
     CodeRequiredError,
@@ -165,16 +167,23 @@ def _login_failed(throttle: Throttle, client: Client, key: str, reason: str, use
 
 
 def _rehashed(engine: Engine, user_id: int, password: str, stored: str) -> None:
-    """Write a stronger hash of password in place of stored when stored is weaker."""
+    """Write a stronger hash of password in place of stored when stored is weaker.
+
+    Runs after the sign-in committed, so a failure here is logged and never fails the sign-in.
+    """
     if not passwords.needs_rehash(stored):
         return
-    fresh = passwords.hash_password(password)
-    with write(engine) as connection:
-        result = connection.execute(
-            update(AppUser)
-            .where(AppUser.id == user_id, AppUser.password_hash == stored)
-            .values(password_hash=fresh)
-        )
+    try:
+        fresh = passwords.hash_password(password)
+        with write(engine) as connection:
+            result = connection.execute(
+                update(AppUser)
+                .where(AppUser.id == user_id, AppUser.password_hash == stored)
+                .values(password_hash=fresh)
+            )
+    except (BusyError, SQLAlchemyError) as error:
+        log.warning("password rehash skipped user_id=%d error=%s", user_id, type(error).__name__)
+        return
     if result.rowcount == 1:
         log.info("password rehashed with stronger parameters user_id=%d", user_id)
 
@@ -221,7 +230,7 @@ def _proof(
         _code_refused(engine, throttle, client, key, factor, refusal, at_login=at_login)
 
 
-def _not_used_up(
+def _refuse_unless_changed(
     engine: Engine,
     throttle: Throttle,
     client: Client,
@@ -230,21 +239,39 @@ def _not_used_up(
     proof: second_factor.Proof,
     *,
     at_login: bool,
-) -> NoReturn:
-    """Refuse a code the write could not use up, reported and counted as a used step or an
-    unknown recovery code, even when the account changed or codes locked meanwhile.
+) -> None:
+    """Refuse a code the write could not use up, counted as a used step, locked codes or an
+    unknown recovery code; returns, counting nothing, when the account changed meanwhile.
     """
-    if proof.step is not None:
-        refusal = second_factor.Refused("replayed", second_factor.REPLAYED)
-    else:
+    fresh = second_factor.read_factor(engine, factor.user_id)
+    if fresh is None or (fresh.password_hash, fresh.secret) != (
+        factor.password_hash,
+        factor.secret,
+    ):
+        return
+    if proof.step is None:
         refusal = second_factor.Refused("wrong_code", second_factor.WRONG)
+    elif fresh.failures >= second_factor.LOCK_AFTER:
+        refusal = second_factor.Refused("locked", second_factor.LOCKED)
+    else:
+        refusal = second_factor.Refused("replayed", second_factor.REPLAYED)
     _code_refused(engine, throttle, client, key, factor, refusal, at_login=at_login)
 
 
 def _proof_used(engine: Engine, factor: second_factor.Factor, proof: second_factor.Proof) -> None:
-    if proof.recovery_hash is not None:
+    if proof.recovery_hash is None:
+        return
+    # The code is already used up, so a failed count must not fail what it allowed.
+    try:
         left = second_factor.recovery_codes_left(engine, factor.user_id)
-        log.info("recovery code used user_id=%d left=%d", factor.user_id, left)
+    except SQLAlchemyError as error:
+        log.warning(
+            "recovery code used user_id=%d left=unknown error=%s",
+            factor.user_id,
+            type(error).__name__,
+        )
+        return
+    log.info("recovery code used user_id=%d left=%d", factor.user_id, left)
 
 
 def login(
@@ -278,7 +305,7 @@ def login(
         else partial(second_factor.consume, factor=factor, proof=proof),
     )
     if secret is None and proof is not None:
-        _not_used_up(engine, throttle, client, key, factor, proof, at_login=True)
+        _refuse_unless_changed(engine, throttle, client, key, factor, proof, at_login=True)
     if secret is None:
         # The password or two-factor changed between the check and the session.
         budgeted(
@@ -349,7 +376,8 @@ def reauthenticate(
         # Used up before the change commits, so no change has to carry the proof; a change
         # that then loses a race costs this code.
         if not second_factor.consume_now(engine, factor, proof):
-            _not_used_up(engine, throttle, client, key, factor, proof, at_login=False)
+            _refuse_unless_changed(engine, throttle, client, key, factor, proof, at_login=False)
+            _changed_meanwhile("reauthenticate", caller.user_id, AccountChangedError())
         _proof_used(engine, factor, proof)
     throttle.succeeded(client.ip, key)
     return factor

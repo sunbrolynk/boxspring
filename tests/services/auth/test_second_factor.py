@@ -82,6 +82,26 @@ def test_a_missing_code_is_refused_and_counts() -> None:
     assert (refused.value.reason, refused.value.counts) == ("missing", True)
 
 
+@pytest.mark.parametrize("typed", ["", "   ", " \t\n"])
+def test_a_blank_code_is_refused_as_missing_and_counts(typed: str) -> None:
+    with pytest.raises(Refused) as refused:
+        second_factor.proof_for(on(), typed)
+    assert (refused.value.reason, refused.value.counts) == ("missing", True)
+    assert str(refused.value) == "this account needs its two-factor code"
+
+
+SPACED = ["{0} {1}", " {0}{1} ", "\t{0} {1}\n"]
+
+
+@pytest.mark.parametrize("form", SPACED)
+def test_a_code_typed_with_spaces_or_surrounding_whitespace_is_a_proof(
+    wall: None, form: str
+) -> None:
+    right = code()
+    proof = second_factor.proof_for(on(), form.format(right[:3], right[3:]))
+    assert proof.step == totp.step_at(AT)
+
+
 @pytest.mark.parametrize("typed", ["000000", "A" * 25, "12345"])
 def test_a_wrong_code_is_refused_and_counts(wall: None, typed: str) -> None:
     assert typed != code()
@@ -236,6 +256,42 @@ def test_the_first_code_of_the_waiting_secret_confirms_it_and_a_wrong_one_does_n
     assert second_factor.pending_step(waiting, code(1)) == totp.step_at(AT) + 1
     with pytest.raises(Refused):
         second_factor.pending_step(waiting, code(2))
+
+
+@pytest.mark.parametrize("form", SPACED)
+def test_the_first_code_typed_with_spaces_still_confirms_the_waiting_secret(
+    wall: None, form: str
+) -> None:
+    right = code()
+    waiting = Factor(1, "h", None, SENTINEL_SEED, 0)
+    assert second_factor.pending_step(waiting, form.format(right[:3], right[3:])) == totp.step_at(
+        AT
+    )
+
+
+@pytest.mark.parametrize(
+    ("typed", "reason"), [("", "missing"), ("   ", "missing"), ("1", "wrong_code")]
+)
+def test_a_blank_first_code_is_missing_and_a_wrong_one_is_wrong(
+    wall: None, typed: str, reason: str
+) -> None:
+    with pytest.raises(Refused) as refused:
+        second_factor.pending_step(Factor(1, "h", None, SENTINEL_SEED, 0), typed)
+    assert refused.value.reason == reason
+
+
+def test_a_refusal_after_two_factor_was_turned_off_meanwhile_writes_and_locks_nothing(
+    engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="app.auth")
+    turn_on(engine)
+    factor = factor_of(engine)
+    sql(engine, "UPDATE app_user SET totp_secret = NULL, totp_failures = 99")
+    second_factor.refused(engine, factor, Refused("wrong_code", "x"), "192.0.2.1")
+    assert failures(engine) == 99
+    assert [r.getMessage() for r in caplog.records] == [
+        "two-factor code refused reason=wrong_code user_id=1 ip=192.0.2.1 failures=-"
+    ]
 
 
 @pytest.mark.parametrize(

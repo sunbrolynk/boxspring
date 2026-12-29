@@ -117,6 +117,19 @@ def test_wrong_current_passwords_for_an_admin_token_are_throttled(
     assert right.status_code == 201
 
 
+def test_a_new_tokens_answer_is_its_list_entry_plus_the_secret(
+    browser: Server, session: dict[str, str]
+) -> None:
+    created = create(browser, session, scope="run", expires_days=7)
+    assert created.status_code == 201
+    entry = created.json()
+    secret = entry.pop("token")
+    listed = browser.http.get("/api/tokens", headers=session).json()["tokens"][-1]
+    assert list(entry.items()) == list(listed.items())
+    assert (entry["last_used_at"], entry["revoked_at"]) == (None, None)
+    assert secret.startswith(entry["display_prefix"])
+
+
 def test_a_new_token_is_shown_once_expires_in_90_days_and_the_list_never_shows_it(
     browser: Server, session: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

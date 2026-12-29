@@ -266,6 +266,20 @@ def test_with_two_factor_on_a_missing_or_wrong_code_is_401_and_only_a_missing_on
     assert log_in(browser.http, code=code(1, seed)).status_code == 204
 
 
+@pytest.mark.parametrize("typed", ["", "   "])
+def test_with_two_factor_on_a_blank_code_is_the_same_401_as_a_missing_one(
+    browser: Server, wall: None, typed: str
+) -> None:
+    seed, _codes, _confirmed = enrol(browser, session_of(log_in(browser.http)))
+    blank = log_in(browser.http, code=typed)
+    assert (blank.status_code, blank.json()) == (
+        401,
+        {"detail": "this account needs its two-factor code", "code": "CODE_REQUIRED"},
+    )
+    right = code(1, seed)
+    assert log_in(browser.http, code=f" {right[:3]} {right[3:]} ").status_code == 204
+
+
 def test_with_two_factor_on_a_wrong_password_still_gets_the_plain_login_failure(
     browser: Server, wall: None
 ) -> None:
