@@ -1,0 +1,1 @@
+- **Search queries and stray file names in the log are quoted like every other value.** A value with a space or a quote is written in double quotes (`query="tag:a b"`) and a one-word value is written bare (`query=tag:a`), instead of the Python style `query='tag:a b'`. If you grep the log for `query='`, search for `query=` instead.

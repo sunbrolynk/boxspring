@@ -1,1 +1,1 @@
-- **Log fixes.** A search query and a stray file name are quoted the same way on every line (`query="tag:a b"`) instead of two ways in one search. A file name that is not UTF-8 is written escaped instead of the whole line being lost.
+- **File names that are not UTF-8 no longer lose their log line.** A file or folder name that is not valid UTF-8 is written escaped (`bad\udce9name`) instead of the whole line being dropped.
