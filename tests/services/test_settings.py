@@ -4,6 +4,8 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 # Third party
@@ -13,10 +15,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import BOOTSTRAP_KEYS, ConfigError, SecretStr, load_settings
+from app.core.logging import configure_logging
+from app.core.logging.format import LineFormatter
 from app.db.adopt import prepare_database
 from app.services.settings import STORED_KEYS, SettingLockedError, SettingsService
 from tests.conftest import rows
-from tests.support import settings_for
+from tests.support import restored_logging, settings_for
 
 SENTINEL = "sentinel-key-6f1d2c9a"
 
@@ -242,3 +246,132 @@ def test_a_failed_seed_from_the_config_file_never_shows_the_key(
     assert SENTINEL not in str(failed.value)
     assert "settings load failed" in caplog.text
     assert SENTINEL not in caplog.text
+
+
+DIFFER = "TIMEZONE and TZ are both set and differ; TIMEZONE wins"
+JANUARY = datetime(2026, 1, 15, 12, tzinfo=UTC).timestamp()
+
+
+def line_time() -> str:
+    """The time a line logged at JANUARY shows, in whatever zone logging uses now."""
+    record = logging.makeLogRecord({"name": "app.t", "msg": "x"})
+    record.created = JANUARY
+    return LineFormatter().format(record)[1:26]
+
+
+def loaded(engine: Engine, tmp_path: Path, env: dict[str, str]) -> SettingsService:
+    service = SettingsService(engine, env=env)
+    service.load(settings_for(tmp_path, **env))
+    return service
+
+
+@pytest.mark.parametrize(
+    ("env", "zone", "source", "differ"),
+    [
+        ({}, "", "stored", 0),
+        ({"TIMEZONE": "Europe/London"}, "Europe/London", "env", 0),
+        ({"TZ": "America/New_York"}, "America/New_York", "env", 0),
+        ({"TZ": "Europe/London", "TIMEZONE": "Europe/London"}, "Europe/London", "env", 0),
+        ({"TZ": ":Europe/London", "TIMEZONE": "Europe/London"}, "Europe/London", "env", 0),
+        ({"TZ": "America/New_York", "TIMEZONE": "Europe/London"}, "Europe/London", "env", 1),
+    ],
+)
+def test_the_zone_follows_the_environment_and_a_disagreement_warns_once_per_start(
+    engine: Engine,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    env: dict[str, str],
+    zone: str,
+    source: str,
+    differ: int,
+) -> None:
+    for _start in range(2):
+        service = loaded(engine, tmp_path, env)
+        assert (service.current.timezone, service.sources["TIMEZONE"]) == (zone, source)
+    warned = [r for r in caplog.records if DIFFER in r.getMessage()]
+    assert len(warned) == 2 * differ
+    assert all(r.levelno == logging.WARNING for r in warned)
+
+
+@pytest.mark.parametrize("variable", ["TZ", "TIMEZONE"])
+def test_a_zone_set_in_the_environment_cannot_be_changed_and_says_by_which_variable(
+    engine: Engine, tmp_path: Path, caplog: pytest.LogCaptureFixture, variable: str
+) -> None:
+    service = loaded(engine, tmp_path, {variable: "America/New_York"})
+    assert (
+        f"setting {variable} is set in the environment and overrides the stored value; "
+        "change or unset it there"
+    ) in [r.getMessage() for r in caplog.records]
+    with pytest.raises(SettingLockedError, match=f"set in the environment by {variable};"):
+        service.update({"TIMEZONE": "Europe/London"})
+    assert "TIMEZONE" not in stored(tmp_path)
+
+
+def test_a_stored_zone_this_machine_does_not_know_warns_and_uses_the_system_zone(
+    engine: Engine, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    loaded(engine, tmp_path, {})
+    set_row(tmp_path, "TIMEZONE", '"Mars/Olympus_Mons"')
+    service = loaded(engine, tmp_path, {})
+    assert service.current.timezone == ""
+    assert service.timezone()["source"] == "system"
+    [warning] = [r.getMessage() for r in caplog.records if "stored TIMEZONE" in r.getMessage()]
+    assert warning.endswith('stored="Mars/Olympus_Mons"')
+
+
+@pytest.mark.parametrize("text", ["null", "5", "[]"])
+def test_a_stored_zone_that_is_not_text_is_a_config_error_naming_timezone(
+    engine: Engine, tmp_path: Path, text: str
+) -> None:
+    loaded(engine, tmp_path, {})
+    set_row(tmp_path, "TIMEZONE", text)
+    with pytest.raises(ConfigError, match="TIMEZONE"):
+        loaded(engine, tmp_path, {})
+
+
+def test_a_changed_zone_shows_in_the_next_line_without_a_restart(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service = loaded(engine, tmp_path, {})
+    service.update({"TIMEZONE": "America/New_York"})
+    assert line_time() == "2026-01-15T07:00:00-05:00"
+    service.update({"TIMEZONE": "Europe/London"})
+    assert line_time() == "2026-01-15T12:00:00+00:00"
+    assert stored(tmp_path)["TIMEZONE"] == "Europe/London"
+
+
+def formatted_now(message: str) -> str:
+    return LineFormatter().format(logging.makeLogRecord({"name": "app.t", "msg": message}))
+
+
+def test_the_loaded_api_key_never_shows_in_a_line(engine: Engine, tmp_path: Path) -> None:
+    assert SENTINEL in formatted_now(f"sent key={SENTINEL}")
+    service = SettingsService(engine, env={})
+    service.load(settings_for(tmp_path, NHENTAI_API_KEY=SENTINEL))
+    line = formatted_now(f"upstream echoed {SENTINEL} back")
+    assert SENTINEL not in line and line.endswith("upstream echoed *** back")
+
+
+def live_rotation() -> tuple[int, int]:
+    [server] = [h for h in logging.getLogger().handlers if type(h) is RotatingFileHandler]
+    return server.maxBytes, server.backupCount
+
+
+def test_server_log_size_and_count_reach_the_running_handler_on_load_and_change(
+    engine: Engine, tmp_path: Path
+) -> None:
+    with restored_logging():
+        configure_logging(False, tmp_path / "log")
+        service = loaded(engine, tmp_path, {})
+        service.update({"SERVER_LOG_MB": 1, "SERVER_LOG_FILES": 2})
+        assert live_rotation() == (1048576, 2)
+        service = loaded(engine, tmp_path, {})
+        assert live_rotation() == (1048576, 2)
+        service.update({"SERVER_LOG_MB": 3, "SERVER_LOG_FILES": 4})
+        assert live_rotation() == (3145728, 4)
+
+
+def test_with_both_variables_set_the_lock_names_timezone(engine: Engine, tmp_path: Path) -> None:
+    service = loaded(engine, tmp_path, {"TZ": "America/New_York", "TIMEZONE": "Europe/London"})
+    with pytest.raises(SettingLockedError, match="set in the environment by TIMEZONE;"):
+        service.update({"TIMEZONE": "Asia/Tokyo"})

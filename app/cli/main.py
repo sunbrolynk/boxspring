@@ -45,9 +45,10 @@ from collections.abc import Sequence
 # Internal
 from app.cli import accounts, runs, serve
 from app.core.config import ConfigError, load_settings
-from app.core.logging import configure_logging
+from app.core.logging import Op, bound, configure_logging
 from app.services.runs.execute import RunOutcome
 from app.services.runs.spec import RunSpec
+from app.services.settings import apply_logging
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -81,11 +82,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as error:
             # The message names the rule, never the value given.
             parser.error(f"argument {'--tags' if args.tags else '--ids'}: {error}")
+    # The command's own start and end lines are this op's pair. Not for serve: every request
+    # would inherit the actor and op.
+    if args.command == "serve":
+        return _command(args, spec)
+    name = " ".join(filter(None, (args.command, getattr(args, "action", None))))
+    with bound(Op(name), "cli"):
+        return _command(args, spec)
+
+
+def _command(args: argparse.Namespace, spec: RunSpec | None) -> int:
     configure_logging()
     try:
         loaded = load_settings()
     except ConfigError as error:
         return _early_failure(args, spec, "settings invalid", error)
+    apply_logging(loaded)
     try:
         configure_logging(loaded.debug, loaded.log_path)
     except OSError as error:

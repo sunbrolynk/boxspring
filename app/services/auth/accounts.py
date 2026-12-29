@@ -16,6 +16,7 @@ from typing import Any, NoReturn
 from sqlalchemy import Connection, Engine, exists, insert, literal, select, update
 
 # Internal
+from app.core.logging import budgeted
 from app.db.app_models import AppUser
 from app.db.session import write
 from app.services.auth import credentials, passwords, second_factor
@@ -152,7 +153,14 @@ def check_login(
 
 def _login_failed(throttle: Throttle, client: Client, key: str, reason: str, user: str) -> NoReturn:
     throttle.failed(client.ip, key)
-    log.warning("login failed reason=%s user=%s ip=%s", reason, user, client.ip)
+    budgeted(
+        log,
+        second_factor.REFUSED_SIGN_IN,
+        "login failed reason=%s user=%s ip=%s",
+        reason,
+        user,
+        client.ip,
+    )
     raise LoginFailedError
 
 
@@ -273,8 +281,12 @@ def login(
         _not_used_up(engine, throttle, client, key, factor, proof, at_login=True)
     if secret is None:
         # The password or two-factor changed between the check and the session.
-        log.warning(
-            "login failed reason=credentials_changed user_id=%d ip=%s", factor.user_id, client.ip
+        budgeted(
+            log,
+            second_factor.REFUSED_SIGN_IN,
+            "login failed reason=credentials_changed user_id=%d ip=%s",
+            factor.user_id,
+            client.ip,
         )
         raise LoginFailedError
     throttle.succeeded(client.ip, key)
@@ -306,7 +318,13 @@ def _checked_password(
         or passwords.check_password(current, factor.password_hash) != Check.MATCH
     ):
         throttle.failed(client.ip, username_key(caller.username))
-        log.warning("password confirmation refused user_id=%d ip=%s", caller.user_id, client.ip)
+        budgeted(
+            log,
+            second_factor.REFUSED_SIGN_IN,
+            "password confirmation refused user_id=%d ip=%s",
+            caller.user_id,
+            client.ip,
+        )
         raise CurrentPasswordError
     return factor
 

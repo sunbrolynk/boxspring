@@ -1,8 +1,11 @@
 # Standard library
+import importlib
+import logging
 import sqlite3
 import threading
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 # Third party
 import pytest
@@ -131,3 +134,28 @@ def test_a_plain_transaction_still_begins_deferred(tmp_path: Path) -> None:
         engine.dispose()
         other.dispose()
     assert rows(path, "SELECT n FROM t") == [(1,)]
+
+
+session_module = importlib.import_module("app.db.session")
+
+
+@pytest.mark.parametrize(("held", "warned"), [(1.0, False), (1.001, True)])
+def test_only_a_write_held_over_a_second_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    held: float,
+    warned: bool,
+) -> None:
+    readings = iter([0.0, held])
+    monkeypatch.setattr(session_module, "time", SimpleNamespace(monotonic=lambda: next(readings)))
+    engine = make_engine(tmp_path / "db.sqlite")
+    try:
+        with write(engine) as connection:
+            connection.execute(text("CREATE TABLE t (x INTEGER)"))
+    finally:
+        engine.dispose()
+    slow = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert [m.startswith("database write slow duration_ms=100") for m in slow] == (
+        [True] if warned else []
+    )

@@ -1,12 +1,15 @@
 # Standard library
 import logging
 import os
+import zoneinfo
+from collections.abc import Iterator
 from pathlib import Path
 
 # Third party
 import pytest
 
 # Internal
+from app.core import config
 from app.core.config import (
     IGNORED_KEYS,
     LOOPBACK_NAMES,
@@ -527,3 +530,96 @@ def test_the_server_answers_to_loopback_plus_allowed_hosts_or_any_name_only_beyo
     env: dict[str, str], expected: list[str], tmp_path: Path
 ) -> None:
     assert allowed_hosts(load_settings(env, tmp_path / "absent.toml")) == expected
+
+
+ODD_ZONE_FILES = (
+    "localtime",
+    "posixrules",
+    "Factory",
+    "../x",
+    "A" * 65,
+    "B" * 64,
+    "EST5EDT,M3.2.0,M11.1.0",
+)
+
+
+@pytest.fixture
+def zone_files(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A zone database that also holds files only one rule each refuses, so each refusal
+    below proves the rule it was written for."""
+    real = zoneinfo.available_timezones()
+    monkeypatch.setattr(zoneinfo, "available_timezones", lambda: real | set(ODD_ZONE_FILES))
+    config._zone_names.cache_clear()
+    yield
+    config._zone_names.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("env", "zone"),
+    [
+        ({}, ""),
+        ({"TIMEZONE": "Europe/London"}, "Europe/London"),
+        ({"TZ": "America/New_York"}, "America/New_York"),
+        ({"TZ": "Europe/London", "TIMEZONE": "Europe/London"}, "Europe/London"),
+        ({"TZ": "America/New_York", "TIMEZONE": "Europe/London"}, "Europe/London"),
+        ({"TZ": ":America/New_York"}, "America/New_York"),
+    ],
+)
+def test_timezone_comes_from_timezone_then_tz_then_nothing(
+    tmp_path: Path, env: dict[str, str], zone: str
+) -> None:
+    assert load_settings(env, tmp_path / "absent.toml").timezone == zone
+
+
+@pytest.mark.parametrize("variable", ["TZ", "TIMEZONE"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "america/new_york",
+        "America",
+        "localtime",
+        "posixrules",
+        "Factory",
+        "../x",
+        "A" * 65,
+        "EST5EDT,M3.2.0,M11.1.0",
+    ],
+)
+def test_a_name_that_is_no_zone_is_refused_naming_the_variable(
+    tmp_path: Path, zone_files: None, variable: str, name: str
+) -> None:
+    with pytest.raises(ConfigError, match=f"^{variable} must be a time zone name"):
+        load_settings({variable: name}, tmp_path / "absent.toml")
+
+
+@pytest.mark.parametrize("variable", ["TZ", "TIMEZONE"])
+@pytest.mark.parametrize("name", ["America/New_York", "UTC", "B" * 64])
+def test_a_zone_the_database_spells_that_way_is_taken(
+    tmp_path: Path, zone_files: None, variable: str, name: str
+) -> None:
+    assert load_settings({variable: name}, tmp_path / "absent.toml").timezone == name
+
+
+def test_only_tz_has_its_leading_colon_stripped(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="^TIMEZONE "):
+        load_settings({"TIMEZONE": ":America/New_York"}, tmp_path / "absent.toml")
+
+
+@pytest.mark.parametrize(
+    ("key", "taken", "refused"),
+    [
+        ("SERVER_LOG_MB", ("1", "100"), ("0", "101")),
+        ("SERVER_LOG_FILES", ("1", "20"), ("0", "21")),
+        ("SECURITY_LOG_DAYS", ("0", "7", "3650"), ("6", "3651", "-1")),
+        ("LOG_MAX_MB", ("0", "1024"), ("-1",)),
+    ],
+)
+def test_log_limits_are_taken_inside_their_range_and_refused_outside(
+    tmp_path: Path, key: str, taken: tuple[str, ...], refused: tuple[str, ...]
+) -> None:
+    for value in taken:
+        settings = load_settings({key: value}, tmp_path / "absent.toml")
+        assert getattr(settings, key.lower()) == int(value)
+    for value in refused:
+        with pytest.raises(ConfigError, match=f"^{key} must be"):
+            load_settings({key: value}, tmp_path / "absent.toml")

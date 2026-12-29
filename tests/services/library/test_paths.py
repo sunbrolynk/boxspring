@@ -307,7 +307,18 @@ def test_rust_files_beside_a_slashless_library_path_raise_a_warning(
     [record] = caplog.records
     assert record.levelno == logging.WARNING
     assert "found 1 galleries or folders beside the library" in record.getMessage()
-    assert f"library={library} example={stray!r}" in record.getMessage()
+    assert f"library={library} example=" in record.getMessage()
+
+
+def test_a_stray_name_with_a_space_is_quoted_as_every_line_quotes_a_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    library = tmp_path / "library"
+    library.mkdir()
+    (tmp_path / "library300000 x.cbz").write_bytes(b"")
+    warn_rust_files_beside(library)
+    [record] = caplog.records
+    assert record.getMessage().endswith(' example="library300000 x.cbz"')
 
 
 @pytest.mark.parametrize(

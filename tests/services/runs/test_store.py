@@ -16,6 +16,7 @@ from sqlalchemy import Engine
 
 # Internal
 from app.core.config import ConfigError, Settings
+from app.core.logging import current_actor
 from app.db.adopt import prepare_database
 from app.services.runs import store
 from app.services.runs.spec import RunSpec
@@ -313,3 +314,35 @@ def test_a_stored_source_no_run_could_use_is_a_config_error(source: str) -> None
         store.spec_from_row("download", source, '{"overrides": {}}')
     spec = store.spec_from_row("download", '{"ids": [5]}', '{"overrides": {}}')
     assert spec.ids == (5,)
+
+
+@pytest.mark.parametrize("found", [0, 2])
+def test_recovery_logs_one_start_and_one_end_with_how_many_runs_it_found(
+    engine: Engine,
+    settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    found: int,
+) -> None:
+    caplog.set_level(logging.INFO)
+    for gallery in range(found):
+        started_run(engine, settings, (300000 + gallery,))
+    actors: list[str | None] = []
+    real = store._recover
+
+    def watched(target: Engine) -> list[int]:
+        actors.append(current_actor.get())
+        return real(target)
+
+    monkeypatch.setattr(store, "_recover", watched)
+    assert len(store.recover_runs(engine)) == found
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("recovery ")]
+    assert lines[0] == "recovery start" and len(lines) == 2
+    assert lines[1].startswith("recovery end outcome=success duration_ms=")
+    assert lines[1].endswith(f" found={found}")
+    assert actors == ["recovery"] and current_actor.get() is None
+
+
+def test_each_loop_outcome_word_is_counted_under_its_own_column() -> None:
+    counts = Counter({"saved": 1, "skipped": 2, "not found": 3, "failed": 4, "other": 9})
+    assert store.counted(counts) == {"saved": 1, "skipped": 2, "not_found": 3, "failed": 4}

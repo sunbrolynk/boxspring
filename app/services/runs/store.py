@@ -19,7 +19,7 @@ from sqlalchemy import Connection, Engine, Row, delete, func, insert, select, up
 # Internal
 from app.core.config import ConfigError, Settings, parse_setting
 from app.core.files import remove_regular
-from app.core.logging import log_failure
+from app.core.logging import log_failure, operation
 from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
 from app.db.session import write
 from app.services.library.paths import split_folder
@@ -111,6 +111,11 @@ def set_item(
         )
 
 
+def counted(counts: Counter[str]) -> dict[str, int]:
+    """The loop's counts by outcome word, as app_run's count columns."""
+    return {column: counts[word] for word, column in (*ITEM_STATUS.items(), ("failed", "failed"))}
+
+
 def finish_run(
     engine: Engine, run_id: int, status: str, counts: Counter[str], error: str | None
 ) -> None:
@@ -118,15 +123,7 @@ def finish_run(
         connection.execute(
             update(AppRun)
             .where(AppRun.id == run_id)
-            .values(
-                status=status,
-                saved=counts["saved"],
-                skipped=counts["skipped"],
-                not_found=counts["not found"],
-                failed=counts["failed"],
-                finished_at=utc_now(),
-                error=error,
-            )
+            .values(status=status, **counted(counts), finished_at=utc_now(), error=error)
         )
 
 
@@ -284,6 +281,13 @@ def recover_runs(engine: Engine) -> list[int]:
     under a name of its own; its pages stay for the next run to reuse. The run's counts are
     rebuilt from its galleries.
     """
+    with operation("recovery", "recovery", logger=log) as op:
+        ids = _recover(engine)
+        op.set(found=len(ids))
+    return ids
+
+
+def _recover(engine: Engine) -> list[int]:
     with engine.connect() as connection:
         runs = connection.execute(
             select(AppRun.id, AppRun.options_json).where(AppRun.status == "running")

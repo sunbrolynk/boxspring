@@ -29,12 +29,16 @@ from sqlalchemy import (
 )
 
 # Internal
+from app.core.logging import budgeted
 from app.db.app_models import AppRecoveryCode, AppUser
 from app.db.session import write
 from app.services.auth import credentials, totp
 from app.services.auth.errors import TwoFactorStateError
 
 log = logging.getLogger("app.auth")
+
+# One budget for the refused password and code warnings.
+REFUSED_SIGN_IN = "refused sign-in"
 
 LOCK_AFTER = 100
 RECOVERY_CODE_COUNT = 10
@@ -234,7 +238,9 @@ def refused(engine: Engine, factor: Factor, refusal: Refused, ip: str) -> None:
             failures = connection.execute(
                 select(AppUser.totp_failures).where(AppUser.id == factor.user_id)
             ).scalar()
-    log.warning(
+    budgeted(
+        log,
+        REFUSED_SIGN_IN,
         "two-factor code refused reason=%s user_id=%d ip=%s failures=%s",
         refusal.reason,
         factor.user_id,
@@ -286,7 +292,7 @@ def start(engine: Engine, user_id: int, username: str) -> tuple[str, str]:
         ).rowcount
     if started != 1:
         raise TwoFactorStateError("two-factor is already on; turn it off to set it up again")
-    log.info("two-factor setup started user_id=%d", user_id)
+    log.info("two-factor secret issued, waiting for its first code user_id=%d", user_id)
     return secret, totp.otpauth_uri(secret, username)
 
 

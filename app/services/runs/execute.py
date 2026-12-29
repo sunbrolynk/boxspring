@@ -8,6 +8,7 @@ line and one done line and never raises: every ending is a RunOutcome with its e
 import enum
 import logging
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
@@ -21,7 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app.core.cancel import RunCancelledError, raise_if_stopped
 from app.core.config import Settings
-from app.core.logging import log_failure
+from app.core.logging import SLOW_GALLERY_SECONDS, elapsed_ms, fields_text, log_failure
 from app.services.library import LibraryError
 from app.services.library.archive import Outcome, archive_gallery
 from app.services.library.pages import Pause
@@ -205,6 +206,7 @@ def _loop(
         for position, gallery_id in enumerate(result.ids):
             raise_if_stopped(stop, "stop requested; the remaining galleries were not tried")
             _item(engine, run_id, gallery_id, "started")
+            started = time.monotonic()
             try:
                 outcome = process(gallery_id)
             except RUN_STOPPING_ERRORS as error:
@@ -224,6 +226,10 @@ def _loop(
             else:
                 result.counts[outcome] += 1
                 _item(engine, run_id, gallery_id, store.ITEM_STATUS[outcome])
+            finally:
+                seconds = time.monotonic() - started
+                if seconds > SLOW_GALLERY_SECONDS:
+                    log.warning("gallery slow id=%d duration_ms=%d", gallery_id, seconds * 1000)
     result.completed = True
     if result.counts["failed"] or result.truncated:
         result.outcome = RunOutcome.FAILED
@@ -293,15 +299,20 @@ def log_run_start(kind: str) -> None:
 
 
 def log_run_done(kind: str, result: RunResult) -> None:
-    """The run's one end line, whichever way it ended."""
-    log.info(
-        "%s run done ids=%d truncated=%s %s outcome=%s",
-        kind,
-        len(result.ids),
-        result.truncated,
-        dict(result.counts),
-        result.outcome.word,
+    """The run's one end line, whichever way it ended; the duration is its operation's.
+
+    Raises RuntimeError when the run has no operation to time.
+    """
+    names, values = fields_text(
+        {
+            "ids": len(result.ids),
+            "truncated": result.truncated,
+            **store.counted(result.counts),
+            "duration_ms": elapsed_ms(),
+            "outcome": result.outcome.word,
+        }
     )
+    log.info("%s run done" + names, kind, *values)
 
 
 def crashed(kind: str, error: BaseException) -> str:

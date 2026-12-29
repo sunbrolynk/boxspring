@@ -19,6 +19,9 @@ EGRESS = "app/services/nhentai/client.py"
 EGRESS_ROOTS = ("app", "migrations", "scripts")
 ROUTES = "app/api/routes"
 HTTP = ("fastapi", "starlette")
+LOGGING = "app/core/logging"
+# Building these anywhere else would write lines past the one formatter that redacts them.
+LOG_BUILDERS = ("Formatter", "Handler", "FileHandler", "StreamHandler", "RotatingFileHandler")
 # What each layer must never import: api -> services -> db, core under all of them.
 LAYER_BANS = {
     "app/api": ("app.db", "app.cli", "app.main"),
@@ -102,11 +105,54 @@ def route_gaps(root: Path) -> list[str]:
     return found
 
 
+def called_name(node: ast.Call) -> str | None:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return None
+
+
+def log_builders(root: Path) -> list[str]:
+    """Formatters and handlers built outside the logging package."""
+    found = []
+    for path in python_files(root, ("app",)):
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(LOGGING + "/"):
+            continue
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            if isinstance(node, ast.Call) and called_name(node) in LOG_BUILDERS:
+                found.append(f"{relative}:{node.lineno} builds {called_name(node)}")
+    return found
+
+
+def context_drops(root: Path) -> list[str]:
+    """A .submit( whose first argument is not a copied context's run, so the thread's lines
+    would lose their req, op and actor."""
+    found = []
+    for path in python_files(root, ("app",)):
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            if not (isinstance(node, ast.Call) and called_name(node) == "submit"):
+                continue
+            target = node.args[0] if node.args else None
+            carried = (
+                isinstance(target, ast.Attribute)
+                and target.attr == "run"
+                and isinstance(target.value, ast.Call)
+                and called_name(target.value) == "copy_context"
+            )
+            if not carried:
+                found.append(f"{path.relative_to(root).as_posix()}:{node.lineno}")
+    return found
+
+
 def test_the_repository_keeps_every_rule() -> None:
     assert too_long(ROOT) == []
     assert crossings(ROOT) == []
     assert egress_leaks(ROOT) == []
     assert route_gaps(ROOT) == []
+    assert log_builders(ROOT) == []
+    assert context_drops(ROOT) == []
 
 
 def test_the_checks_see_the_repository() -> None:
@@ -243,3 +289,52 @@ def test_a_route_package_missing_a_part_or_holding_models_is_found(
         write(tmp_path, f"{ROUTES}/things/{name}", text)
     found = route_gaps(tmp_path)
     assert len(found) == 1 and found[0].endswith(gap)
+
+
+@pytest.mark.parametrize(
+    ("source", "built"),
+    [
+        ("import logging\nf = logging.Formatter('%(message)s')\n", "Formatter"),
+        ("from logging import FileHandler\nh = FileHandler('x.log')\n", "FileHandler"),
+        ("import logging\nh = logging.StreamHandler()\n", "StreamHandler"),
+        ("import logging.handlers as h\nx = h.RotatingFileHandler('x')\n", "RotatingFileHandler"),
+    ],
+)
+def test_a_formatter_or_handler_built_outside_the_logging_package_is_found(
+    tmp_path: Path, source: str, built: str
+) -> None:
+    write(tmp_path, "app/services/x.py", source)
+    write(tmp_path, f"{LOGGING}/handlers.py", source)
+    assert log_builders(tmp_path) == [f"app/services/x.py:2 builds {built}"]
+
+
+def test_using_the_logging_package_or_getlogger_is_allowed(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        "app/services/x.py",
+        "import logging\nfrom app.core.logging import prepared\nlog = logging.getLogger(__name__)\n",
+    )
+    assert log_builders(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "pool.submit(work, 1)",
+        "pool.submit(context.run, work)",
+        "pool.submit(copy_context, work)",
+        "pool.submit()",
+    ],
+)
+def test_a_submit_that_drops_the_context_is_found(tmp_path: Path, call: str) -> None:
+    write(tmp_path, "app/services/x.py", f"x = 1\n{call}\n")
+    assert context_drops(tmp_path) == ["app/services/x.py:2"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["pool.submit(contextvars.copy_context().run, work, 1)", "pool.submit(copy_context().run, f)"],
+)
+def test_a_submit_that_carries_a_copied_context_is_allowed(tmp_path: Path, call: str) -> None:
+    write(tmp_path, "app/services/x.py", f"{call}\n")
+    assert context_drops(tmp_path) == []

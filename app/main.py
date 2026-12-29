@@ -19,7 +19,7 @@ from sqlalchemy import Engine
 # Internal
 from app import __version__
 from app.api import errors
-from app.api.middleware import AuthGate, Guard, HostCheck
+from app.api.middleware import AuthGate, Guard, HostCheck, WriteOperation
 from app.api.routes.account.router import router as account_router
 from app.api.routes.health.router import router as health_router
 from app.api.routes.runs.router import router as runs_router
@@ -113,6 +113,7 @@ def create_app(
     )
     for router in routers:
         app.include_router(router, prefix=API_PREFIX)
+    app.add_middleware(WriteOperation)
     app.add_middleware(AuthGate)
     current = settings.current
     app.add_middleware(HostCheck, allowed_hosts=allowed_hosts(current))

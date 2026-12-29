@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app import __version__
 from app.core.config import MAX_WORKERS, ConfigError, SecretStr
-from app.core.logging import log_failure
+from app.core.logging import log_failure, operation
 from app.db.session import write
 from app.services.auth import setup
 from app.services.auth.accounts import Client
@@ -138,21 +138,25 @@ class Runtime:
 
     def prune(self) -> None:
         """Drop old run history and ended sessions; a database failure is logged, not raised."""
-        try:
-            with write(self.engine) as connection:
-                prune_sessions(connection)
-        except SQLAlchemyError as error:
-            log_failure(log, "session prune failed", error)
-        settings = self.settings.current
-        try:
-            store.prune(
-                self.engine,
-                settings.history_keep_days,
-                settings.history_keep_runs,
-                settings.log_path,
-            )
-        except SQLAlchemyError as error:
-            log_failure(log, "run history prune failed", error)
+        with operation("prune", "server", logger=log) as op:
+            try:
+                with write(self.engine) as connection:
+                    op.set(sessions=prune_sessions(connection))
+            except SQLAlchemyError as error:
+                log_failure(log, "session prune failed", error)
+                op.failed("session prune failed")
+            settings = self.settings.current
+            try:
+                runs = store.prune(
+                    self.engine,
+                    settings.history_keep_days,
+                    settings.history_keep_runs,
+                    settings.log_path,
+                )
+                op.set(runs=len(runs))
+            except SQLAlchemyError as error:
+                log_failure(log, "run history prune failed", error)
+                op.failed("run history prune failed")
 
     def close(self) -> None:
         self.worker.stop(WORKER_STOP_SECONDS)
@@ -183,6 +187,7 @@ class Runtime:
             "log_dir": str(self.settings.current.log_path),
             "uptime_seconds": int(self._clock() - self._started),
             "nhentai_key_state": self.pacer.key_state.value,
+            "timezone": self.settings.timezone(),
         }
 
     def enqueue(
@@ -200,13 +205,17 @@ class Runtime:
                 tags=None if tags is None else tuple(tags),
                 overrides=dict(overrides),
             )
-        except TooManyIdsError:
+            effective = spec.settings(self.settings.current)
+            if store.count_queued(self.engine) >= MAX_QUEUED_RUNS:
+                raise QueueFullError(f"{MAX_QUEUED_RUNS} runs are already queued")
+        except TooManyIdsError as error:
+            log_failure(log, "run refused", error, level=logging.WARNING, kind=kind)
             raise
-        except ValueError as error:
-            raise ConfigError(str(error)) from None
-        effective = spec.settings(self.settings.current)
-        if store.count_queued(self.engine) >= MAX_QUEUED_RUNS:
-            raise QueueFullError(f"{MAX_QUEUED_RUNS} runs are already queued")
+        except (ValueError, ConfigError, QueueFullError) as error:
+            log_failure(log, "run refused", error, level=logging.WARNING, kind=kind)
+            if isinstance(error, ValueError):
+                raise ConfigError(str(error)) from None
+            raise
         run_id = store.create_run(self.engine, spec, effective, "api")
         self.worker.wake()
         return self.run(run_id)
@@ -226,7 +235,9 @@ class Runtime:
         if status == "queued" and store.cancel_queued(self.engine, run_id):
             log.info("run cancelled before start run_id=%d", run_id)
         elif not self.worker.cancel(run_id):
-            raise RunStateError(f"run {run_id} is {self.run(run_id)['status']}")
+            error = RunStateError(f"run {run_id} is {self.run(run_id)['status']}")
+            log_failure(log, "run cancel refused", error, level=logging.WARNING, run_id=run_id)
+            raise error
         return self.run(run_id)
 
     def run_log(self, run_id: int, offset: int) -> tuple[bytes, int]:

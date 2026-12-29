@@ -30,7 +30,7 @@ from app.services.auth.errors import (
 from app.services.auth.scopes import Scope
 from app.services.auth.throttle import Throttle
 from tests.conftest import AT, SENTINEL_SEED, FakeClock, code
-from tests.services.auth.conftest import sql, turn_on
+from tests.services.auth.conftest import spend_sign_in_budget, sql, turn_on
 from tests.support import OWNER, OWNER_PASSWORD, cheap_owner_hash
 
 CLIENT = Client("192.0.2.7", "test-browser")
@@ -145,6 +145,21 @@ def test_an_unreadable_stored_hash_refuses_the_login_with_a_warning_naming_the_u
     assert sql(engine, "SELECT count(*) FROM app_token") == [(0,)]
 
 
+def test_an_unreadable_stored_hash_is_logged_even_when_the_sign_in_budget_is_spent(
+    engine: Engine, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    sql(engine, "UPDATE app_user SET password_hash = 'plaintext password'")
+    spend_sign_in_budget(10)
+    caplog.clear()
+    with pytest.raises(LoginFailedError):
+        accounts.login(
+            engine, Throttle(clock), OWNER, OWNER_PASSWORD, remember=False, client=CLIENT
+        )
+    assert [r.getMessage() for r in caplog.records] == [
+        "stored password hash unreadable; login refused user_id=1"
+    ]
+
+
 def test_a_login_replaces_a_weaker_hash_with_a_current_one(
     engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
@@ -245,6 +260,23 @@ def test_a_wrong_current_password_is_refused_and_counts_toward_the_throttle(
     with pytest.raises(ThrottledError):
         accounts.change_password(engine, throttle, caller, OWNER_PASSWORD, NEW_PASSWORD, CLIENT)
     assert sql(engine, "SELECT password_hash FROM app_user") == [(cheap_owner_hash(),)]
+
+
+def test_a_refused_password_confirmation_spends_the_sign_in_budget(
+    engine: Engine, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    caller = caller_for(engine)
+    throttle = Throttle(clock)
+    refused = "password confirmation refused user_id=1 ip=192.0.2.7"
+    for spent in (0, 9):
+        spend_sign_in_budget(spent)
+        caplog.clear()
+        with pytest.raises(CurrentPasswordError):
+            accounts.change_password(
+                engine, throttle, caller, "not it at all", NEW_PASSWORD, CLIENT
+            )
+        logged = [r.getMessage() for r in caplog.records]
+        assert logged == ([refused] if spent == 0 else [])
 
 
 def test_a_new_password_breaking_a_rule_is_refused_and_nothing_changes(

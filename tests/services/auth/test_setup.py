@@ -18,7 +18,7 @@ from app.services.auth.accounts import Client
 from app.services.auth.errors import SetupClosedError, SetupCodeError, ThrottledError
 from app.services.auth.throttle import Throttle
 from tests.conftest import FakeClock
-from tests.services.auth.conftest import sql
+from tests.services.auth.conftest import spend_sign_in_budget, sql
 from tests.support import OWNER, OWNER_PASSWORD, cheap_owner_hash
 
 CLIENT = Client("192.0.2.30")
@@ -156,6 +156,22 @@ def test_a_wrong_code_is_refused_and_counts_against_the_address(
     assert sql(empty, "SELECT count(*) FROM app_user") == [(0,)]
     clock.now += 60
     claim(empty, digest, code_of(empty), throttle)
+
+
+def test_a_wrong_code_spends_the_sign_in_budget(
+    empty: Engine, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    digest = setup.write_setup_code(empty, database_path(empty))
+    throttle = Throttle(clock)
+    for spent in (0, 9):
+        spend_sign_in_budget(spent)
+        caplog.clear()
+        with pytest.raises(SetupCodeError):
+            claim(empty, digest, "A" * 20, throttle)
+        logged = [r.getMessage() for r in caplog.records]
+        assert logged == (
+            ["setup claim refused reason=wrong_code ip=192.0.2.30"] if spent == 0 else []
+        )
 
 
 def test_with_no_code_to_claim_setup_is_closed(empty: Engine, clock: FakeClock) -> None:

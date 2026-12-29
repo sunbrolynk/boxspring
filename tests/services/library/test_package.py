@@ -3,15 +3,17 @@ import errno
 import logging
 import os
 import stat
+import time
 import zipfile
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # Third party
 import pytest
 
-from app.services.library import LibraryError
-
 # Internal
+from app.core.logging import set_zone
+from app.services.library import LibraryError, package
 from app.services.library.package import build_cbz, keep_or_clean
 from app.services.library.pages import page_name
 from tests.conftest import FIXTURES, image_bytes
@@ -436,3 +438,12 @@ def test_an_old_temp_left_in_the_work_folder_is_removed_and_cleanup_empties_it(
     keep_or_clean(work, names, COMICINFO, cleanup=True)
     assert not work.exists()
     assert zipfile.is_zipfile(final)
+
+
+def test_cbz_entry_times_stay_in_the_process_zone_whatever_timezone_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process_local = time.struct_time((2026, 1, 15, 12, 0, 0, 3, 15, 0))
+    monkeypatch.setattr(time, "localtime", lambda *_args: process_local)
+    set_zone(ZoneInfo("Pacific/Kiritimati"))
+    assert package._entry("x.jpg").date_time == (2026, 1, 15, 12, 0, 0)

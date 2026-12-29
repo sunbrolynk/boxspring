@@ -16,6 +16,7 @@ import unicodedata
 from pathlib import Path
 
 # Internal
+from app.core.logging import fields_text
 from app.services.library import LibraryError
 
 log = logging.getLogger(__name__)
@@ -169,11 +170,10 @@ def warn_rust_files_beside(library: Path) -> None:
         log.info("folder beside the library not checked for Rust files reason=%s", error.strerror)
         return
     if strays:
+        names, values = fields_text({"library": library, "example": strays[0]})
         log.warning(
             "found %d galleries or folders beside the library, left by a LIBRARY_PATH without "
-            "a trailing slash; move them into the library or they are downloaded again "
-            "library=%s example=%r",
+            "a trailing slash; move them into the library or they are downloaded again" + names,
             len(strays),
-            library,
-            strays[0],
+            *values,
         )

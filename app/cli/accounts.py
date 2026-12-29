@@ -12,7 +12,7 @@ from sqlalchemy import Engine
 # Internal
 from app.cli.shared import EXIT_SETUP, guarded, open_store
 from app.core.config import ConfigError, Settings
-from app.core.logging import log_failure
+from app.core.logging import elapsed_ms, fields_text, log_failure
 from app.core.validation import MAX_SQLITE_INTEGER, is_row_id, parse_decimal
 from app.services.auth import accounts, credentials
 from app.services.auth.errors import (
@@ -130,10 +130,15 @@ def _token(args: argparse.Namespace, engine: Engine) -> None:
         raise RefusedError(f"no live token {args.id}")
 
 
+def _audit(event: str, **fields: object) -> None:
+    names, values = fields_text(fields)
+    audit.info(event + names, *values)
+
+
 def account_command(args: argparse.Namespace, loaded: Settings) -> int:
     """A user or token command; it writes beside a running server, so it takes no lock."""
     name = f"{args.command} {args.action}"
-    audit.info("cli command start command=%s", name)
+    _audit("cli command start", command=name)
 
     def body() -> int:
         with open_store(loaded, lock=False) as (engine, _service):
@@ -141,15 +146,27 @@ def account_command(args: argparse.Namespace, loaded: Settings) -> int:
                 (_user if args.command == "user" else _token)(args, engine)
             except REFUSALS as error:
                 log_failure(
-                    audit, "cli command refused", error, level=logging.WARNING, command=name
+                    audit,
+                    "cli command refused",
+                    error,
+                    level=logging.WARNING,
+                    command=name,
+                    duration_ms=elapsed_ms(),
                 )
                 return EXIT_REFUSED
-        audit.info("cli command done command=%s", name)
+        _audit("cli command done", command=name, duration_ms=elapsed_ms())
         return 0
 
     def failed(error: BaseException, outcome: RunOutcome) -> int:
         crashed = outcome is RunOutcome.CRASHED
-        log_failure(audit, "cli command failed", error, exc_info=crashed, command=name)
+        log_failure(
+            audit,
+            "cli command failed",
+            error,
+            exc_info=crashed,
+            command=name,
+            duration_ms=elapsed_ms(),
+        )
         return outcome.exit_code
 
     return guarded(body, failed)
@@ -158,6 +175,6 @@ def account_command(args: argparse.Namespace, loaded: Settings) -> int:
 def account_setup_failed(args: argparse.Namespace, error: BaseException) -> int:
     """A failure before the command could log its start: both lines are logged here."""
     name = f"{args.command} {args.action}"
-    audit.info("cli command start command=%s", name)
+    _audit("cli command start", command=name)
     log_failure(audit, "cli command failed", error, command=name)
     return EXIT_SETUP
