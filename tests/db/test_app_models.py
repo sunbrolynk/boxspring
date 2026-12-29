@@ -143,8 +143,9 @@ def test_downgrading_from_head_raises_and_leaves_the_app_tables(tmp_path: Path) 
         "app_run_item",
         "app_user",
         "app_token",
+        "app_recovery_code",
     }
-    assert rows(path, "SELECT version_num FROM alembic_version") == [("0003",)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0004",)]
 
 
 APP_ROWS = {
@@ -184,6 +185,60 @@ def test_upgrading_from_0002_to_0003_keeps_the_rust_state_and_every_app_row(
     assert rows(path, "SELECT version_num FROM alembic_version") == [("0003",)]
     assert {"app_user", "app_token"} <= app_tables(path)
     assert rows(path, "SELECT count(*) FROM app_user") == [(0,)]
+
+
+AUTH_ROWS = {
+    "app_user": "SELECT id, username, username_key, password_hash, role, password_changed_at, "
+    "created_at, updated_at FROM app_user ORDER BY id",
+    "app_token": "SELECT * FROM app_token ORDER BY id",
+}
+
+
+def test_upgrading_from_0003_to_0004_keeps_every_row_and_leaves_two_factor_off(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "db.sqlite"
+    upgrade(path, BASELINE_REVISION)
+    rust = build_rust_db(tmp_path / "rust.sqlite")
+    upgrade(path, "0003")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("ATTACH DATABASE ? AS rust", (str(rust),))
+        for table in TABLE_NAMES:
+            conn.execute(f"INSERT INTO {table} SELECT * FROM rust.{table}")
+        conn.execute("INSERT INTO app_setting (key, value, updated_at) VALUES ('X', '1', 't')")
+        conn.execute(
+            "INSERT INTO app_user (username, username_key, password_hash, password_changed_at, "
+            "created_at, updated_at) VALUES ('Owner', 'owner', 'h', 't', 't', 't')"
+        )
+        conn.execute(
+            "INSERT INTO app_token (user_id, kind, scope, token_hash, created_at, remember) "
+            "VALUES (1, 'session', 'admin', ?, 't', 0)",
+            ("a" * 64,),
+        )
+    rust_before = rust_state(path)
+    app_before = {table: rows(path, query) for table, query in {**APP_ROWS, **AUTH_ROWS}.items()}
+    upgrade(path, "0004")
+    assert rust_state(path) == rust_before
+    assert {
+        table: rows(path, query) for table, query in {**APP_ROWS, **AUTH_ROWS}.items()
+    } == app_before
+    assert rows(
+        path,
+        "SELECT totp_secret, totp_pending_secret, totp_last_step, totp_failures FROM app_user",
+    ) == [(None, None, None, 0)]
+    assert rows(path, "SELECT count(*) FROM app_recovery_code") == [(0,)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0004",)]
+
+
+def test_two_recovery_codes_with_the_same_hash_cannot_both_exist(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    prepare_database(path).dispose()
+    insert = "INSERT INTO app_recovery_code (user_id, code_hash, created_at) VALUES (1, ?, 't')"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(insert, ("a" * 64,))
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"), conn:
+            conn.execute(insert, ("a" * 64,))
 
 
 def test_two_accounts_with_the_same_casefolded_name_cannot_both_exist(tmp_path: Path) -> None:

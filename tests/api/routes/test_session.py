@@ -12,7 +12,8 @@ from app.db.adopt import prepare_database
 from app.db.session import write
 from app.services.auth import credentials, passwords
 from app.services.auth.credentials import SESSION_COOKIE
-from tests.conftest import FakeClock
+from tests.api.routes.test_account import enrol
+from tests.conftest import FakeClock, code
 from tests.support import (
     OWNER,
     OWNER_PASSWORD,
@@ -246,3 +247,53 @@ def test_ended_sessions_are_pruned_when_the_server_starts(tmp_path: Path, clock:
     insert_old_session(tmp_path / "db" / "db.sqlite")
     with restored_logging(), serve(tmp_path, clock) as server:
         assert server.sql("SELECT kind FROM app_token") == [("token",)]
+
+
+def test_with_two_factor_on_a_missing_or_wrong_code_is_401_and_only_a_missing_one_says_so(
+    browser: Server, wall: None
+) -> None:
+    seed, _codes, _confirmed = enrol(browser, session_of(log_in(browser.http)))
+    missing = log_in(browser.http)
+    assert missing.status_code == 401
+    assert missing.json() == {
+        "detail": "this account needs its two-factor code",
+        "code": "CODE_REQUIRED",
+    }
+    assert missing.headers["www-authenticate"] == "Bearer"
+    wrong = log_in(browser.http, code="000000")
+    assert (wrong.status_code, wrong.json()) == (401, {"detail": "wrong two-factor code"})
+    assert SESSION_COOKIE not in wrong.headers.get("set-cookie", "")
+    assert log_in(browser.http, code=code(1, seed)).status_code == 204
+
+
+def test_with_two_factor_on_a_wrong_password_still_gets_the_plain_login_failure(
+    browser: Server, wall: None
+) -> None:
+    seed, _codes, _confirmed = enrol(browser, session_of(log_in(browser.http)))
+    for typed in (None, code(1, seed)):
+        wrong = log_in(browser.http, "not the password", code=typed)
+        assert (wrong.status_code, wrong.content) == (401, LOGIN_FAILED)
+    # The right code sent with a wrong password was not used up.
+    assert log_in(browser.http, code=code(1, seed)).status_code == 204
+
+
+@pytest.mark.parametrize(("length", "status"), [(64, 401), (65, 422)])
+def test_a_sign_in_code_is_at_most_64_characters(
+    browser: Server, wall: None, length: int, status: int
+) -> None:
+    enrol(browser, session_of(log_in(browser.http)))
+    response = log_in(browser.http, code="A" * length)
+    assert response.status_code == status
+    assert "A" * length not in response.text
+
+
+def test_a_recovery_code_with_a_look_alike_letter_is_refused_and_the_real_one_still_works(
+    browser: Server, wall: None
+) -> None:
+    _seed, codes, _confirmed = enrol(browser, session_of(log_in(browser.http)))
+    real = next(c for c in codes if "I" in c or "S" in c)
+    swapped = (
+        real.lower().replace("i", "\u0131", 1) if "I" in real else real.replace("S", "\u017f", 1)
+    )
+    assert log_in(browser.http, code=swapped).status_code == 401
+    assert log_in(browser.http, code=real).status_code == 204

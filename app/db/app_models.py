@@ -91,7 +91,8 @@ class AppRunItem(AppBase):
 class AppUser(AppBase):
     """An account. username_key, the casefolded NFC name, is what logins match on.
 
-    role: admin, the only role this build knows; any other word denies.
+    role: admin, the only role this build knows; any other word denies. Two-factor is on exactly
+    when totp_secret is set; totp_pending_secret waits for its first code before it replaces it.
     """
 
     __tablename__ = "app_user"
@@ -105,6 +106,25 @@ class AppUser(AppBase):
     password_changed_at: Mapped[str] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[str] = mapped_column(Text)
+    totp_secret: Mapped[str | None] = mapped_column(Text)
+    totp_pending_secret: Mapped[str | None] = mapped_column(Text)
+    totp_last_step: Mapped[int | None] = mapped_column(Integer)
+    totp_failures: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
+class AppRecoveryCode(AppBase):
+    """One unused recovery code, as the SHA-256 of its normalised text; using it deletes it."""
+
+    __tablename__ = "app_recovery_code"
+    __table_args__ = (
+        Index("ix_app_recovery_code_user_id", "user_id"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer)
+    code_hash: Mapped[str] = mapped_column(Text, unique=True)
+    created_at: Mapped[str] = mapped_column(Text)
 
 
 class AppToken(AppBase):

@@ -10,3 +10,5 @@ from fastapi import Path
 from app.core.validation import MAX_SQLITE_INTEGER
 
 RowId = Annotated[int, Path(ge=1, le=MAX_SQLITE_INTEGER)]
+# The longest two-factor or recovery code body read; a recovery code is 26 plus its separators.
+CODE_MAX = 64

@@ -12,7 +12,9 @@ from app.db.app_models import as_text
 from app.services.auth import credentials
 from app.services.auth.credentials import TokenRequest
 from app.services.auth.scopes import SCOPE_WORDS, Scope
+from tests.api.routes.test_account import enrol
 from tests.api.test_scopes import EXPECTED
+from tests.conftest import code
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
 PATH_VALUES = {"{run_id}": "999", "{session_id}": "999", "{token_id}": "999"}
@@ -166,3 +168,57 @@ def test_the_openapi_schema_lists_exactly_the_scope_words_in_their_order(
     schema = browser.http.get("/api/openapi.json", headers=session).json()
     scope = schema["components"]["schemas"]["TokenBody"]["properties"]["scope"]
     assert (scope["type"], scope["enum"]) == ("string", list(SCOPE_WORDS))
+
+
+def test_with_two_factor_on_an_admin_token_needs_a_code_and_narrower_ones_do_not(
+    browser: Server, wall: None
+) -> None:
+    seed, _codes, confirmed = enrol(browser, session_of(log_in(browser.http)))
+    session = cookie(session_of(confirmed))
+    missing = create(browser, session, scope="admin", current_password=OWNER_PASSWORD)
+    assert (missing.status_code, missing.json()["code"]) == (403, "CODE_REQUIRED")
+    for scope in ("read", "run"):
+        assert create(browser, session, scope=scope).status_code == 201
+    right = create(
+        browser, session, scope="admin", current_password=OWNER_PASSWORD, code=code(1, seed)
+    )
+    assert right.status_code == 201
+
+
+@pytest.mark.parametrize("name", ["   ", "\t", "a\tb"])
+def test_a_refused_token_name_never_uses_up_the_code(
+    browser: Server, wall: None, name: str
+) -> None:
+    seed, _codes, confirmed = enrol(browser, session_of(log_in(browser.http)))
+    session = cookie(session_of(confirmed))
+    before = browser.sql("SELECT totp_last_step FROM app_user")
+    body = {"scope": "admin", "current_password": OWNER_PASSWORD, "code": code(1, seed)}
+    assert create(browser, session, **body, name=name).status_code == 422
+    assert browser.sql("SELECT totp_last_step FROM app_user") == before
+    assert create(browser, session, **body, name="named").status_code == 201
+
+
+@pytest.mark.parametrize(("length", "status"), [(64, 201), (65, 422)])
+def test_a_token_name_is_at_most_64_characters_and_the_schema_says_so(
+    browser: Server, session: dict[str, str], length: int, status: int
+) -> None:
+    response = create(browser, session, scope="read", name="x" * length)
+    assert response.status_code == status
+    if status == 422:
+        assert [e["type"] for e in response.json()["detail"]] == ["string_too_long"]
+
+
+@pytest.mark.parametrize(("length", "status"), [(64, 403), (65, 422)])
+def test_an_admin_token_code_is_at_most_64_characters(
+    browser: Server, wall: None, length: int, status: int
+) -> None:
+    _seed, _codes, confirmed = enrol(browser, session_of(log_in(browser.http)))
+    response = create(
+        browser,
+        cookie(session_of(confirmed)),
+        scope="admin",
+        current_password=OWNER_PASSWORD,
+        code="A" * length,
+    )
+    assert response.status_code == status
+    assert "A" * length not in response.text

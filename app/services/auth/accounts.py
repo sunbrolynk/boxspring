@@ -8,22 +8,27 @@ lock. A login costs exactly one scrypt whether or not the username exists.
 import logging
 import unicodedata
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, NoReturn
 
 # Third party
-from sqlalchemy import Engine, exists, insert, literal, select, update
+from sqlalchemy import Connection, Engine, exists, insert, literal, select, update
 
 # Internal
-from app.db.app_models import AppToken, AppUser
+from app.db.app_models import AppUser
 from app.db.session import write
-from app.services.auth import credentials, passwords
+from app.services.auth import credentials, passwords, second_factor
 from app.services.auth.errors import (
     AccountExistsError,
+    ChangeCodeError,
+    CodeRefusedError,
+    CodeRequiredError,
     CurrentPasswordError,
     ForbiddenError,
     LoginFailedError,
     NoAccountError,
     RuleError,
+    TwoFactorStateError,
 )
 from app.services.auth.passwords import Check
 from app.services.auth.scopes import Scope
@@ -32,6 +37,7 @@ from app.services.auth.throttle import Throttle
 log = logging.getLogger("app.auth")
 
 USERNAME_MAX = 64
+CHANGED_MEANWHILE = "two-factor changed meanwhile; nothing was changed, try again"
 
 
 @dataclass(frozen=True)
@@ -111,11 +117,12 @@ def insert_first_account(engine: Engine, username: str, password_hash: str, *, v
 
 def check_login(
     engine: Engine, throttle: Throttle, username: str, password: str, client: Client
-) -> tuple[int, str]:
-    """The account id and its current password hash when the login is right.
+) -> second_factor.Factor:
+    """The account's password hash and two-factor state when the password is right.
 
     Throttled before any hashing; LoginFailedError, the same for an unknown username and a
-    wrong password, otherwise. A hash with weaker parameters is replaced on the way.
+    wrong password, otherwise. The throttle is cleared, and a hash with weaker parameters
+    replaced, by the caller once the whole sign-in has passed.
     """
     key = username_key(username)
     throttle.check(client.ip, key)
@@ -124,22 +131,21 @@ def check_login(
     if not passwords.has_refused_characters(key):
         with engine.connect() as connection:
             row = connection.execute(
-                select(AppUser.id, AppUser.username, AppUser.password_hash).where(
+                select(AppUser.username, *second_factor.FACTOR_COLUMNS).where(
                     AppUser.username_key == key
                 )
             ).first()
     if row is None:
         passwords.check_password(password, passwords.dummy_hash())
         _login_failed(throttle, client, key, "unknown_user", "unknown")
-    user_id, name, stored = row
-    found = passwords.check_password(password, stored)
+    name, factor = row[0], second_factor.Factor.from_row(row[1:])
+    found = passwords.check_password(password, factor.password_hash)
     if found is Check.UNREADABLE:
-        log.warning("stored password hash unreadable; login refused user_id=%d", user_id)
+        log.warning("stored password hash unreadable; login refused user_id=%d", factor.user_id)
         _login_failed(throttle, client, key, "unreadable_hash", name)
     if found is not Check.MATCH:
         _login_failed(throttle, client, key, "wrong_password", name)
-    throttle.succeeded(client.ip, key)
-    return user_id, _rehashed(engine, user_id, password, stored)
+    return factor
 
 
 def _login_failed(throttle: Throttle, client: Client, key: str, reason: str, user: str) -> NoReturn:
@@ -148,10 +154,10 @@ def _login_failed(throttle: Throttle, client: Client, key: str, reason: str, use
     raise LoginFailedError
 
 
-def _rehashed(engine: Engine, user_id: int, password: str, stored: str) -> str:
-    """stored, or a stronger hash of password written in its place."""
+def _rehashed(engine: Engine, user_id: int, password: str, stored: str) -> None:
+    """Write a stronger hash of password in place of stored when stored is weaker."""
     if not passwords.needs_rehash(stored):
-        return stored
+        return
     fresh = passwords.hash_password(password)
     with write(engine) as connection:
         result = connection.execute(
@@ -159,10 +165,76 @@ def _rehashed(engine: Engine, user_id: int, password: str, stored: str) -> str:
             .where(AppUser.id == user_id, AppUser.password_hash == stored)
             .values(password_hash=fresh)
         )
-    if result.rowcount != 1:
-        return stored
-    log.info("password rehashed with stronger parameters user_id=%d", user_id)
-    return fresh
+    if result.rowcount == 1:
+        log.info("password rehashed with stronger parameters user_id=%d", user_id)
+
+
+def _code_refused(
+    engine: Engine,
+    throttle: Throttle,
+    client: Client,
+    key: str,
+    factor: second_factor.Factor,
+    refusal: second_factor.Refused,
+    *,
+    at_login: bool,
+) -> NoReturn:
+    """Count a refused two-factor code everywhere a wrong password counts, then refuse.
+
+    A code refused for the server's own fault, an unreadable stored secret, counts nowhere.
+    """
+    if refusal.counts:
+        throttle.failed(client.ip, key)
+    second_factor.refused(engine, factor, refusal, client.ip)
+    if not at_login:
+        raise ChangeCodeError(
+            str(refusal), CodeRequiredError.code if refusal.reason == "missing" else None
+        )
+    if refusal.reason == "missing":
+        raise CodeRequiredError
+    raise CodeRefusedError(str(refusal))
+
+
+def _proof(
+    engine: Engine,
+    throttle: Throttle,
+    client: Client,
+    key: str,
+    factor: second_factor.Factor,
+    code: str | None,
+    *,
+    at_login: bool,
+) -> second_factor.Proof:
+    try:
+        return second_factor.proof_for(factor, code)
+    except second_factor.Refused as refusal:
+        _code_refused(engine, throttle, client, key, factor, refusal, at_login=at_login)
+
+
+def _not_used_up(
+    engine: Engine,
+    throttle: Throttle,
+    client: Client,
+    key: str,
+    factor: second_factor.Factor,
+    proof: second_factor.Proof,
+    *,
+    at_login: bool,
+) -> NoReturn:
+    """Refuse a code the write could not use up: an authenticator step already used, or a
+    recovery code that is not one of the account's unused ones.
+    """
+    if proof.step is not None:
+        refusal = second_factor.Refused("replayed", second_factor.REPLAYED)
+    else:
+        refusal = second_factor.Refused("wrong_code", second_factor.WRONG)
+    _code_refused(engine, throttle, client, key, factor, refusal, at_login=at_login)
+
+
+def _proof_used(engine: Engine, factor: second_factor.Factor, proof: second_factor.Proof) -> None:
+    if proof.recovery_hash is not None:
+        left = second_factor.recovery_codes_left(engine, factor.user_id)
+        log.info("recovery code used user_id=%d left=%d", factor.user_id, left)
 
 
 def login(
@@ -170,51 +242,97 @@ def login(
     throttle: Throttle,
     username: str,
     password: str,
+    code: str | None = None,
     *,
     remember: bool,
     client: Client,
 ) -> str:
-    """Check the login and start a new session; returns its secret."""
-    user_id, verified = check_login(engine, throttle, username, password, client)
+    """Check the password, then the two-factor code when the account has it on, and start a
+    new session with the code used up in the same transaction; returns the session's secret.
+    """
+    factor = check_login(engine, throttle, username, password, client)
+    key = username_key(username)
+    proof = None
+    if factor.secret is not None:
+        proof = _proof(engine, throttle, client, key, factor, code, at_login=True)
     secret = credentials.issue_session(
         engine,
-        user_id,
-        verified,
+        factor.user_id,
+        factor.password_hash,
         remember=remember,
         ip=client.ip,
         user_agent=client.user_agent,
+        verified_secret=factor.secret,
+        consume=None
+        if proof is None
+        else partial(second_factor.consume, factor=factor, proof=proof),
     )
+    if secret is None and proof is not None:
+        _not_used_up(engine, throttle, client, key, factor, proof, at_login=True)
     if secret is None:
-        # The password changed between the check and the session: the old one no longer counts.
-        log.warning("login failed reason=password_changed user_id=%d ip=%s", user_id, client.ip)
+        # The password or two-factor changed between the check and the session.
+        log.warning(
+            "login failed reason=credentials_changed user_id=%d ip=%s", factor.user_id, client.ip
+        )
         raise LoginFailedError
-    log.info("login ok user_id=%d remember=%s ip=%s", user_id, remember, client.ip)
+    throttle.succeeded(client.ip, key)
+    _rehashed(engine, factor.user_id, password, factor.password_hash)
+    if proof is not None:
+        _proof_used(engine, factor, proof)
+    log.info(
+        "login ok user_id=%d remember=%s second_factor=%s ip=%s",
+        factor.user_id,
+        remember,
+        "none" if proof is None else proof.kind,
+        client.ip,
+    )
     return secret
 
 
-def confirm_password(
+def _checked_password(
+    engine: Engine, throttle: Throttle, caller: credentials.Caller, current: str, client: Client
+) -> second_factor.Factor:
+    """The caller's account when current is its password; CurrentPasswordError otherwise.
+
+    Throttled like a login; the throttle is cleared by the caller once everything passed.
+    """
+    throttle.check(client.ip, username_key(caller.username))
+    factor = second_factor.read_factor(engine, caller.user_id)
+    if (
+        factor is None
+        or not isinstance(factor.password_hash, str)
+        or passwords.check_password(current, factor.password_hash) != Check.MATCH
+    ):
+        throttle.failed(client.ip, username_key(caller.username))
+        log.warning("password confirmation refused user_id=%d ip=%s", caller.user_id, client.ip)
+        raise CurrentPasswordError
+    return factor
+
+
+def reauthenticate(
     engine: Engine,
     throttle: Throttle,
     caller: credentials.Caller,
     current: str,
+    code: str | None,
     client: Client,
-) -> str:
-    """The caller's stored hash when current is the account's password; throttled like a login.
+) -> second_factor.Factor:
+    """The caller's account when current is its password and, with two-factor on, code is a
+    right code, which is used up; throttled like a login.
 
-    CurrentPasswordError otherwise.
+    CurrentPasswordError or ChangeCodeError otherwise.
     """
     key = username_key(caller.username)
-    throttle.check(client.ip, key)
-    with engine.connect() as connection:
-        stored = connection.execute(
-            select(AppUser.password_hash).where(AppUser.id == caller.user_id)
-        ).scalar()
-    if not isinstance(stored, str) or passwords.check_password(current, stored) != Check.MATCH:
-        throttle.failed(client.ip, key)
-        log.warning("password confirmation refused user_id=%d ip=%s", caller.user_id, client.ip)
-        raise CurrentPasswordError
+    factor = _checked_password(engine, throttle, caller, current, client)
+    if factor.secret is not None:
+        proof = _proof(engine, throttle, client, key, factor, code, at_login=False)
+        # Used up before the change commits, so no change has to carry the proof; a change
+        # that then loses a race only costs this code, and the next one works 30 s later.
+        if not second_factor.consume_now(engine, factor, proof):
+            _not_used_up(engine, throttle, client, key, factor, proof, at_login=False)
+        _proof_used(engine, factor, proof)
     throttle.succeeded(client.ip, key)
-    return stored
+    return factor
 
 
 def create_api_token(
@@ -224,12 +342,17 @@ def create_api_token(
     token: credentials.TokenRequest,
     current_password: str | None,
     client: Client,
+    code: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """A new API token for the caller; an admin-scope one needs the current password."""
+    """A new API token for the caller; an admin-scope one needs the current password, and the
+    two-factor code when that is on.
+    """
+    # Checked first so a refused name or expiry never uses up the two-factor code.
+    token = credentials.checked_request(token)
     if token.scope is Scope.ADMIN:
         if current_password is None:
             raise ForbiddenError("an admin token needs current_password")
-        confirm_password(engine, throttle, caller, current_password, client)
+        reauthenticate(engine, throttle, caller, current_password, code, client)
     return credentials.create_token(engine, caller.user_id, token, via="api")
 
 
@@ -240,41 +363,126 @@ def change_password(
     current: str,
     new: str,
     client: Client,
+    code: str | None = None,
 ) -> tuple[str, bool]:
     """Change the caller's password; every session of the account ends and the caller's is
     replaced by a new one, whose secret and remember-me choice are returned.
     """
-    stored = confirm_password(engine, throttle, caller, current, client)
-    fresh = passwords.hash_password(passwords.checked_password(new, caller.username))
+    # Checked first so a refused new password never uses up the two-factor code.
+    new = passwords.checked_password(new, caller.username)
+    factor = reauthenticate(engine, throttle, caller, current, code, client)
+    fresh = passwords.hash_password(new)
     stamp = credentials.stamp()
     with write(engine) as connection:
-        remember = connection.execute(
-            select(AppToken.remember).where(AppToken.id == caller.credential_id)
-        ).scalar()
         changed = connection.execute(
             update(AppUser)
-            .where(AppUser.id == caller.user_id, AppUser.password_hash == stored)
+            .where(AppUser.id == caller.user_id, AppUser.password_hash == factor.password_hash)
             .values(password_hash=fresh, password_changed_at=stamp, updated_at=stamp)
         ).rowcount
         if changed != 1:
             raise CurrentPasswordError
-        ended = credentials.end_all_sessions(connection, caller.user_id)
-        secret = credentials.insert_session(
-            connection,
-            caller.user_id,
-            remember=bool(remember),
-            ip=client.ip,
-            user_agent=client.user_agent,
-        )
-    # Without verified_hash the insert is unconditional, so it always writes its row.
-    assert secret is not None
+        secret, remember, ended = _rotate(connection, caller, client)
     log.info("password changed user_id=%d sessions_ended=%d", caller.user_id, ended)
-    return secret, bool(remember)
+    return secret, remember
 
 
-def reset_password(engine: Engine, password: str, *, revoke_tokens: bool) -> tuple[int, int]:
+def _rotate(
+    connection: Connection, caller: credentials.Caller, client: Client
+) -> tuple[str, bool, int]:
+    return credentials.rotate_sessions(
+        connection, caller, ip=client.ip, user_agent=client.user_agent
+    )
+
+
+def two_factor_state(engine: Engine, caller: credentials.Caller) -> dict[str, Any]:
+    return second_factor.state(engine, caller.user_id)
+
+
+def start_two_factor(engine: Engine, caller: credentials.Caller) -> tuple[str, str]:
+    """A secret for the caller's authenticator app, waiting for its first code."""
+    return second_factor.start(engine, caller.user_id, caller.username)
+
+
+def confirm_two_factor(
+    engine: Engine,
+    throttle: Throttle,
+    caller: credentials.Caller,
+    current: str,
+    code: str,
+    client: Client,
+) -> tuple[list[str], str, bool]:
+    """Turn two-factor on with the first right code from the waiting secret; every session
+    ends and the caller's is replaced. Returns the recovery codes, shown this once, the new
+    session's secret and its remember-me choice.
+    """
+    key = username_key(caller.username)
+    factor = _checked_password(engine, throttle, caller, current, client)
+    try:
+        step = second_factor.pending_step(factor, code)
+    except second_factor.Refused as refusal:
+        _code_refused(engine, throttle, client, key, factor, refusal, at_login=False)
+    with write(engine) as connection:
+        if not second_factor.activate(connection, factor, step):
+            raise TwoFactorStateError("the password or the two-factor setup changed; start again")
+        codes = second_factor.replace_recovery_codes(connection, caller.user_id)
+        secret, remember, ended = _rotate(connection, caller, client)
+    throttle.succeeded(client.ip, key)
+    log.info("two-factor turned on user_id=%d sessions_ended=%d", caller.user_id, ended)
+    return codes, secret, remember
+
+
+def disable_two_factor(
+    engine: Engine,
+    throttle: Throttle,
+    caller: credentials.Caller,
+    current: str,
+    code: str,
+    client: Client,
+) -> tuple[str, bool]:
+    """Turn two-factor off with the password and a code (a recovery code works while
+    authenticator codes are locked); every session ends and the caller's is replaced.
+    """
+    if not two_factor_state(engine, caller)["enabled"]:
+        raise TwoFactorStateError("two-factor is already off")
+    factor = reauthenticate(engine, throttle, caller, current, code, client)
+    with write(engine) as connection:
+        if not second_factor.still_on(connection, factor):
+            raise TwoFactorStateError(CHANGED_MEANWHILE)
+        second_factor.clear(connection, caller.user_id)
+        secret, remember, ended = _rotate(connection, caller, client)
+    log.info("two-factor turned off user_id=%d sessions_ended=%d via=api", caller.user_id, ended)
+    return secret, remember
+
+
+def replace_recovery_codes(
+    engine: Engine,
+    throttle: Throttle,
+    caller: credentials.Caller,
+    current: str,
+    code: str,
+    client: Client,
+) -> tuple[list[str], str, bool]:
+    """A new set of recovery codes, every older one gone; every session ends and the caller's
+    is replaced. Returns the codes, shown this once, and the new session.
+    """
+    if not two_factor_state(engine, caller)["enabled"]:
+        raise TwoFactorStateError("turn two-factor on first")
+    factor = reauthenticate(engine, throttle, caller, current, code, client)
+    with write(engine) as connection:
+        if not second_factor.still_on(connection, factor):
+            raise TwoFactorStateError(CHANGED_MEANWHILE)
+        codes = second_factor.replace_recovery_codes(connection, caller.user_id)
+        secret, remember, ended = _rotate(connection, caller, client)
+    log.info("recovery codes replaced user_id=%d sessions_ended=%d", caller.user_id, ended)
+    return codes, secret, remember
+
+
+def reset_password(
+    engine: Engine, password: str, *, revoke_tokens: bool, disable_totp: bool = False
+) -> tuple[int, int]:
     """Set the one account's password from the command line; ends all of its sessions and,
-    when asked, revokes its API tokens. Returns how many sessions ended and tokens were revoked.
+    when asked, revokes its API tokens and turns two-factor off, the only way to do that
+    without a code. Returns how many sessions ended and tokens were revoked.
     """
     user_id, username = the_account(engine)
     fresh = passwords.hash_password(passwords.checked_password(password, username))
@@ -287,10 +495,15 @@ def reset_password(engine: Engine, password: str, *, revoke_tokens: bool) -> tup
         )
         ended = credentials.end_all_sessions(connection, user_id)
         revoked = credentials.revoke_all_tokens(connection, user_id) if revoke_tokens else 0
+        if disable_totp:
+            second_factor.clear(connection, user_id)
     log.info(
-        "password reset user_id=%d sessions_ended=%d tokens_revoked=%d via=cli",
+        "password reset user_id=%d sessions_ended=%d tokens_revoked=%d two_factor_off=%s via=cli",
         user_id,
         ended,
         revoked,
+        disable_totp,
     )
+    if disable_totp:
+        log.warning("two-factor turned off user_id=%d via=cli", user_id)
     return ended, revoked

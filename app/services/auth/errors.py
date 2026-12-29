@@ -73,3 +73,28 @@ class SetupClosedError(Exception):
 
 class SetupCodeError(ForbiddenError):
     """The setup code given is wrong."""
+
+
+class CodeRequiredError(AuthError):
+    """The password was right and the account needs its two-factor code as well."""
+
+    code = "CODE_REQUIRED"
+
+    def __init__(self) -> None:
+        super().__init__("this account needs its two-factor code")
+
+
+class CodeRefusedError(AuthError):
+    """The two-factor code given at sign-in is wrong, already used, or codes are locked."""
+
+
+class ChangeCodeError(ForbiddenError):
+    """The two-factor code confirming a change is missing, wrong, already used, or locked."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class TwoFactorStateError(Exception):
+    """Two-factor is not in the state this change needs, such as turning it on twice."""

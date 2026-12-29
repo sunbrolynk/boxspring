@@ -30,6 +30,7 @@ def log_in(runtime: RuntimeDep, request: Request, body: LoginBody) -> Response:
         runtime.throttle,
         body.username,
         body.password,
+        body.code,
         remember=body.remember,
         client=client(request),
     )

@@ -35,6 +35,7 @@ def create_token(
         credentials.TokenRequest(body.name, body.scope, body.expires_days),
         body.current_password,
         client(request),
+        body.code,
     )
     return {**row, "token": secret}
 

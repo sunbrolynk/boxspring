@@ -8,11 +8,14 @@ from typing import Any
 
 # Third party
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, update
 
 # Internal
 from app.db.adopt import prepare_database
-from app.services.auth import accounts, credentials
+from app.db.app_models import AppUser
+from app.db.session import write
+from app.services.auth import accounts, credentials, second_factor
+from tests.conftest import SENTINEL_SEED
 from tests.support import OWNER, cheap_owner_hash
 
 
@@ -44,6 +47,15 @@ def now(monkeypatch: pytest.MonkeyPatch) -> Now:
     fake = Now()
     monkeypatch.setattr(credentials, "now", fake)
     return fake
+
+
+def turn_on(engine: Engine, user_id: int = 1) -> list[str]:
+    """Two-factor on with SENTINEL_SEED, as a confirmed setup leaves it; the recovery codes."""
+    with write(engine) as connection:
+        connection.execute(
+            update(AppUser).where(AppUser.id == user_id).values(totp_secret=SENTINEL_SEED)
+        )
+        return second_factor.replace_recovery_codes(connection, user_id)
 
 
 @pytest.fixture
