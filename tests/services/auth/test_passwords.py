@@ -299,6 +299,7 @@ REFUSED = {
     "username-casefold": ("the STRASSE password", "contains the username"),
     "nhentai": ("my NHentai collection 2026", "app's name"),
     "archivist": ("the long ARCHIVIST password", "app's name"),
+    "boxspring": ("the long BoxSpring password", "app's name"),
     "blocklist": ("1QAZ2WSX3EDC4RFV", "commonly used"),
     "blocklist-lower": ("123456789987654321", "commonly used"),
 }

@@ -405,7 +405,7 @@ def test_an_account_change_is_forbidden_and_not_a_wrong_password() -> None:
 
 
 def stored_as(engine: Engine, text: str) -> None:
-    """A live read credential whose stored hash is the hash of text, as an older build wrote."""
+    """A live read credential whose stored hash is the hash of text."""
     new_token(engine)
     sql(
         engine, "UPDATE app_token SET token_hash = ? WHERE kind = 'token'", credentials.digest(text)

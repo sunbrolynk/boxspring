@@ -41,7 +41,7 @@ log = logging.getLogger("app.auth")
 Kind = Literal["session", "token"]
 SESSION_COOKIE = "boxspring_session"
 TOKEN_PREFIX = "bxs_"
-# Tokens issued before the rename keep working until they expire or are revoked.
+# Stored hashes cover the prefix, so refusing this one would break tokens already in users' scripts.
 LEGACY_TOKEN_PREFIX = "nha_"
 SESSION_IDLE, SESSION_MAX = timedelta(hours=1), timedelta(hours=24)
 REMEMBER_IDLE, REMEMBER_MAX = timedelta(days=7), timedelta(days=30)
