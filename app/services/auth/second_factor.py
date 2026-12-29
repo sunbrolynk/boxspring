@@ -37,7 +37,7 @@ from app.services.auth.errors import TwoFactorStateError
 
 log = logging.getLogger("app.auth")
 
-# The budget kind every refused sign-in warning shares.
+# One budget for the refused password and code warnings.
 REFUSED_SIGN_IN = "refused sign-in"
 
 LOCK_AFTER = 100

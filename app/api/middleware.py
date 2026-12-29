@@ -332,11 +332,9 @@ class AuthGate:
 
 
 class WriteOperation:
-    """One operation, named by its route, around every write a route answers.
-
-    Its outcome follows the status: 4xx refused, 5xx failed, an exception failed. A public
-    write, made without a credential, logs only its end line, and a refused one spends the
-    refused sign-in budget. Reads and requests no route answers pass through without a line.
+    """One operation, named by its route, around every write a route answers: 4xx ends it
+    refused, 5xx or an exception failed. A write without a credential logs only its end line,
+    and its refusals have a warning budget of their own.
     """
 
     def __init__(self, app: ASGIApp) -> None:
