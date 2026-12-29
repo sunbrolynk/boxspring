@@ -1,0 +1,2 @@
+- **The Docker container refuses to start instead of running wrong.** A `PUID` or `PGID` that is not a whole number from 1 to 2147483646 (no leading zeros) stops it, while leaving either unset or empty uses 1000, and so does a volume folder that `PUID`:`PGID` cannot write: the message names the folder and the `chown -R` that fixes it. I never change the owner of your folders for you.
+- **The compose file drops every Linux capability except the two needed to switch to `PUID`:`PGID`**, and turns on `no-new-privileges`, so nothing in the container can gain more rights later.

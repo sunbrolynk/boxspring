@@ -1,6 +1,6 @@
 # nhentai_archivist
 
-> **This fork is being rewritten in Python.** The Rust version this README describes is kept under the [`rust-reference`](../../tree/rust-reference) tag. The Python version already downloads galleries into the same cbz library and database (`python -m app.cli download --ids …`, `--downloadme FILE` or `--tags …`); a web interface and Docker are on their way. I'll replace this README once they work.
+> **This fork is being rewritten in Python.** The Rust version this README describes is kept under the [`rust-reference`](../../tree/rust-reference) tag. The Python version already downloads galleries into the same cbz library and database (`python -m app.cli download --ids …`, `--downloadme FILE` or `--tags …`), and `docker-compose.yml` builds it as a Docker image; a web interface is on its way. I'll replace this README once they work.
 
 ## 🤖 AI Disclosure
 I have used Claude (and only Claude) to speed up the development of this project.

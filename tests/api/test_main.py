@@ -230,6 +230,17 @@ def test_a_wildcard_entry_allows_subdomains_but_not_the_domain_itself(
     assert statuses == [200, 200, 400, 400]
 
 
+def test_an_underscore_name_matches_the_host_a_proxy_forwards_for_a_docker_service(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, ALLOWED_HOSTS="boxspring_app") as running:
+        statuses = [
+            running.http.get("/api/system", headers={"host": host}).status_code
+            for host in ("boxspring_app:8000", "boxspring-app", "boxspring_app.example")
+        ]
+    assert statuses == [200, 400, 400]
+
+
 def test_an_ipv6_entry_matches_the_bracketed_host_a_browser_sends(
     tmp_path: Path, clock: FakeClock
 ) -> None:
