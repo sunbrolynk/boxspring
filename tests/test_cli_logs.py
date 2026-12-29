@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -191,6 +192,8 @@ def test_control_characters_from_a_file_never_reach_the_terminal(
         (("runs/9.log",), 'reason="no such log file"'),
         (("../db/db.sqlite",), 'reason="no such log file"'),
         (("runs/2.log:5",), 'reason="runs/2.log has no line 5"'),
+        ((f"runs/2.log:{sys.maxsize}",), f'reason="runs/2.log has no line {sys.maxsize}"'),
+        (("runs/2.log", "--line", str(sys.maxsize)), "has no line"),
     ],
 )
 def test_a_missing_file_or_line_is_refused_with_exit_1(
@@ -210,6 +213,9 @@ def test_a_missing_file_or_line_is_refused_with_exit_1(
         (("runs/2.log:3", "--tail", "100"), "--tail reads the end"),
         (("runs/2.log", "--line", "0"), "a line is a whole number"),
         (("runs/2.log", "--line", "\u0663"), "a line is a whole number"),
+        (("runs/2.log", "--line", str(sys.maxsize + 1)), "a line is a whole number"),
+        ((f"runs/2.log:{sys.maxsize + 1}",), "a line is a whole number"),
+        (("runs/2.log:9999999999999999999",), "a line is a whole number"),
         (("runs/2.log", "--tail", str(1024 * 1024 + 1)), "a tail is a whole number"),
     ],
 )
@@ -314,9 +320,12 @@ def test_bundle_writes_an_owner_only_zip_named_by_the_time_in_utc(
         summary = archive.read("summary.txt").decode()
         assert b"SENTINEL" not in archive.read("runs/3.log")
     assert "accounts: 0\n" in summary
+    assert "stored settings: read\n" in summary
     assert "api key set: yes\n" in summary
     assert str(tmp_path) not in summary
-    assert f"wrote {out.name}" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert f"wrote {out.name}" in printed
+    assert "not hidden" not in printed
 
 
 def test_bundle_adds_security_log_only_with_its_option(tmp_path: Path) -> None:
@@ -333,6 +342,7 @@ def test_bundle_adds_security_log_only_with_its_option(tmp_path: Path) -> None:
     [
         (("--out", "log/out.zip"), "inside the log folder"),
         (("--out", "taken.zip"), "already exists"),
+        (("--out", "loop/new.zip"), "symlink loop"),
         (("--out", "new.zip", "--include", "security.log"), "--include-security"),
         (("--out", "new.zip", "--include", "runs/9.log"), "no such log file"),
     ],
@@ -341,6 +351,7 @@ def test_a_refused_bundle_exits_1_and_writes_nothing(
     tmp_path: Path, log_dir: Path, argv: tuple[str, ...], reason: str
 ) -> None:
     (tmp_path / "taken.zip").write_bytes(b"keep")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
     assert logs("bundle", *argv) == 1
     assert (tmp_path / "taken.zip").read_bytes() == b"keep"
     assert not (tmp_path / "new.zip").exists()
@@ -383,3 +394,18 @@ def test_invalid_settings_exit_2_with_a_start_and_an_end_line(
     err = capsys.readouterr().err
     assert "logs list start" in err
     assert "logs list end outcome=failed" in err
+
+
+def test_a_bundle_without_the_database_says_what_it_could_not_know(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "db.sqlite").write_bytes(b"not a database at all, just bytes" * 10)
+    assert logs("bundle", "--out", "b.zip") == 0
+    out = capsys.readouterr().out
+    assert "an API key stored there was not hidden" in out
+    with zipfile.ZipFile(tmp_path / "b.zip") as archive:
+        summary = archive.read("summary.txt").decode()
+    assert "stored settings: not read;" in summary
+    assert "api key set: unknown\n" in summary
+    assert "accounts: unknown\n" in summary

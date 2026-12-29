@@ -29,6 +29,7 @@ from tests.support import settings_for
 CAP = 50 * 1024 * 1024
 ZONE = {"name": "Asia/Tokyo", "source": "stored"}
 SUMMARY_KEYS = [
+    "stored settings",
     "version",
     "python",
     "os",
@@ -308,9 +309,14 @@ def test_the_summary_holds_the_listed_facts_and_no_path_user_or_host_value(
         assert value not in text
 
 
-def test_the_summary_says_no_key_and_unknown_counts_when_they_are(tmp_path: Path) -> None:
+def test_a_database_not_read_is_said_and_what_it_holds_is_unknown(tmp_path: Path) -> None:
     found = facts(summary(settings_for(tmp_path), ZONE, None))
-    assert found["api key set"] == "no"
+    assert found["stored settings"] == (
+        "not read; the values below come from the environment and config file only"
+    )
+    assert found["api key set"] == "unknown"
+    keyed = facts(summary(settings_for(tmp_path, NHENTAI_API_KEY="x" * 12), ZONE, None))
+    assert keyed["api key set"] == "yes"
     assert (found["accounts"], found["accounts with two-factor sign-in"]) == (
         "unknown",
         "unknown",
@@ -331,3 +337,14 @@ def test_account_counts_count_accounts_and_those_with_two_factor(tmp_path: Path)
         assert account_counts(engine) == (2, 1)
     finally:
         engine.dispose()
+
+
+def test_a_database_that_was_read_says_so_and_no_key_is_no(tmp_path: Path) -> None:
+    found = facts(summary(settings_for(tmp_path), ZONE, (0, 0)))
+    assert (found["stored settings"], found["api key set"]) == ("read", "no")
+
+
+def test_a_zip_through_a_link_loop_is_refused(logs: Path, tmp_path: Path) -> None:
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    with pytest.raises(BundleRefusedError, match="symlink loop"):
+        write_bundle(logs, tmp_path / "loop" / "out.zip", chosen([], False), "facts\n")

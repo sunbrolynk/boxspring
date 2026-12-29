@@ -9,6 +9,7 @@ the offset, means the file was rotated or replaced and the reader starts again f
 import logging
 import os
 import re
+import sys
 import threading
 from collections.abc import Collection, Iterator
 from itertools import islice
@@ -213,7 +214,7 @@ def read_around(
     name = parse(path)
     first = max(1, line - context)
     with open_log(log_dir, name) as handle:
-        data = b"".join(islice(handle, first - 1, line + context))
+        data = b"".join(islice(handle, first - 1, min(line + context, sys.maxsize)))
     records = _parsed(data, first)
     if not any(found["n"] == line for record in records for found in record):
         raise NoSuchLineError(f"{name.relpath} has no line {line}")

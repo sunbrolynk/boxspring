@@ -29,6 +29,7 @@ log = logging.getLogger("app.cli")
 COMMANDS = ("logs",)
 EXIT_REFUSED = 1
 DEFAULT_CONTEXT = 5
+MAX_LINE = sys.maxsize
 FOLLOW_TAIL_BYTES = 4096
 POLL_SECONDS = 1.0
 REFUSALS = (LogNotFoundError, NoSuchLineError, BundleRefusedError)
@@ -47,6 +48,9 @@ def _whole(low: int, high: int, what: str) -> Callable[[str], int]:
     return parsed
 
 
+_line = _whole(1, MAX_LINE, "a line")
+
+
 def add_parser(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     logs = commands.add_parser("logs", help="list, read, follow or bundle the log files")
     actions = logs.add_subparsers(dest="action", required=True)
@@ -56,7 +60,7 @@ def add_parser(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") 
     )
     show.add_argument("path", help="server.log, runs/12.log, or runs/12.log:340 for --line 340")
     show.add_argument("--no-numbers", action="store_true", help="print the lines as they are")
-    show.add_argument("--line", type=_whole(1, 2**63 - 1, "a line"), metavar="N")
+    show.add_argument("--line", type=_line, metavar="N")
     show.add_argument(
         "--context",
         type=_whole(0, 100_000, "a context"),
@@ -90,7 +94,10 @@ def usage_error(args: argparse.Namespace) -> str | None:
     if line is not None:
         if args.line is not None:
             return "give the line once, as path:N or as --line N"
-        args.path, args.line = path, line
+        try:
+            args.path, args.line = path, _line(str(line))
+        except argparse.ArgumentTypeError as error:
+            return str(error)
     if args.context is not None and args.line is None:
         return "--context needs --line N or path:N"
     if args.tail is not None and args.line is not None:
@@ -161,17 +168,22 @@ def _follow(args: argparse.Namespace, settings: Settings, op: Op) -> None:
 
 
 class Stored:
-    """The settings to read the logs with, and the facts the bundle summary needs."""
+    """The settings to read the logs with, and the facts the bundle summary needs.
+
+    read is False when the database could not be read; the settings are then the
+    environment's and config file's only, and accounts is None.
+    """
 
     def __init__(self, loaded: Settings) -> None:
         self.settings = loaded
+        self.read = False
         self.zone = {"name": loaded.timezone or "system", "source": "unknown, database not read"}
         self.accounts: tuple[int, int] | None = None
         try:
             with open_store(loaded, lock=False) as (engine, service):
-                self.settings = service.current
-                self.zone = service.timezone()
-                self.accounts = bundle.account_counts(engine)
+                found = service.current, service.timezone(), bundle.account_counts(engine)
+            self.settings, self.zone, self.accounts = found
+            self.read = True
         except SETUP_ERRORS as error:
             # The logs are most wanted when the database is the trouble, so they stay readable.
             log_failure(
@@ -189,6 +201,11 @@ def _bundle(args: argparse.Namespace, stored: Stored, op: Op) -> None:
     total = bundle.write_bundle(stored.settings.log_path, out, names, text)
     op.set(out=out, files=len(names), bytes_read=total)
     print(f"wrote {out}: {len(names)} log files and summary.txt, redacted")
+    if not stored.read:
+        print(
+            "the database could not be read, so an API key stored there was not hidden; "
+            "check the zip before sharing it"
+        )
 
 
 def logs_command(args: argparse.Namespace, loaded: Settings) -> int:

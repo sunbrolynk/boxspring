@@ -1,5 +1,6 @@
 # Standard library
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -160,3 +161,10 @@ def test_a_run_log_that_cannot_be_read_gives_no_pointer_and_says_so(
     with caplog.at_level(logging.WARNING):
         assert last_problem(tmp_path, 4) is None
     assert "run log not read path=runs/4.log error_type=PermissionError" in caplog.text
+
+
+def test_a_line_far_past_the_end_is_refused_not_an_error(tmp_path: Path) -> None:
+    write(tmp_path, "server.log", plain_lines(3))
+    for line, context in ((sys.maxsize, 5), (sys.maxsize - 2, 100_000)):
+        with pytest.raises(NoSuchLineError):
+            read_around(tmp_path, "server.log", line, context)

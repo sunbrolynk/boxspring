@@ -16,6 +16,7 @@ import unicodedata
 from pathlib import Path
 
 # Internal
+from app.core.files import LinkLoopError, resolves_inside
 from app.core.logging import fields_text
 from app.services.library import LibraryError
 
@@ -100,9 +101,9 @@ def check_contained(library: Path, folder: Path, *, follow_symlinks: bool = True
         inside = (
             Path(os.path.normpath(folder)).is_relative_to(library)
             if follow_symlinks
-            else folder.resolve().is_relative_to(library.resolve())
+            else resolves_inside(folder, library)
         )
-    except RuntimeError:
+    except LinkLoopError:
         raise LibraryError(
             f"{folder} goes through a symlink loop; refusing to write there"
         ) from None

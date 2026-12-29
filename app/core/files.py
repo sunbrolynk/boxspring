@@ -31,6 +31,26 @@ def plain_stat(path: Path, is_kind: Callable[[int], bool] = stat.S_ISREG) -> os.
     return found
 
 
+class LinkLoopError(Exception):
+    """A path goes through links that lead back to themselves."""
+
+
+def resolves_inside(path: Path, folder: Path) -> bool:
+    """True when path, with every link followed, lands in folder or below it.
+
+    LinkLoopError when path or folder goes through a link loop.
+    """
+    try:
+        return path.resolve().is_relative_to(folder.resolve())
+    except RuntimeError:
+        raise LinkLoopError(f"{path} goes through a symlink loop") from None
+    except OSError as error:
+        # Python 3.13 reports a loop as ELOOP where 3.12 raises RuntimeError.
+        if error.errno == errno.ELOOP:
+            raise LinkLoopError(f"{path} goes through a symlink loop") from None
+        raise
+
+
 def regular_or_absent(path: Path) -> bool:
     """True for a regular file, False when nothing is there; FileExistsError for anything else."""
     return plain_stat(path) is not None

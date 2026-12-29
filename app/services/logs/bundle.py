@@ -1,8 +1,7 @@
 """A zip of log files to attach to a bug report.
 
-Every line is redacted again on the way in, so a secret in a line written before redaction
-existed does not leave with it. Entries are named only by the allowlist, with a fixed time and
-mode, and summary.txt holds counts and yes/no facts, never a path, a username or a host value.
+Every line is redacted again on the way in, so a secret already on disk does not leave with
+it, and summary.txt never holds a path, a username or a host value.
 """
 
 # Standard library
@@ -21,12 +20,14 @@ from sqlalchemy import Engine, func, select
 # Internal
 from app import __version__
 from app.core.config import Settings, is_loopback
+from app.core.files import LinkLoopError, resolves_inside
 from app.core.logging import SECURITY_LOG, SERVER_LOG, redact
 from app.db.app_models import AppUser
 from app.services.logs.names import LogName, open_log, parse
 
 MAX_INPUT_BYTES = 50 * 1024 * 1024
 SUMMARY = "summary.txt"
+NOT_READ = "not read; the values below come from the environment and config file only"
 _CREATE_FLAGS = (
     os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
@@ -74,9 +75,16 @@ def host_class(host: str) -> str:
 
 
 def summary(settings: Settings, zone: dict[str, str], accounts: tuple[int, int] | None) -> str:
-    """The facts a bug report needs about this setup, one `name: value` per line."""
-    users, two_factor = ("unknown", "unknown") if accounts is None else accounts
+    """The facts a bug report needs about this setup, one `name: value` per line.
+
+    accounts is None when the database was not read: the settings then come from the
+    environment and config file only, the summary says so, and whether an API key is stored
+    there is unknown.
+    """
+    read = accounts is not None
+    users, two_factor = accounts if accounts is not None else ("unknown", "unknown")
     facts: dict[str, object] = {
+        "stored settings": "read" if read else NOT_READ,
         "version": __version__,
         "python": platform.python_version(),
         "os": f"{platform.system()} {platform.release()}",
@@ -88,7 +96,11 @@ def summary(settings: Settings, zone: dict[str, str], accounts: tuple[int, int] 
         if isinstance(value, bool):
             facts[field.name.upper()] = "true" if value else "false"
     facts |= {
-        "api key set": "yes" if settings.nhentai_api_key is not None else "no",
+        "api key set": "yes"
+        if settings.nhentai_api_key is not None
+        else "no"
+        if read
+        else "unknown",
         "accounts": users,
         "accounts with two-factor sign-in": two_factor,
         "ALLOWED_HOSTS entries": len(settings.allowed_hosts),
@@ -119,19 +131,19 @@ def _copy_redacted(handle: BinaryIO, size: int, entry: IO[bytes]) -> None:
         entry.write(text.encode("utf-8", "surrogateescape"))
 
 
-def _inside(path: Path, folder: Path) -> bool:
-    # Resolved, so a link or `..` that leads into the folder counts as inside it.
-    return path.absolute().parent.resolve().is_relative_to(folder.resolve())
-
-
 def write_bundle(log_dir: Path, out: Path, names: list[LogName], summary_text: str) -> int:
     """Write the zip of names and summary_text to out, owner-only; the bytes of log read.
 
-    BundleRefusedError when out is inside log_dir or already exists, or the files hold more
+    BundleRefusedError when out is inside log_dir, goes through a link loop or already exists,
+    or the files hold more
     than MAX_INPUT_BYTES; LogNotFoundError when one of them is missing. A zip that fails
     part-way is removed.
     """
-    if _inside(out, log_dir):
+    try:
+        inside = resolves_inside(out.absolute().parent, log_dir)
+    except LinkLoopError as error:
+        raise BundleRefusedError(f"{error}; the bundle is not written there") from None
+    if inside:
         raise BundleRefusedError("the bundle cannot be written inside the log folder")
     with ExitStack() as stack:
         sources = []
