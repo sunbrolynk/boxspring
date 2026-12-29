@@ -44,7 +44,9 @@ BOOTSTRAP_KEYS = (
 # Accepted as Host on any port whatever ALLOWED_HOSTS says. Unless any name is accepted, a page
 # that rebinds its own name to 127.0.0.1 still sends that name, and is refused.
 LOOPBACK_NAMES = ("127.0.0.1", "[::1]", "localhost")
-_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# Underscores are not valid in DNS host names, but Docker service and container names carry them
+# and a proxy forwards those as Host; only listed names ever match.
+_HOST_LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")
 
 
 class ConfigError(Exception):
