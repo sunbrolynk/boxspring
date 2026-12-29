@@ -321,4 +321,4 @@ def test_str_of_a_failed_token_write_hides_the_values_it_bound(browser: Server) 
     with pytest.raises(SQLAlchemyError) as caught:
         credentials.create_token(browser.engine, 1, TokenRequest(SENTINEL, Scope.READ), via="test")
     assert "credentials are read-only" in str(caught.value)
-    assert SENTINEL not in str(caught.value) and "nha_" not in str(caught.value)
+    assert SENTINEL not in str(caught.value) and "bxs_" not in str(caught.value)

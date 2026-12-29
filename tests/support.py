@@ -39,6 +39,8 @@ from app.services.settings import SettingsService
 from tests.conftest import FakeCdn, FakeClock, json_response, load_json
 
 OWNER, OWNER_PASSWORD = "owner", "a long test password 7f3e9c"
+# 43 characters of the URL-safe alphabet: the body every session and API credential has.
+SHAPE_BODY = ("Ab0-_" * 9)[:43]
 GALLERIES = (300000, 500000, 698330)
 CDN_SERVERS = ["https://i1.nhentai.net"]
 RUN_ROW = (

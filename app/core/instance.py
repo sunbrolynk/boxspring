@@ -19,7 +19,7 @@ else:
 
 log = logging.getLogger(__name__)
 
-LOCKED_MESSAGE = "another nhentai-archivist is using this database; queue the job through the API"
+LOCKED_MESSAGE = "another Boxspring is using this database; queue the job through the API"
 
 
 class InstanceLockedError(Exception):

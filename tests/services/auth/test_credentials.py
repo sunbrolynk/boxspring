@@ -21,7 +21,7 @@ from app.services.auth.errors import (
 )
 from app.services.auth.scopes import Scope
 from tests.services.auth.conftest import START, Now, sql
-from tests.support import cheap_owner_hash
+from tests.support import SHAPE_BODY, cheap_owner_hash
 
 USER_ID = 1
 LIFETIMES = [
@@ -402,3 +402,44 @@ def test_an_account_change_is_forbidden_and_not_a_wrong_password() -> None:
     error = AccountChangedError()
     assert isinstance(error, ForbiddenError) and not isinstance(error, CurrentPasswordError)
     assert not hasattr(error, "code")
+
+
+def stored_as(engine: Engine, text: str) -> None:
+    """A live read credential whose stored hash is the hash of text, as an older build wrote."""
+    new_token(engine)
+    sql(
+        engine, "UPDATE app_token SET token_hash = ? WHERE kind = 'token'", credentials.digest(text)
+    )
+
+
+def test_a_credential_from_before_the_rename_still_resolves_and_an_unknown_one_does_not(
+    engine: Engine,
+) -> None:
+    legacy = "nha_" + SHAPE_BODY
+    stored_as(engine, legacy)
+    found = credentials.resolve(engine, legacy, "token")
+    assert found is not None and found.scope is Scope.READ
+    assert credentials.resolve(engine, "nha_" + SHAPE_BODY[::-1], "token") is None
+
+
+@pytest.mark.parametrize("text", ["xyz_" + SHAPE_BODY, SHAPE_BODY, "bxs" + SHAPE_BODY + "_"])
+def test_a_credential_without_either_prefix_is_refused_even_with_its_hash_stored(
+    engine: Engine, text: str
+) -> None:
+    stored_as(engine, text)
+    assert credentials.resolve(engine, text, "token") is None
+
+
+def test_a_credential_with_the_new_prefix_and_its_hash_stored_resolves(engine: Engine) -> None:
+    current = "bxs_" + SHAPE_BODY
+    stored_as(engine, current)
+    assert credentials.resolve(engine, current, "token") is not None
+
+
+def test_a_new_credential_carries_the_new_prefix_in_full_and_in_its_listed_prefix(
+    engine: Engine,
+) -> None:
+    made, row = credentials.create_token(engine, 1, TokenRequest("s", Scope.READ), via="test")
+    assert made.startswith("bxs_") and len(made) == 47
+    assert row["display_prefix"] == made[:12] and row["display_prefix"].startswith("bxs_")
+    assert credentials.resolve(engine, made, "token") is not None

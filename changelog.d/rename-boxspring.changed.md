@@ -1,0 +1,3 @@
+- **The app is now called Boxspring.** The User-Agent it sends to nhentai is now `boxspring/<version>`.
+- **New API tokens start with `bxs_`.** Tokens you already made with `nha_` keep working until they expire or you revoke them.
+- **Sign in again once after upgrading.** The sign-in cookie was renamed, so the old one no longer counts.

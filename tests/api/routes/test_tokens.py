@@ -20,7 +20,7 @@ from tests.api.routes.test_account import (
 )
 from tests.api.test_scopes import EXPECTED
 from tests.conftest import SENTINEL_SEED, code
-from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
+from tests.support import OWNER_PASSWORD, SHAPE_BODY, Server, cookie, log_in, session_of
 
 PATH_VALUES = {"{run_id}": "999", "{session_id}": "999", "{token_id}": "999"}
 FIXED = datetime(2026, 12, 28, 9, 30, tzinfo=UTC)
@@ -123,7 +123,7 @@ def test_a_new_token_is_shown_once_expires_in_90_days_and_the_list_never_shows_i
     monkeypatch.setattr(credentials, "now", lambda: FIXED)
     created = create(browser, session, scope="read").json()
     secret = created["token"]
-    assert secret.startswith("nha_") and len(secret) == 47
+    assert secret.startswith("bxs_") and len(secret) == 47
     assert created["expires_at"] == as_text(FIXED + timedelta(days=90))
     listed = browser.http.get("/api/tokens", headers=session)
     assert listed.status_code == 200
@@ -252,3 +252,16 @@ def test_an_admin_token_racing_an_account_change_is_403_and_never_written(
     assert SENTINEL_SEED not in caplog.text
     for scope in ("read", "run"):
         assert create(browser, session, scope=scope).status_code == 201
+
+
+def test_a_bearer_credential_from_before_the_rename_still_signs_in(browser: Server) -> None:
+    legacy = "nha_" + SHAPE_BODY
+    credentials.create_token(browser.engine, 1, TokenRequest("old script", Scope.READ), via="test")
+    browser.sql(
+        "UPDATE app_token SET token_hash = ? WHERE name = 'old script'", credentials.digest(legacy)
+    )
+    who = browser.http.get("/api/session", headers={"Authorization": f"Bearer {legacy}"})
+    assert (who.status_code, who.json()["scope"]) == (200, "read")
+    unknown = "nha_" + SHAPE_BODY[::-1]
+    response = browser.http.get("/api/session", headers={"Authorization": f"Bearer {unknown}"})
+    assert response.status_code == 401

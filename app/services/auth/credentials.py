@@ -39,8 +39,10 @@ from app.services.auth.scopes import Scope, role_scope
 log = logging.getLogger("app.auth")
 
 Kind = Literal["session", "token"]
-SESSION_COOKIE = "nha_session"
-TOKEN_PREFIX = "nha_"
+SESSION_COOKIE = "boxspring_session"
+TOKEN_PREFIX = "bxs_"
+# Tokens issued before the rename keep working until they expire or are revoked.
+LEGACY_TOKEN_PREFIX = "nha_"
 SESSION_IDLE, SESSION_MAX = timedelta(hours=1), timedelta(hours=24)
 REMEMBER_IDLE, REMEMBER_MAX = timedelta(days=7), timedelta(days=30)
 TOUCH_EVERY = timedelta(minutes=1)
@@ -50,7 +52,7 @@ USER_AGENT_MAX = 200
 _SECRET = r"[A-Za-z0-9_-]{43}"
 _SHAPES: dict[Kind, re.Pattern[str]] = {
     "session": re.compile(_SECRET),
-    "token": re.compile(TOKEN_PREFIX + _SECRET),
+    "token": re.compile(f"(?:{TOKEN_PREFIX}|{LEGACY_TOKEN_PREFIX}){_SECRET}"),
 }
 _TOKEN_COLUMNS = (
     AppToken.id,

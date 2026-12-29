@@ -37,7 +37,7 @@ from app.services.nhentai.validation import MAX_DIGITS
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://nhentai.net/api/v2/"
-USER_AGENT = f"nhentai-archivist/{__version__} (+https://github.com/sunbrolynk/nhentai-archivist)"
+USER_AGENT = f"boxspring/{__version__} (+https://github.com/sunbrolynk/boxspring)"
 MAX_BODY_BYTES = 5 * 1024 * 1024
 TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 RATE_LIMIT_BACKOFF = (15.0, 30.0, 60.0)

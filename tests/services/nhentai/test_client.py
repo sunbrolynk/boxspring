@@ -61,7 +61,7 @@ def test_requests_go_to_the_v2_base_with_an_honest_user_agent_and_no_key(
     request = handler.requests[0]
     assert str(request.url) == "https://nhentai.net/api/v2/galleries/300000"
     assert request.headers["User-Agent"] == (
-        f"nhentai-archivist/{__version__} (+https://github.com/sunbrolynk/nhentai-archivist)"
+        f"boxspring/{__version__} (+https://github.com/sunbrolynk/boxspring)"
     )
     assert "Mozilla" not in request.headers["User-Agent"]
     assert "Authorization" not in request.headers

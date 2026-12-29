@@ -1,5 +1,5 @@
 [project]
-name = "nhentai-archivist"
+name = "boxspring"
 version = "0.2.0"
 requires-python = ">=3.12"
 # Dependencies live in requirements*.in, locked with hashes in requirements*.txt.

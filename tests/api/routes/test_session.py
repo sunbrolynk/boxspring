@@ -128,7 +128,7 @@ def test_logging_out_ends_the_session_and_clears_the_cookie(browser: Server) -> 
     secret, other = session_of(log_in(browser.http)), session_of(log_in(browser.http))
     response = browser.http.delete(WHOAMI, headers=cookie(secret))
     assert response.status_code == 204
-    assert 'nha_session=""' in response.headers["set-cookie"]
+    assert 'boxspring_session=""' in response.headers["set-cookie"]
     assert "max-age=0" in response.headers["set-cookie"].lower()
     assert browser.http.get(WHOAMI, headers=cookie(secret)).status_code == 401
     assert browser.http.get(WHOAMI, headers=cookie(other)).status_code == 200
@@ -297,3 +297,15 @@ def test_a_recovery_code_with_a_look_alike_letter_is_refused_and_the_real_one_st
     )
     assert log_in(browser.http, code=swapped).status_code == 401
     assert log_in(browser.http, code=real).status_code == 204
+
+
+def test_the_session_cookie_is_named_boxspring_session_and_the_old_name_is_ignored(
+    browser: Server,
+) -> None:
+    response = log_in(browser.http)
+    assert response.headers["set-cookie"].startswith("boxspring_session=")
+    secret = session_of(response)
+    named = browser.http.get(WHOAMI, headers={"Cookie": f"boxspring_session={secret}"})
+    assert named.status_code == 200
+    old = browser.http.get(WHOAMI, headers={"Cookie": f"nha_session={secret}"})
+    assert old.status_code == 401
