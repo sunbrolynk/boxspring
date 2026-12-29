@@ -137,19 +137,25 @@ def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "app.access"]
 
 
-def test_the_access_log_is_off_by_default(server: Server, caplog: pytest.LogCaptureFixture) -> None:
+def test_the_access_log_is_on_by_default(tmp_path: Path) -> None:
+    assert settings_for(tmp_path).access_log is True
+
+
+def test_access_log_false_turns_it_off(server: Server, caplog: pytest.LogCaptureFixture) -> None:
+    assert server.settings.access_log is False
     server.http.get("/api/system")
     assert access_lines(caplog) == []
 
 
-def test_the_access_log_when_on_has_no_query_string_and_skips_health(
+def test_the_access_log_when_on_has_no_query_string_and_logs_health_probes(
     tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO)
     with restored_logging(), serve(tmp_path, clock, access_log=True) as running:
         running.http.get("/api/health?probe=1")
         running.http.get("/api/runs?limit=5&token=secret-in-query")
-    [line] = access_lines(caplog)
+    health, line = access_lines(caplog)
+    assert health.startswith("request method=GET path=/api/health status=200 ms=")
     assert line.startswith("request method=GET path=/api/runs status=200 ms=")
     app_text = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("app"))
     assert "secret-in-query" not in app_text and "token" not in line

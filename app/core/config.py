@@ -327,7 +327,7 @@ _DEFAULTS: dict[str, object] = {
     "PORT": 8000,
     "ALLOWED_HOSTS": "",
     "TRUSTED_PROXIES": "",
-    "ACCESS_LOG": False,
+    "ACCESS_LOG": True,
     "TIMEZONE": "",
     "SERVER_LOG_MB": 10,
     "SERVER_LOG_FILES": 5,

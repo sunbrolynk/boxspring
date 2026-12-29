@@ -13,8 +13,8 @@ from sqlalchemy.exc import OperationalError
 
 # Internal
 from app.core.logging import current_actor, current_op, current_request, current_run
+from app.services.logs.reader import read_run_log
 from app.services.runs import store, worker
-from app.services.runs.logs import read_run_log
 from app.services.runs.worker import Worker
 from tests.conftest import FakeCdn, FakeClock
 from tests.support import Server, restored_logging, serve

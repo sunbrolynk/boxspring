@@ -40,6 +40,20 @@ def set_rotation(max_bytes: int, backups: int) -> None:
         _server_handler.maxBytes, _server_handler.backupCount = _rotation
 
 
+@contextmanager
+def server_log_lock() -> Iterator[None]:
+    """Hold server.log's handler lock for the block, so it cannot rotate meanwhile."""
+    handler = _server_handler
+    if handler is None:
+        yield
+        return
+    handler.acquire()
+    try:
+        yield
+    finally:
+        handler.release()
+
+
 def _day_of(timestamp: float) -> tuple[str, float]:
     """The date at timestamp in the log zone and when the next day starts there."""
     now = local_time(timestamp)

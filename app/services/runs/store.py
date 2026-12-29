@@ -23,8 +23,8 @@ from app.core.logging import log_failure, operation
 from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
 from app.db.session import write
 from app.services.library.paths import split_folder
+from app.services.logs.retention import remove_run_log
 from app.services.nhentai.validation import is_gallery_id
-from app.services.runs.logs import remove_run_log
 from app.services.runs.spec import RunKind, RunSpec, snapshot
 
 log = logging.getLogger(__name__)
@@ -170,6 +170,14 @@ def count_queued(engine: Engine) -> int:
             connection.execute(
                 select(func.count()).select_from(AppRun).where(AppRun.status == "queued")
             ).scalar_one()
+        )
+
+
+def unfinished_ids(engine: Engine) -> set[int]:
+    """The runs still queued or running."""
+    with engine.connect() as connection:
+        return set(
+            connection.execute(select(AppRun.id).where(AppRun.status.not_in(FINISHED))).scalars()
         )
 
 

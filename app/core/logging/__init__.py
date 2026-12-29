@@ -28,6 +28,7 @@ from app.core.logging.handlers import (
     configure_logging,
     prepared,
     run_logging,
+    server_log_lock,
     set_rotation,
 )
 from app.core.logging.operation import (
@@ -65,6 +66,7 @@ __all__ = [
     "prepared",
     "redact",
     "run_logging",
+    "server_log_lock",
     "set_redacted_values",
     "set_rotation",
     "set_zone",

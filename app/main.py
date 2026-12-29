@@ -2,9 +2,9 @@
 
 The caller (`python -m app.cli serve`) holds the instance lock, has opened the database,
 loaded the stored settings and, while no account exists, written the setup code. The lifespan
-then recovers runs a dead process left running, prunes the run history and ended sessions,
-builds the shared clients, checks the API key and starts the run worker. Shutdown stops the worker before its run's next page or gallery, then closes the
-clients.
+then recovers runs a dead process left running, prunes the run history, ended sessions and
+old log files, builds the shared clients, checks the API key and starts the run worker.
+Shutdown stops the worker before its run's next page or gallery, then closes the clients.
 """
 
 # Standard library
@@ -22,6 +22,7 @@ from app.api import errors
 from app.api.middleware import AuthGate, Guard, HostCheck, WriteOperation
 from app.api.routes.account.router import router as account_router
 from app.api.routes.health.router import router as health_router
+from app.api.routes.logs.router import router as logs_router
 from app.api.routes.runs.router import router as runs_router
 from app.api.routes.session.router import router as session_router
 from app.api.routes.settings.router import router as settings_router
@@ -106,6 +107,7 @@ def create_app(
         system_router,
         settings_router,
         runs_router,
+        logs_router,
         setup_router,
         session_router,
         account_router,
