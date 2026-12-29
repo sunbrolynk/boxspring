@@ -1,7 +1,6 @@
 """Time zones resolve from the tzdata package when the system has no zone database.
 
-That is the Windows .exe and slim images: zoneinfo finds nothing on TZPATH and
-falls back to the package.
+That is the case on Windows, so the .exe depends on the package.
 """
 
 # Standard library
