@@ -303,6 +303,20 @@ def rotate_sessions(
     Returns the new secret, that choice and how many sessions ended. AuthError, with nothing
     written, when the caller's session ended after the request was let in.
     """
+    remember = live_session(connection, caller)
+    ended = end_all_sessions(connection, caller.user_id)
+    secret = insert_session(
+        connection, caller.user_id, remember=remember, ip=ip, user_agent=user_agent
+    )
+    # Without verified_hash the insert is unconditional, so it always writes its row.
+    assert secret is not None
+    return secret, remember, ended
+
+
+def live_session(connection: Connection, caller: Caller) -> bool:
+    """The remember-me choice of the caller's own session; AuthError when it has ended since
+    the request was let in.
+    """
     remember = connection.execute(
         select(AppToken.remember).where(
             AppToken.id == caller.credential_id,
@@ -313,13 +327,7 @@ def rotate_sessions(
     if remember is None:
         log.warning("change refused reason=session_ended user_id=%d", caller.user_id)
         raise AuthError(SESSION_ENDED)
-    ended = end_all_sessions(connection, caller.user_id)
-    secret = insert_session(
-        connection, caller.user_id, remember=bool(remember[0]), ip=ip, user_agent=user_agent
-    )
-    # Without verified_hash the insert is unconditional, so it always writes its row.
-    assert secret is not None
-    return secret, bool(remember[0]), ended
+    return bool(remember[0])
 
 
 def list_sessions(engine: Engine, user_id: int, current_id: int) -> list[dict[str, Any]]:
@@ -395,11 +403,13 @@ def create_token(
     *,
     via: str,
     verified: tuple[ColumnElement[bool], ...] = (),
+    session: Caller | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """A new API token for user_id, no wider than the account's role; the secret and its row.
 
     verified, the unchanged() clauses of a re-authentication, must still hold when the token
-    is written; AccountChangedError otherwise.
+    is written; AccountChangedError otherwise. session, when given, must still be live then;
+    AuthError otherwise.
     """
     token = checked_request(token)
     name, scope, expires_days = token.name, token.scope, token.expires_days
@@ -412,6 +422,8 @@ def create_token(
             raise ScopeTooWideError(widest or Scope.READ)
         if verified and connection.execute(select(AppUser.id).where(*verified)).first() is None:
             raise AccountChangedError
+        if session is not None:
+            live_session(connection, session)
         # The row comes back from the insert itself, so nothing is read after the commit.
         inserted = connection.execute(
             insert(AppToken)

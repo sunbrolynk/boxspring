@@ -369,23 +369,45 @@ def end_sessions_once_checked(server: Server, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(accounts, "_checked_password", signed_out_meanwhile)
 
 
+SESSION_ENDED_STATE = (
+    "SELECT password_hash, totp_secret, totp_pending_secret, totp_last_step, totp_failures "
+    "FROM app_user"
+)
+
+
+def session_ended_state(server: Server) -> list[list[tuple[Any, ...]]]:
+    return [
+        server.sql(SESSION_ENDED_STATE),
+        server.sql("SELECT code_hash FROM app_recovery_code ORDER BY id"),
+        server.sql("SELECT id FROM app_token WHERE kind = 'token' ORDER BY id"),
+    ]
+
+
 @pytest.mark.parametrize(
     "path",
-    ["/api/account/password", TOTP + "/confirm", TOTP + "/disable", "/api/account/recovery-codes"],
+    [
+        "/api/account/password",
+        TOTP + "/confirm",
+        TOTP + "/disable",
+        "/api/account/recovery-codes",
+        "/api/tokens",
+    ],
 )
 def test_a_change_whose_session_ended_meanwhile_is_401_and_changes_nothing(
     browser: Server, wall: None, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     secret = session_of(log_in(browser.http))
     typed = code(0, post(browser, TOTP, secret).json()["secret"])
-    if path not in (TOTP + "/confirm", "/api/account/password"):
+    two_factor = path not in (TOTP + "/confirm", "/api/account/password")
+    if two_factor:
         seed, _codes, confirmed = enrol(browser, secret)
         secret, typed = session_of(confirmed), code(1, seed)
-    body = {"current_password": OWNER_PASSWORD, "code": typed, "new_password": NEW_PASSWORD}
-    if path != "/api/account/password":
-        del body["new_password"]
-    columns = "SELECT password_hash, totp_secret, totp_pending_secret FROM app_user"
-    before = [browser.sql(columns), browser.sql("SELECT code_hash FROM app_recovery_code")]
+    body = {"current_password": OWNER_PASSWORD, "code": typed}
+    if path == "/api/account/password":
+        body["new_password"] = NEW_PASSWORD
+    if path == "/api/tokens":
+        body.update(name="admin script", scope="admin")
+    before = session_ended_state(browser)
     end_sessions_once_checked(browser, monkeypatch)
     method = "PUT" if path == "/api/account/password" else "POST"
     response = browser.http.request(method, path, headers=cookie(secret), json=body)
@@ -394,6 +416,8 @@ def test_a_change_whose_session_ended_meanwhile_is_401_and_changes_nothing(
         {"detail": "your session ended; sign in again"},
     )
     assert "set-cookie" not in response.headers
-    after = [browser.sql(columns), browser.sql("SELECT code_hash FROM app_recovery_code")]
-    assert after == before
+    assert session_ended_state(browser) == before
     assert browser.sql("SELECT count(*) FROM app_token WHERE kind = 'session'") == [(0,)]
+    if two_factor:
+        # The code was not used up, so it still signs in.
+        assert log_in(browser.http, code=typed).status_code == 204

@@ -43,7 +43,15 @@ def test_recovery_codes_are_ten_distinct_26_letter_base32_codes() -> None:
 
 
 @pytest.mark.parametrize(
-    "typed", [str.lower, grouped, lambda c: " ".join(grouped(c).split("-")), lambda c: c]
+    "typed",
+    [
+        str.lower,
+        grouped,
+        lambda c: " ".join(grouped(c).split("-")),
+        lambda c: c,
+        lambda c: "\t" + "\n".join(grouped(c).split("-")) + "\n",
+        lambda c: grouped(c).replace("-", "\t", 2).replace("-", " ", 1),
+    ],
 )
 def test_a_recovery_code_is_forgiven_its_case_spaces_and_dashes(
     typed: Callable[[str], str],
@@ -53,7 +61,17 @@ def test_a_recovery_code_is_forgiven_its_case_spaces_and_dashes(
 
 
 @pytest.mark.parametrize(
-    "typed", ["A" * 25, "A" * 27, "A" * 25 + "1", "A" * 25 + "_", "A" * 25 + "é", ""]
+    "typed",
+    [
+        "A" * 25,
+        "A" * 27,
+        "A" * 25 + "1",
+        "A" * 25 + "_",
+        "A" * 25 + "é",
+        "",
+        grouped("A" * 25 + "é"),
+        "A" * 25 + "\té",
+    ],
 )
 def test_text_that_cannot_be_a_recovery_code_has_no_hash(typed: str) -> None:
     assert second_factor.recovery_hash(typed) is None
@@ -90,7 +108,7 @@ def test_a_blank_code_is_refused_as_missing_and_counts(typed: str) -> None:
     assert str(refused.value) == "this account needs its two-factor code"
 
 
-SPACED = ["{0} {1}", " {0}{1} ", "\t{0} {1}\n"]
+SPACED = ["{0} {1}", " {0}{1} ", "\t{0} {1}\n", "{0}-{1}", "{0}\t{1}", "{0}\n{1}"]
 
 
 @pytest.mark.parametrize("form", SPACED)

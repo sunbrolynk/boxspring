@@ -367,10 +367,13 @@ def reauthenticate(
     """The caller's account when current is its password and, with two-factor on, code is a
     right code, which is used up; throttled like a login.
 
-    CurrentPasswordError or ChangeCodeError otherwise.
+    CurrentPasswordError, ChangeCodeError or AccountChangedError otherwise; AuthError, with
+    the code kept, when the caller's session ended meanwhile.
     """
     key = username_key(caller.username)
     factor = _checked_password(engine, throttle, caller, current, client)
+    with engine.connect() as connection:
+        credentials.live_session(connection, caller)
     if factor.secret is not None:
         proof = _proof(engine, throttle, client, key, factor, code, at_login=False)
         # Used up before the change commits, so no change has to carry the proof; a change
@@ -403,7 +406,12 @@ def create_api_token(
         factor = reauthenticate(engine, throttle, caller, current_password, code, client)
         try:
             return credentials.create_token(
-                engine, caller.user_id, token, via="api", verified=factor.unchanged()
+                engine,
+                caller.user_id,
+                token,
+                via="api",
+                verified=factor.unchanged(),
+                session=caller,
             )
         except AccountChangedError as error:
             _changed_meanwhile("create_admin_token", caller.user_id, error)

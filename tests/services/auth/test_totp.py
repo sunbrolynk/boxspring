@@ -59,21 +59,25 @@ def test_only_six_ascii_digits_are_a_code(code: str) -> None:
         (" 123456 ", "123456"),
         ("\t123 456\n", "123456"),
         ("1 2 3 4 5 6", "123456"),
+        ("123-456", "123456"),
+        ("123\t456", "123456"),
+        ("123\n456", "123456"),
+        ("abcd-EFGH ijkl", "abcdEFGHijkl"),
         ("   ", ""),
         ("", ""),
     ],
 )
-def test_a_typed_code_loses_its_spaces_and_surrounding_whitespace(code: str, cleaned: str) -> None:
+def test_a_typed_code_loses_its_whitespace_and_dashes(code: str, cleaned: str) -> None:
     assert totp.typed(code) == cleaned
 
 
-@pytest.mark.parametrize("code", ["123\t456", "123-456", "123\n456"])
-def test_a_typed_code_keeps_anything_inside_it_that_is_not_a_space(code: str) -> None:
+@pytest.mark.parametrize("code", ["123_456", "123.456", "123/456"])
+def test_a_typed_code_keeps_anything_that_is_not_whitespace_or_a_dash(code: str) -> None:
     assert totp.typed(code) == code
     assert not totp.is_code(totp.typed(code))
 
 
-@pytest.mark.parametrize("code", ["123 456", " 123456", "123456 "])
+@pytest.mark.parametrize("code", ["123 456", " 123456", "123456 ", "123-456"])
 def test_a_grouped_code_is_a_code_only_once_typed_cleans_it(code: str) -> None:
     assert not totp.is_code(code)
     assert totp.is_code(totp.typed(code))

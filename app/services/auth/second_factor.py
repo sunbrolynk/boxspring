@@ -129,7 +129,7 @@ def recovery_hash(code: str) -> str | None:
 
     Case, spaces and dashes are forgiven so a code can be typed back the way it was grouped.
     """
-    typed = code.replace(" ", "").replace("-", "")
+    typed = totp.typed(code)
     # str.upper alone would also turn some non-ASCII letters into code letters.
     if not typed.isascii():
         return None
@@ -178,7 +178,9 @@ def pending_step(factor: Factor, code: str) -> int:
 
 
 def consume(connection: Connection, factor: Factor, proof: Proof) -> bool:
-    """Use the code up inside the caller's transaction; False when it cannot be used up."""
+    """Use the code up inside the caller's transaction; False when it was used already,
+    authenticator codes are locked, or the password or secret changed.
+    """
     if proof.step is not None:
         return (
             connection.execute(

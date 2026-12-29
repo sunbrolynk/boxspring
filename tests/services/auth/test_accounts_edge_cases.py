@@ -14,7 +14,8 @@ from sqlalchemy.exc import OperationalError
 
 # Internal
 from app.db.app_models import AppRecoveryCode, AppUser
-from app.services.auth import accounts, credentials, passwords, second_factor
+from app.services.auth import accounts, credentials, passwords, second_factor, totp
+from app.services.auth.credentials import Caller, TokenRequest
 from app.services.auth.errors import (
     AccountChangedError,
     AuthError,
@@ -24,8 +25,9 @@ from app.services.auth.errors import (
     CodeRequiredError,
     LoginFailedError,
 )
+from app.services.auth.scopes import Scope
 from app.services.auth.throttle import Throttle
-from tests.conftest import SENTINEL_SEED, FakeClock, code
+from tests.conftest import AT, SENTINEL_SEED, FakeClock, code
 from tests.services.auth.conftest import sql, turn_on
 from tests.services.auth.test_accounts import (
     CLIENT,
@@ -38,13 +40,14 @@ from tests.services.auth.test_accounts import (
     sign_in,
     signed_in,
 )
-from tests.support import OWNER_PASSWORD, cheap_owner_hash
+from tests.services.auth.test_credentials import crafted_credential
+from tests.support import OWNER, OWNER_PASSWORD, cheap_owner_hash
 
-SPACED = ["{0} {1}", " {0}{1} ", "\t{0} {1}\n"]
+SPACED = ["{0} {1}", " {0}{1} ", "\t{0} {1}\n", "{0}-{1}", "{0}\t{1}"]
 
 
 @pytest.mark.parametrize("form", SPACED)
-def test_a_code_typed_with_spaces_or_surrounding_whitespace_signs_in_uncounted(
+def test_a_code_typed_with_whitespace_or_dashes_signs_in_uncounted(
     engine: Engine, wall: None, clock: FakeClock, form: str
 ) -> None:
     turn_on(engine)
@@ -54,8 +57,8 @@ def test_a_code_typed_with_spaces_or_surrounding_whitespace_signs_in_uncounted(
     assert failures(engine) == 0
 
 
-@pytest.mark.parametrize("form", ["{0} {1} 7", "{0}-{1}", "{0}\t{1}", "{0}.{1}"])
-def test_a_code_with_an_extra_digit_or_any_other_character_inside_is_wrong_and_counted(
+@pytest.mark.parametrize("form", ["{0} {1} 7", "{0}.{1}", "{0}_{1}"])
+def test_a_code_with_an_extra_digit_or_another_character_inside_is_wrong_and_counted(
     engine: Engine, wall: None, clock: FakeClock, form: str
 ) -> None:
     turn_on(engine)
@@ -71,8 +74,10 @@ def test_a_recovery_code_with_dashes_spaces_and_surrounding_whitespace_signs_in(
     codes = turn_on(engine)
     dashed = "-".join(codes[0][i : i + 5] for i in range(0, 26, 5))
     sign_in(engine, Throttle(clock), f"\t {dashed.replace('-', ' ', 1)}\n")
-    assert (sessions(engine), failures(engine)) == (1, 0)
-    assert second_factor.recovery_codes_left(engine, 1) == 9
+    lines = "\n".join(codes[1][i : i + 5] for i in range(0, 26, 5))
+    sign_in(engine, Throttle(clock), lines.replace("\n", "\t", 1).replace("\n", " -", 1))
+    assert (sessions(engine), failures(engine)) == (2, 0)
+    assert second_factor.recovery_codes_left(engine, 1) == 8
 
 
 @pytest.mark.parametrize("typed", ["", "   "])
@@ -195,7 +200,72 @@ def test_a_recovery_sign_in_logs_the_codes_left_or_unknown_when_they_cannot_be_c
         ]
 
 
-@pytest.mark.parametrize("change", ["password", "confirm", "disable", "regenerate"])
+class Counted(Throttle):
+    """A throttle that also counts the failures and successes reported to it."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.counted = 0
+        self.cleared = 0
+
+    def failed(self, ip: str, username: str | None = None) -> None:
+        self.counted += 1
+        super().failed(ip, username)
+
+    def succeeded(self, ip: str, username: str | None = None) -> None:
+        self.cleared += 1
+        super().succeeded(ip, username)
+
+
+ACCOUNT_COLUMNS = (
+    "SELECT password_hash, totp_secret, totp_pending_secret, totp_last_step, totp_failures "
+    "FROM app_user"
+)
+
+
+def account_rows(engine: Engine) -> list[list[tuple[Any, ...]]]:
+    return [
+        sql(engine, ACCOUNT_COLUMNS),
+        sql(engine, "SELECT code_hash FROM app_recovery_code ORDER BY id"),
+        sql(engine, "SELECT id, kind FROM app_token ORDER BY id"),
+    ]
+
+
+def change_with(
+    change: str, engine: Engine, throttle: Throttle, caller: Caller, typed: str | None
+) -> Any:
+    """One change confirmed with the right password and typed."""
+    if change == "password":
+        return accounts.change_password(
+            engine, throttle, caller, OWNER_PASSWORD, NEW_PASSWORD, CLIENT, typed
+        )
+    if change == "admin_token":
+        request = TokenRequest("admin script", Scope.ADMIN)
+        return accounts.create_api_token(
+            engine, throttle, caller, request, OWNER_PASSWORD, CLIENT, typed
+        )
+    assert typed is not None
+    if change == "confirm":
+        return accounts.confirm_two_factor(engine, throttle, caller, OWNER_PASSWORD, typed, CLIENT)
+    if change == "disable":
+        return accounts.disable_two_factor(engine, throttle, caller, OWNER_PASSWORD, typed, CLIENT)
+    return accounts.replace_recovery_codes(engine, throttle, caller, OWNER_PASSWORD, typed, CLIENT)
+
+
+def refused_as_ended(
+    engine: Engine, clock: FakeClock, caller: Caller, change: str, typed: str | None
+) -> Counted:
+    """The change refused for the ended session, by a throttle holding one earlier failure."""
+    throttle = Counted(clock)
+    throttle.failed(CLIENT.ip, OWNER)
+    with pytest.raises(AuthError) as refused:
+        change_with(change, engine, throttle, caller, typed)
+    assert type(refused.value) is AuthError
+    assert str(refused.value) == "your session ended; sign in again"
+    return throttle
+
+
+@pytest.mark.parametrize("change", ["password", "confirm", "disable", "regenerate", "admin_token"])
 def test_a_change_whose_session_ended_meanwhile_is_refused_and_writes_nothing(
     engine: Engine,
     wall: None,
@@ -210,39 +280,83 @@ def test_a_change_whose_session_ended_meanwhile_is_refused_and_writes_nothing(
     else:
         turn_on(engine)
     credentials.end_every_session(engine, 1)
-    columns = "SELECT password_hash, totp_secret, totp_pending_secret FROM app_user"
-    before = [sql(engine, columns), sql(engine, "SELECT code_hash FROM app_recovery_code")]
-    throttle = Throttle(clock)
-    with pytest.raises(AuthError) as refused:
-        if change == "password":
-            accounts.change_password(
-                engine, throttle, caller, OWNER_PASSWORD, NEW_PASSWORD, CLIENT, code()
-            )
-        elif change == "confirm":
-            accounts.confirm_two_factor(engine, throttle, caller, OWNER_PASSWORD, code(), CLIENT)
-        elif change == "disable":
-            accounts.disable_two_factor(engine, throttle, caller, OWNER_PASSWORD, code(), CLIENT)
-        else:
-            accounts.replace_recovery_codes(
-                engine, throttle, caller, OWNER_PASSWORD, code(), CLIENT
-            )
-    assert type(refused.value) is AuthError
-    assert str(refused.value) == "your session ended; sign in again"
-    assert [sql(engine, columns), sql(engine, "SELECT code_hash FROM app_recovery_code")] == before
+    before = account_rows(engine)
+    throttle = refused_as_ended(engine, clock, caller, change, code())
+    assert (throttle.counted, throttle.cleared) == (1, 0)
+    assert account_rows(engine) == before
     assert sessions(engine) == 0
     assert "change refused reason=session_ended user_id=1" in caplog.text
+    if change != "confirm":
+        # The authenticator code was never used up, so it still signs in.
+        sign_in(engine, Throttle(clock), code())
 
 
-class Counted(Throttle):
-    """A throttle that also counts the failures reported to it."""
+@pytest.mark.parametrize("change", ["password", "disable", "regenerate", "admin_token"])
+def test_a_recovery_code_sent_with_an_ended_session_is_kept_for_a_sign_in(
+    engine: Engine, wall: None, clock: FakeClock, change: str
+) -> None:
+    _old, caller = signed_in(engine, clock)
+    codes = turn_on(engine)
+    credentials.end_every_session(engine, 1)
+    before = account_rows(engine)
+    throttle = refused_as_ended(engine, clock, caller, change, codes[0])
+    assert (throttle.counted, throttle.cleared) == (1, 0)
+    assert account_rows(engine) == before
+    sign_in(engine, Throttle(clock), codes[0])
+    assert second_factor.recovery_codes_left(engine, 1) == 9
 
-    def __init__(self, clock: FakeClock) -> None:
-        super().__init__(clock)
-        self.counted = 0
 
-    def failed(self, ip: str, username: str | None = None) -> None:
-        self.counted += 1
-        super().failed(ip, username)
+@pytest.mark.parametrize("change", ["password", "admin_token"])
+def test_with_two_factor_off_a_change_whose_session_ended_is_refused_and_writes_nothing(
+    engine: Engine, clock: FakeClock, change: str
+) -> None:
+    _old, caller = signed_in(engine, clock)
+    credentials.end_every_session(engine, 1)
+    before = account_rows(engine)
+    throttle = refused_as_ended(engine, clock, caller, change, None)
+    assert (throttle.counted, throttle.cleared) == (1, 0)
+    assert account_rows(engine) == before
+    sign_in(engine, Throttle(clock))
+
+
+@pytest.mark.parametrize("owner", ["token", "other_account"])
+def test_a_caller_whose_credential_is_not_its_own_session_keeps_the_code_and_changes_nothing(
+    engine: Engine, wall: None, clock: FakeClock, owner: str
+) -> None:
+    turn_on(engine)
+    crafted = Caller(1, OWNER, crafted_credential(engine, owner), "session", Scope.ADMIN)
+    before = account_rows(engine)
+    refused_as_ended(engine, clock, crafted, "password", code())
+    assert account_rows(engine) == before
+
+
+@pytest.mark.parametrize("change", ["password", "disable", "regenerate", "admin_token"])
+def test_a_session_ending_while_the_code_is_used_up_refuses_the_change_and_costs_the_code(
+    engine: Engine,
+    wall: None,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    _old, caller = signed_in(engine, clock)
+    turn_on(engine)
+    hashes = sql(engine, "SELECT code_hash FROM app_recovery_code ORDER BY id")
+    real = second_factor.consume_now
+
+    def ended_first(
+        engine: Engine, factor: second_factor.Factor, proof: second_factor.Proof
+    ) -> bool:
+        credentials.end_every_session(engine, 1)
+        return real(engine, factor, proof)
+
+    monkeypatch.setattr(second_factor, "consume_now", ended_first)
+    refused_as_ended(engine, clock, caller, change, code())
+    # The code is used up before the change's own transaction, which then rolls back whole.
+    assert sql(engine, "SELECT password_hash, totp_secret, totp_last_step FROM app_user") == [
+        (cheap_owner_hash(), SENTINEL_SEED, totp.step_at(AT))
+    ]
+    assert sql(engine, "SELECT code_hash FROM app_recovery_code ORDER BY id") == hashes
+    assert sql(engine, "SELECT count(*) FROM app_token") == [(0,)]
 
 
 def change_before_consume(monkeypatch: pytest.MonkeyPatch, column: str, value: object) -> None:
