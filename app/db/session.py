@@ -5,10 +5,21 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 # Third party
 from sqlalchemy import URL, Connection, Engine, create_engine, event
+
+# Internal
+from app.core.validation import is_int_in
+
+# SQLite's largest integer: a bigger value overflows in the driver instead of failing cleanly.
+MAX_SQLITE_INTEGER = 2**63 - 1
+
+
+def is_row_id(value: object) -> TypeGuard[int]:
+    """True for an id any table could hold: a whole number from 1 to MAX_SQLITE_INTEGER."""
+    return is_int_in(value, 1, MAX_SQLITE_INTEGER)
 
 
 def _on_connect(dbapi_connection: sqlite3.Connection, _record: Any) -> None:

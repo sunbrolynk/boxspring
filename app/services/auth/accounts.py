@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 from sqlalchemy import Engine, exists, insert, literal, select, update
 
 # Internal
-from app.db.app_models import AppToken, AppUser, as_text
+from app.db.app_models import AppToken, AppUser
 from app.db.session import write
 from app.services.auth import credentials, passwords
 from app.services.auth.errors import (
@@ -87,7 +87,7 @@ def insert_first_account(engine: Engine, username: str, password_hash: str, *, v
 
     One transaction holding the write lock, so two racing claims cannot both win.
     """
-    stamp = as_text(credentials.now())
+    stamp = credentials.stamp()
     values = {
         "username": username,
         "username_key": username_key(username),
@@ -246,7 +246,7 @@ def change_password(
     """
     stored = confirm_password(engine, throttle, caller, current, client)
     fresh = passwords.hash_password(passwords.checked_password(new, caller.username))
-    stamp = as_text(credentials.now())
+    stamp = credentials.stamp()
     with write(engine) as connection:
         remember = connection.execute(
             select(AppToken.remember).where(AppToken.id == caller.credential_id)
@@ -278,7 +278,7 @@ def reset_password(engine: Engine, password: str, *, revoke_tokens: bool) -> tup
     """
     user_id, username = the_account(engine)
     fresh = passwords.hash_password(passwords.checked_password(password, username))
-    stamp = as_text(credentials.now())
+    stamp = credentials.stamp()
     with write(engine) as connection:
         connection.execute(
             update(AppUser)

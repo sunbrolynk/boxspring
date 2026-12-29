@@ -88,6 +88,11 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def stamp() -> str:
+    """now() as the text the time columns hold."""
+    return as_text(now())
+
+
 def _parse_time(value: object) -> datetime | None:
     try:
         return datetime.fromisoformat(value) if isinstance(value, str) else None
@@ -373,7 +378,7 @@ def revoke_token(engine: Engine, token_id: int, user_id: int | None = None, *, v
     statement = (
         update(AppToken)
         .where(AppToken.id == token_id, AppToken.kind == "token", AppToken.revoked_at.is_(None))
-        .values(revoked_at=as_text(now()))
+        .values(revoked_at=stamp())
     )
     if user_id is not None:
         statement = statement.where(AppToken.user_id == user_id)
@@ -393,5 +398,5 @@ def revoke_all_tokens(connection: Connection, user_id: int) -> int:
             AppToken.kind == "token",
             AppToken.revoked_at.is_(None),
         )
-        .values(revoked_at=as_text(now()))
+        .values(revoked_at=stamp())
     ).rowcount

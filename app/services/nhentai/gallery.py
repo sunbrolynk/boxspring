@@ -20,7 +20,7 @@ from app.core.logging import log_failure
 from app.core.text import encodes_as_utf8
 from app.core.validation import is_int_in
 from app.db.models import Hentai, HentaiTag, Tag
-from app.db.session import write
+from app.db.session import MAX_SQLITE_INTEGER, write
 from app.services.nhentai.client import Endpoint, NhentaiClient, NhentaiError
 from app.services.nhentai.validation import is_gallery_id, parse_gallery_id
 
@@ -134,7 +134,7 @@ def parse_gallery(gallery_id: int, data: object) -> GalleryRecord:
         "id": gallery_id,
         "cover_type": _letter(_dict(data.get("cover"), "cover").get("path"), "cover.path"),
         "media_id": media_id,
-        "num_favorites": _int(data.get("num_favorites"), "num_favorites", 0, 2**63 - 1),
+        "num_favorites": _int(data.get("num_favorites"), "num_favorites", 0, MAX_SQLITE_INTEGER),
         "num_pages": num_pages,
         "page_types": page_types,
         "scanlator": _text(data.get("scanlator"), "scanlator", required=False) or None,

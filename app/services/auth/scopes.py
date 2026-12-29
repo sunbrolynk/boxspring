@@ -14,9 +14,20 @@ class Scope(enum.IntEnum):
         """The scope a stored or sent word names; None for anything else, which denies."""
         return next((scope for scope in cls if scope.name.lower() == text), None)
 
+    @classmethod
+    def from_word(cls, text: object) -> "Scope":
+        """The scope a sent word names; ValueError, never repeating the word, for any other."""
+        scope = cls.parse(text)
+        if scope is None:
+            raise ValueError(f"a scope is one of {', '.join(SCOPE_WORDS)}")
+        return scope
+
     @property
     def word(self) -> str:
         return self.name.lower()
+
+
+SCOPE_WORDS = tuple(scope.word for scope in Scope)
 
 
 ROLE_SCOPES = {"admin": Scope.ADMIN}

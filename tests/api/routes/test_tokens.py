@@ -11,7 +11,7 @@ from app.db.app_models import as_text
 # Internal
 from app.services.auth import credentials
 from app.services.auth.credentials import TokenRequest
-from app.services.auth.scopes import Scope
+from app.services.auth.scopes import SCOPE_WORDS, Scope
 from tests.api.test_scopes import EXPECTED
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
@@ -158,3 +158,11 @@ def test_a_session_id_is_not_a_token_to_revoke(browser: Server, session: dict[st
     # Row 2 is the session itself.
     assert browser.http.delete("/api/v1/tokens/2", headers=session).status_code == 404
     assert browser.http.get("/api/v1/session", headers=session).status_code == 200
+
+
+def test_the_openapi_schema_lists_exactly_the_scope_words_in_their_order(
+    browser: Server, session: dict[str, str]
+) -> None:
+    schema = browser.http.get("/api/v1/openapi.json", headers=session).json()
+    scope = schema["components"]["schemas"]["TokenBody"]["properties"]["scope"]
+    assert (scope["type"], scope["enum"]) == ("string", list(SCOPE_WORDS))

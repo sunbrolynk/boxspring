@@ -57,6 +57,7 @@ from app.core.config import ConfigError, Settings, load_settings
 from app.core.instance import InstanceLockedError, instance_lock
 from app.core.logging import configure_logging, log_failure, run_logging
 from app.db.adopt import DatabaseError, prepare_database
+from app.db.session import MAX_SQLITE_INTEGER, is_row_id
 from app.main import LOOPBACK_HOSTS, create_app
 from app.services.auth import accounts, credentials
 from app.services.auth.errors import (
@@ -65,7 +66,7 @@ from app.services.auth.errors import (
     RuleError,
     ScopeTooWideError,
 )
-from app.services.auth.scopes import Scope
+from app.services.auth.scopes import SCOPE_WORDS, Scope
 from app.services.auth.setup import write_setup_code
 from app.services.library.archive import archive_gallery
 from app.services.nhentai.client import ImageClient, NhentaiClient
@@ -92,7 +93,6 @@ EXIT_SETUP = RunOutcome.SETUP_FAILED.exit_code
 SETUP_ERRORS = (InstanceLockedError, DatabaseError, ConfigError, SQLAlchemyError, OSError)
 EXIT_REFUSED = 1
 ACCOUNT_COMMANDS = ("user", "token")
-MAX_TOKEN_ID = 2**63 - 1
 
 
 class RefusedError(Exception):
@@ -111,8 +111,8 @@ def _gallery_id(text: str) -> int:
 
 
 def _token_id(text: str) -> int:
-    token_id = parse_decimal(text)
-    if token_id is None or not 1 <= token_id <= MAX_TOKEN_ID:
+    token_id = parse_decimal(text, max_digits=len(str(MAX_SQLITE_INTEGER)))
+    if not is_row_id(token_id):
         raise argparse.ArgumentTypeError("a token id is a positive whole number")
     return token_id
 
@@ -317,7 +317,9 @@ def _user(args: argparse.Namespace, engine: Engine) -> None:
 def _token(args: argparse.Namespace, engine: Engine) -> None:
     if args.action == "create":
         user_id, _username = accounts.the_account(engine)
-        request = credentials.TokenRequest(args.name, Scope[args.scope.upper()], args.expires_days)
+        request = credentials.TokenRequest(
+            args.name, Scope.from_word(args.scope), args.expires_days
+        )
         secret, row = credentials.create_token(engine, user_id, request, via="cli")
         print(secret)
         print(
@@ -396,7 +398,7 @@ def _parser() -> argparse.ArgumentParser:
     token_actions = token.add_subparsers(dest="action", required=True)
     token_create = token_actions.add_parser("create", help="create a token, shown once")
     token_create.add_argument("--name", required=True)
-    token_create.add_argument("--scope", required=True, choices=[s.word for s in Scope])
+    token_create.add_argument("--scope", required=True, choices=SCOPE_WORDS)
     token_create.add_argument(
         "--expires-days", type=int, default=credentials.TOKEN_DAYS_DEFAULT, metavar="DAYS"
     )

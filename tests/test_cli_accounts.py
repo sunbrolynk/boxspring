@@ -1,4 +1,5 @@
 # Standard library
+import argparse
 import io
 import sys
 from collections.abc import Iterator
@@ -10,7 +11,9 @@ import pytest
 # Internal
 from app import cli
 from app.core.config import IGNORED_KEYS, SETTING_KEYS
+from app.db.session import MAX_SQLITE_INTEGER
 from app.services.auth.passwords import Check, check_password
+from app.services.auth.scopes import SCOPE_WORDS
 from tests.conftest import FakeClock, rows
 from tests.support import cheap_owner_hash, cookie, log_in, restored_logging, serve, session_of
 
@@ -244,3 +247,43 @@ def test_a_reset_while_serving_signs_out_on_the_very_next_request(
         assert token_status == (401 if revoke else 200)
         assert log_in(server.http).status_code == 401
         assert log_in(server.http, PASSWORD).status_code == 204
+
+
+def token_create_choices() -> tuple[str, ...]:
+    """The --scope choices `token create` offers."""
+    parser = cli._parser()
+    [commands] = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    [actions] = [
+        a for a in commands.choices["token"]._actions if isinstance(a, argparse._SubParsersAction)
+    ]
+    [scope] = [a for a in actions.choices["create"]._actions if a.dest == "scope"]
+    assert scope.choices is not None
+    return tuple(scope.choices)
+
+
+def test_the_cli_offers_exactly_the_scope_words_in_their_order() -> None:
+    assert token_create_choices() == SCOPE_WORDS
+
+
+def test_a_token_id_past_sqlites_largest_integer_exits_2_before_the_database_opens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def never(_path: Path) -> None:
+        raise AssertionError("the database was opened")
+
+    monkeypatch.setattr("app.cli.prepare_database", never)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["token", "revoke", str(MAX_SQLITE_INTEGER + 1)])
+    assert stopped.value.code == 2
+    assert not (tmp_path / "db").exists()
+
+
+def test_the_largest_token_id_is_accepted_and_refused_only_as_no_live_token(
+    tmp_path: Path,
+) -> None:
+    assert cli.main(["token", "revoke", str(MAX_SQLITE_INTEGER)]) == 1
+    text = server_log(tmp_path)
+    assert (
+        f"cli command refused command=token revoke error_type=RefusedError error=no live token {MAX_SQLITE_INTEGER}"
+        in text
+    )

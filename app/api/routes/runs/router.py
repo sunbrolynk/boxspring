@@ -9,7 +9,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
 # Internal
-from app.api.deps import MAX_ROW_ID, ReadCaller, RowId, RunCaller, RuntimeDep
+from app.api.deps import ReadCaller, RowId, RunCaller, RuntimeDep
+from app.db.session import MAX_SQLITE_INTEGER
 
 router = APIRouter(prefix="/runs")
 
@@ -33,7 +34,7 @@ def list_runs(
     runtime: RuntimeDep,
     _caller: ReadCaller,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    before: Annotated[int | None, Query(ge=1, le=MAX_ROW_ID)] = None,
+    before: Annotated[int | None, Query(ge=1, le=MAX_SQLITE_INTEGER)] = None,
 ) -> dict[str, Any]:
     return {"runs": runtime.runs(limit, before)}
 
