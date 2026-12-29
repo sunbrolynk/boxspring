@@ -1,8 +1,10 @@
 """Every HTTP exchange: a cross-site check, a body size cap, security headers, the optional
-access line, and the gate that refuses anything not public without a valid credential.
+access line, the Host check, and the gate that refuses anything not public without a valid
+credential.
 """
 
 # Standard library
+import ipaddress
 import logging
 import time
 
@@ -10,6 +12,7 @@ import time
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -29,6 +32,9 @@ LENGTH_DIGITS = 19
 HEALTH_PATH = "/api/health"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 FORWARDED_HEADERS = frozenset({b"x-forwarded-for", b"x-forwarded-proto"})
+HOST_PASSED = "app.host_passed"
+MAX_REFUSED_NAMES = 10
+SHOWN_HOST_CHARS = 100
 SAME_SITE = (b"same-origin", b"none")
 SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),
@@ -54,29 +60,22 @@ PUBLIC = frozenset(
 class Guard:
     """Refuses cross-site writes and bodies over MAX_BODY_BYTES, counting what really arrives.
 
-    Without trusted proxies, the first request that carries forwarding headers logs one
-    warning: a proxy is in front that the server does not know about.
+    The first request whose forwarding headers go unused logs one warning: TRUSTED_PROXIES is
+    unset, or the address that sent them is not in it.
     """
 
-    def __init__(self, app: ASGIApp, access_log: bool, proxied: bool) -> None:
+    def __init__(self, app: ASGIApp, access_log: bool, trusted_proxies: tuple[str, ...]) -> None:
         self.app = app
         self.access_log = access_log
-        self.proxied = proxied
+        self.networks = [ipaddress.ip_network(entry) for entry in trusted_proxies]
         self.proxy_warned = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        if not (self.proxied or self.proxy_warned) and any(
-            name in FORWARDED_HEADERS for name, _value in scope["headers"]
-        ):
-            self.proxy_warned = True
-            log.warning(
-                "a request came through a proxy but TRUSTED_PROXIES is not set: every client "
-                "shares the proxy's address for login throttling and cookies are not marked "
-                "Secure; set TRUSTED_PROXIES to the proxy's address"
-            )
+        if not self.proxy_warned:
+            self._warn_about_proxy(scope)
         started = time.perf_counter()
         status = 0
 
@@ -116,6 +115,99 @@ class Guard:
                     status,
                     (time.perf_counter() - started) * 1000,
                 )
+
+    def _warn_about_proxy(self, scope: Scope) -> None:
+        if not any(name in FORWARDED_HEADERS for name, _value in scope["headers"]):
+            return
+        if not self.networks:
+            log.warning(
+                "a request likely came through a proxy but TRUSTED_PROXIES is not set: every "
+                "client shares the proxy's address for login throttling, cookies are not marked "
+                "Secure and writes from an HTTPS page may be refused as cross-site; set "
+                "TRUSTED_PROXIES to the proxy's address"
+            )
+        else:
+            peer = _ignored_peer(scope, self.networks)
+            if peer is None:
+                return
+            log.warning(
+                "a request from %s carried forwarding headers that were ignored because that "
+                "address is not in TRUSTED_PROXIES; add it to TRUSTED_PROXIES if it is your proxy",
+                peer,
+            )
+        self.proxy_warned = True
+
+
+class HostCheck(TrustedHostMiddleware):
+    """Starlette's Host check, with a warning naming each refused Host.
+
+    Once per distinct name and MAX_REFUSED_NAMES names per process, so a flood of made-up
+    names cannot fill the log.
+    """
+
+    def __init__(self, app: ASGIApp, allowed_hosts: list[str]) -> None:
+        super().__init__(app, allowed_hosts=allowed_hosts, www_redirect=False)
+
+        async def passed(scope: Scope, receive: Receive, send: Send) -> None:
+            scope[HOST_PASSED] = True
+            await app(scope, receive, send)
+
+        self.app = passed
+        self.refused: set[str] = set()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await super().__call__(scope, receive, send)
+        if scope["type"] in ("http", "websocket") and not scope.get(HOST_PASSED):
+            self._log_refused(scope)
+
+    def _log_refused(self, scope: Scope) -> None:
+        raw = next((value for name, value in scope["headers"] if name == b"host"), None)
+        shown = "(none)" if raw is None else _printable(raw.decode("latin-1"))
+        if shown in self.refused or len(self.refused) > MAX_REFUSED_NAMES:
+            return
+        self.refused.add(shown)
+        if len(self.refused) > MAX_REFUSED_NAMES:
+            log.warning("further refused host names are not logged")
+            return
+        log.warning(
+            "refused host=%s: add the name to ALLOWED_HOSTS if this server is reached by it",
+            shown,
+        )
+
+
+def _printable(value: str) -> str:
+    """value cut to SHOWN_HOST_CHARS, anything but printable ASCII escaped: it is the client's."""
+    cut = value[:SHOWN_HOST_CHARS]
+    shown = "".join(char if " " < char <= "~" else f"\\x{ord(char):02x}" for char in cut)
+    return shown + "..." if len(value) > SHOWN_HOST_CHARS else shown
+
+
+def _ignored_peer(
+    scope: Scope, networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
+) -> str | None:
+    """The connecting address when uvicorn left its forwarding headers unused, else None.
+
+    uvicorn replaces the client with an X-Forwarded-For entry only for a trusted peer, so a
+    client still outside the trusted networks and not taken from that header is the peer.
+    """
+    client = scope.get("client")
+    if client is None:
+        return None
+    host: str = client[0]
+    try:
+        if any(ipaddress.ip_address(host) in network for network in networks):
+            return None
+    except ValueError:
+        pass
+    forwarded = [
+        entry.strip()
+        for name, value in scope["headers"]
+        if name == b"x-forwarded-for"
+        for entry in value.decode("latin-1").split(",")
+    ]
+    if any(entry == host or entry.startswith((f"{host}:", f"[{host}]")) for entry in forwarded):
+        return None
+    return host
 
 
 def _cross_site(scope: Scope) -> bool:

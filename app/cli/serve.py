@@ -1,7 +1,7 @@
 """serve: the web API on HOST:PORT until it is stopped.
 
-A HOST beyond this computer serves plain HTTP; every start warns until TRUSTED_PROXIES names
-the HTTPS reverse proxy in front, and while any Host name is accepted.
+A HOST beyond this computer serves plain HTTP, which every start warns about, as it does while
+any Host name is accepted or a proxy's requests would all be refused.
 """
 
 # Standard library
@@ -46,29 +46,38 @@ def _bind(loaded: Settings) -> socket.socket:
     """The listening socket, bound before the app starts so a taken port is a setup error.
 
     An IPv6 HOST listens on IPv6 only (create_server sets IPV6_V6ONLY): an IPv4 client seen
-    as ::ffff:a.b.c.d would never match an IPv4 TRUSTED_PROXIES entry. 0.0.0.0 is for IPv4.
+    as ::ffff:a.b.c.d would never match an IPv4 TRUSTED_PROXIES entry.
     """
     family = socket.AF_INET6 if ":" in loaded.host else socket.AF_INET
     return socket.create_server((loaded.host, loaded.port), family=family)
 
 
-def _log_exposure(loaded: Settings) -> list[str]:
-    """Warn about what this HOST and these settings expose; the allowed Host names."""
-    hosts = allowed_hosts(loaded)
-    if not (is_loopback(loaded.host) or loaded.trusted_proxies):
+def _log_exposure(loaded: Settings, hosts: list[str]) -> None:
+    """Warn about what this HOST and these settings expose, then name them."""
+    if not is_loopback(loaded.host):
         log.warning(
-            "HOST=%s serves plain HTTP beyond this computer: passwords and cookies can be read "
-            "on the network; put an HTTPS reverse proxy in front and set TRUSTED_PROXIES",
+            "HOST=%s serves plain HTTP beyond this computer: %s",
             loaded.host,
+            "clients on the network can bypass the proxy; bind HOST to 127.0.0.1 or the address "
+            "the proxy connects to"
+            if loaded.trusted_proxies
+            else "passwords and cookies can be read on the network; put an HTTPS reverse proxy "
+            "in front and set TRUSTED_PROXIES",
         )
     if hosts == ["*"]:
         log.warning("any host name is accepted; set ALLOWED_HOSTS to the names you use")
+    elif loaded.trusted_proxies and not loaded.allowed_hosts:
+        log.warning(
+            "requests through the proxy are refused until ALLOWED_HOSTS names the host the "
+            "proxy forwards"
+        )
     log.info(
-        "server hosts allowed=%s trusted_proxies=%s",
+        "server hosts bind=%s:%d allowed=%s trusted_proxies=%s",
+        f"[{loaded.host}]" if ":" in loaded.host else loaded.host,
+        loaded.port,
         ",".join(hosts),
         ",".join(loaded.trusted_proxies) or "none",
     )
-    return hosts
 
 
 def serve(loaded: Settings) -> int:
@@ -77,17 +86,11 @@ def serve(loaded: Settings) -> int:
 
     def body() -> BaseException | None:
         """None once the server ran and stopped, else the reason its app did not start."""
-        hosts = _log_exposure(loaded)
+        _log_exposure(loaded, allowed_hosts(loaded))
         trusted = list(loaded.trusted_proxies)
         with open_store(loaded, lock=True) as (engine, service), _bind(loaded) as listener:
             digest = write_setup_code(engine, loaded.database_path)
-            app = create_app(
-                engine=engine,
-                settings=service,
-                setup_digest=digest,
-                allowed_hosts=hosts,
-                proxied=bool(trusted),
-            )
+            app = create_app(engine=engine, settings=service, setup_digest=digest)
             server = uvicorn.Server(
                 uvicorn.Config(
                     app,

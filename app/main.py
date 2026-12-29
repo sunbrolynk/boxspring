@@ -9,18 +9,17 @@ clients.
 
 # Standard library
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
 
 # Third party
 from fastapi import FastAPI
 from sqlalchemy import Engine
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 # Internal
 from app import __version__
 from app.api import errors
-from app.api.middleware import AuthGate, Guard
+from app.api.middleware import AuthGate, Guard, HostCheck
 from app.api.routes.account.router import router as account_router
 from app.api.routes.health.router import router as health_router
 from app.api.routes.runs.router import router as runs_router
@@ -29,7 +28,7 @@ from app.api.routes.settings.router import router as settings_router
 from app.api.routes.setup.router import router as setup_router
 from app.api.routes.system.router import router as system_router
 from app.api.routes.tokens.router import router as tokens_router
-from app.core.config import LOOPBACK_NAMES
+from app.core.config import allowed_hosts
 from app.services.auth.passwords import dummy_hash
 from app.services.nhentai.client import ImageClient
 from app.services.runs.store import recover_runs
@@ -49,14 +48,12 @@ def create_app(
     sleep: Callable[[float], None] = time.sleep,
     start_worker: bool = True,
     setup_digest: bytes | None = None,
-    allowed_hosts: Sequence[str] = LOOPBACK_NAMES,
-    proxied: bool = False,
 ) -> FastAPI:
     """Build the app on an open database whose instance lock the caller holds.
 
     setup_digest is the SHA-256 of the setup code written for this start, None once an
-    account exists. allowed_hosts is config.allowed_hosts' answer; proxied says uvicorn
-    reads X-Forwarded-For and X-Forwarded-Proto from TRUSTED_PROXIES.
+    account exists. The Host names it answers to and the proxies it trusts come from the
+    settings' ALLOWED_HOSTS, HOST and TRUSTED_PROXIES.
     """
 
     def start(stack: ExitStack) -> Runtime:
@@ -117,7 +114,10 @@ def create_app(
     for router in routers:
         app.include_router(router, prefix=API_PREFIX)
     app.add_middleware(AuthGate)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts, www_redirect=False)
+    current = settings.current
+    app.add_middleware(HostCheck, allowed_hosts=allowed_hosts(current))
     # Added last, so it wraps everything, the Host refusal included.
-    app.add_middleware(Guard, access_log=settings.current.access_log, proxied=proxied)
+    app.add_middleware(
+        Guard, access_log=current.access_log, trusted_proxies=current.trusted_proxies
+    )
     return app

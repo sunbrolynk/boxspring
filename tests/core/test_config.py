@@ -491,6 +491,7 @@ def test_trusted_proxies_refuse_names_everything_host_bits_and_scopes_naming_the
         ("127.0.0.2", True),
         ("::1", True),
         ("localhost", True),
+        ("LocalHost", True),
         ("0.0.0.0", False),
         ("::", False),
         ("192.168.1.5", False),
@@ -514,12 +515,13 @@ def test_only_loopback_addresses_and_localhost_count_as_this_computer(
         ),
         ({}, list(LOOPBACK_NAMES)),
         ({"HOST": "::1"}, list(LOOPBACK_NAMES)),
-        ({"TRUSTED_PROXIES": "127.0.0.1"}, ["*"]),
+        ({"TRUSTED_PROXIES": "127.0.0.1"}, list(LOOPBACK_NAMES)),
+        ({"HOST": "0.0.0.0", "TRUSTED_PROXIES": "10.0.0.2"}, list(LOOPBACK_NAMES)),
         ({"HOST": "0.0.0.0"}, ["*"]),
         ({"HOST": "192.168.1.5"}, ["*"]),
     ],
 )
-def test_the_server_answers_to_loopback_plus_allowed_hosts_or_any_name_when_unset_beyond_it(
+def test_the_server_answers_to_loopback_plus_allowed_hosts_or_any_name_only_beyond_it_unproxied(
     env: dict[str, str], expected: list[str], tmp_path: Path
 ) -> None:
     assert allowed_hosts(load_settings(env, tmp_path / "absent.toml")) == expected

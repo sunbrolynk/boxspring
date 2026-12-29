@@ -242,9 +242,14 @@ def test_an_ipv6_entry_matches_the_bracketed_host_a_browser_sends(
 
 @pytest.mark.parametrize(
     ("values", "status"),
-    [({"HOST": "0.0.0.0"}, 200), ({"TRUSTED_PROXIES": "127.0.0.1"}, 200), ({}, 400)],
+    [
+        ({"HOST": "0.0.0.0"}, 200),
+        ({"TRUSTED_PROXIES": "127.0.0.1"}, 400),
+        ({"HOST": "0.0.0.0", "TRUSTED_PROXIES": "10.0.0.2"}, 400),
+        ({}, 400),
+    ],
 )
-def test_with_no_allowed_hosts_any_name_passes_only_beyond_loopback_or_behind_a_proxy(
+def test_with_no_allowed_hosts_any_name_passes_only_beyond_loopback_without_a_proxy(
     tmp_path: Path, clock: FakeClock, values: dict[str, str], status: int
 ) -> None:
     with restored_logging(), serve(tmp_path, clock, env=values) as running:

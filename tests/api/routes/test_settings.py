@@ -60,8 +60,7 @@ def test_patch_refuses_the_lan_keys_and_never_stores_them(
     assert response.status_code == 422
     assert response.json() == {"detail": f"{key} cannot be changed here"}
     assert server.sql("SELECT value FROM app_setting WHERE key = ?", key) == []
-    current = server.runtime.settings.current
-    assert (current.allowed_hosts, current.trusted_proxies, current.library_split) == ((), (), 0)
+    assert server.runtime.settings.current.library_split == 0
     assert key not in server.http.get("/api/settings").json()["values"]
 
 

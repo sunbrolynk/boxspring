@@ -41,8 +41,8 @@ BOOTSTRAP_KEYS = (
     "TRUSTED_PROXIES",
     "ACCESS_LOG",
 )
-# Always accepted as Host, on any port: a page on another site that rebinds its own name to
-# 127.0.0.1 still sends that name, and is refused.
+# Accepted as Host on any port whatever ALLOWED_HOSTS says. Unless any name is accepted, a page
+# that rebinds its own name to 127.0.0.1 still sends that name, and is refused.
 LOOPBACK_NAMES = ("127.0.0.1", "[::1]", "localhost")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -360,7 +360,7 @@ def load_settings(
 def is_loopback(host: str) -> bool:
     """True when HOST listens on this computer only."""
     try:
-        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+        return host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
 
@@ -368,11 +368,9 @@ def is_loopback(host: str) -> bool:
 def allowed_hosts(settings: Settings) -> list[str]:
     """The Host names the server answers to; ["*"] accepts any.
 
-    Unset ALLOWED_HOSTS means the loopback names on a loopback HOST with no proxy, and any name
-    otherwise, which serve warns about on every start.
+    Any name only with ALLOWED_HOSTS and TRUSTED_PROXIES unset and HOST beyond this computer,
+    which serve warns about on every start.
     """
-    if settings.allowed_hosts:
+    if settings.allowed_hosts or settings.trusted_proxies or is_loopback(settings.host):
         return [*LOOPBACK_NAMES, *settings.allowed_hosts]
-    if is_loopback(settings.host) and not settings.trusted_proxies:
-        return list(LOOPBACK_NAMES)
     return ["*"]

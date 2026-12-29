@@ -12,10 +12,9 @@ from typing import Any
 # Third party
 import httpx
 import pytest
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 # Internal
-from app.api.middleware import Guard
+from app.api.middleware import Guard, HostCheck
 from app.cli import main as cli
 from app.cli import runs, serve
 from app.core.config import (
@@ -218,8 +217,10 @@ def free_port(host: str) -> int:
         return int(probe.getsockname()[1])
 
 
-PLAIN_HTTP = "serves plain HTTP beyond this computer"
+PLAIN_HTTP = "serves plain HTTP beyond this computer: passwords and cookies can be read"
+BYPASS = "serves plain HTTP beyond this computer: clients on the network can bypass the proxy"
 ANY_HOST = "any host name is accepted"
+PROXY_REFUSED = "requests through the proxy are refused until ALLOWED_HOSTS names the host"
 
 
 @pytest.fixture
@@ -237,23 +238,24 @@ def binds(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, int]]:
 
 
 def app_options(server: FakeServer) -> tuple[Any, Any]:
-    """The Host names and the proxy flag serve gave the app it hands uvicorn."""
+    """The Host names and the trusted proxies of the app serve hands uvicorn."""
     options = {entry.cls: entry.kwargs for entry in server.config.app.user_middleware}
-    return options[TrustedHostMiddleware]["allowed_hosts"], options[Guard]["proxied"]
+    return options[HostCheck]["allowed_hosts"], options[Guard]["trusted_proxies"]
 
 
 @pytest.mark.parametrize(
-    ("host", "family"),
+    ("host", "family", "bind"),
     [
-        ("0.0.0.0", socket.AF_INET),
-        ("192.168.1.5", socket.AF_INET),
-        ("::", socket.AF_INET6),
-        ("example.com", socket.AF_INET),
+        ("0.0.0.0", socket.AF_INET, "0.0.0.0:8000"),
+        ("192.168.1.5", socket.AF_INET, "192.168.1.5:8000"),
+        ("::", socket.AF_INET6, "[::]:8000"),
+        ("example.com", socket.AF_INET, "example.com:8000"),
     ],
 )
 def test_serve_listens_beyond_this_computer_and_warns_about_plain_http_and_any_host(
     host: str,
     family: int,
+    bind: str,
     monkeypatch: pytest.MonkeyPatch,
     servers: list[FakeServer],
     binds: list[tuple[Any, int]],
@@ -264,13 +266,14 @@ def test_serve_listens_beyond_this_computer_and_warns_about_plain_http_and_any_h
     assert binds == [((host, 8000), family)]
     [server] = servers
     assert (server.config.proxy_headers, server.config.forwarded_allow_ips) == (False, [])
-    assert app_options(server) == (["*"], False)
+    assert app_options(server) == (["*"], ())
     text = server_log(tmp_path)
     assert text.count(PLAIN_HTTP) == 1 and text.count(ANY_HOST) == 1
-    assert "server hosts allowed=* trusted_proxies=none" in text
+    assert BYPASS not in text and PROXY_REFUSED not in text
+    assert f"server hosts bind={bind} allowed=* trusted_proxies=none" in text
 
 
-def test_serve_behind_a_trusted_proxy_reads_its_headers_and_warns_about_nothing(
+def test_serve_behind_a_trusted_proxy_reads_its_headers_and_warns_only_about_a_bypass(
     monkeypatch: pytest.MonkeyPatch,
     servers: list[FakeServer],
     binds: list[tuple[Any, int]],
@@ -284,14 +287,15 @@ def test_serve_behind_a_trusted_proxy_reads_its_headers_and_warns_about_nothing(
     [server] = servers
     assert server.config.proxy_headers is True
     assert server.config.forwarded_allow_ips == ["10.0.0.2/32"]
-    assert app_options(server) == ([*LOOPBACK_NAMES, "archive.example"], True)
+    assert app_options(server) == ([*LOOPBACK_NAMES, "archive.example"], ("10.0.0.2/32",))
     text = server_log(tmp_path)
-    assert PLAIN_HTTP not in text and ANY_HOST not in text
+    assert PLAIN_HTTP not in text and ANY_HOST not in text and PROXY_REFUSED not in text
+    assert text.count("HOST=0.0.0.0 " + BYPASS) == 1
     allowed = "127.0.0.1,[::1],localhost,archive.example"
-    assert f"server hosts allowed={allowed} trusted_proxies=10.0.0.2/32" in text
+    assert f"server hosts bind=0.0.0.0:8000 allowed={allowed} trusted_proxies=10.0.0.2/32" in text
 
 
-def test_a_loopback_host_behind_a_proxy_with_no_allowed_hosts_warns_only_about_any_host(
+def test_a_loopback_host_behind_a_proxy_with_no_allowed_hosts_answers_loopback_only_and_warns(
     monkeypatch: pytest.MonkeyPatch,
     servers: list[FakeServer],
     binds: list[tuple[Any, int]],
@@ -299,8 +303,11 @@ def test_a_loopback_host_behind_a_proxy_with_no_allowed_hosts_warns_only_about_a
 ) -> None:
     monkeypatch.setenv("TRUSTED_PROXIES", "127.0.0.1")
     assert cli.main(["serve"]) == 0
+    [server] = servers
+    assert app_options(server) == (list(LOOPBACK_NAMES), ("127.0.0.1/32",))
     text = server_log(tmp_path)
-    assert PLAIN_HTTP not in text and text.count(ANY_HOST) == 1
+    assert text.count(PROXY_REFUSED) == 1
+    assert PLAIN_HTTP not in text and BYPASS not in text and ANY_HOST not in text
 
 
 SENTINEL_SETTING = "sentinel-api-key-8b2f41"
@@ -308,14 +315,18 @@ SENTINEL_COOKIE = "sentinel-cookie-5e7a90"
 
 
 @pytest.mark.parametrize(
-    ("proxies", "shown", "plain_http"),
-    [("", "none", True), ("10.0.0.2", "10.0.0.2/32", False)],
+    ("proxies", "shown", "allowed", "warnings"),
+    [
+        ("", "none", "*", (PLAIN_HTTP, ANY_HOST)),
+        ("10.0.0.2", "10.0.0.2/32", "127.0.0.1,[::1],localhost", (BYPASS, PROXY_REFUSED)),
+    ],
     ids=["direct", "proxied"],
 )
 def test_the_exposure_lines_name_the_host_but_never_a_secret(
     proxies: str,
     shown: str,
-    plain_http: bool,
+    allowed: str,
+    warnings: tuple[str, str],
     monkeypatch: pytest.MonkeyPatch,
     servers: list[FakeServer],
     binds: list[tuple[Any, int]],
@@ -330,9 +341,9 @@ def test_the_exposure_lines_name_the_host_but_never_a_secret(
     assert cli.main(["serve"]) == 0
     assert binds == [(("0.0.0.0", 8123), socket.AF_INET)]  # the file holding the cookie was read
     text = server_log(tmp_path)
-    assert ("HOST=0.0.0.0 serves plain HTTP" in text) is plain_http
-    assert text.count(ANY_HOST) == 1
-    assert f"server hosts allowed=* trusted_proxies={shown}" in text
+    assert [w for w in (PLAIN_HTTP, BYPASS, ANY_HOST, PROXY_REFUSED) if w in text] == list(warnings)
+    assert "HOST=0.0.0.0 serves plain HTTP" in text
+    assert f"server hosts bind=0.0.0.0:8123 allowed={allowed} trusted_proxies={shown}" in text
     code = (tmp_path / "db" / "setup-code.txt").read_text(encoding="ascii").strip()
     for secret in (SENTINEL_SETTING, SENTINEL_COOKIE, code):
         assert secret not in text
@@ -358,15 +369,18 @@ def test_serve_runs_uvicorn_plainly_on_a_loopback_host(
     assert (config.workers, config.log_config, config.access_log) == (1, None, False)
     assert (config.proxy_headers, config.server_header) == (False, False)
     assert config.forwarded_allow_ips == []
-    assert app_options(server) == (list(LOOPBACK_NAMES), False)
+    assert app_options(server) == (list(LOOPBACK_NAMES), ())
     assert server.listening[1] == port
     assert server.listening[0] == ("::1" if host == "::1" else "127.0.0.1")
     with instance_lock(tmp_path / "db" / "db.sqlite"):
         pass  # released once uvicorn returns
     text = server_log(tmp_path)
     assert text.count("server start version=") == 1 and text.count("server stop") == 1
-    assert PLAIN_HTTP not in text and ANY_HOST not in text
-    assert "server hosts allowed=127.0.0.1,[::1],localhost trusted_proxies=none" in text
+    assert PLAIN_HTTP not in text and ANY_HOST not in text and PROXY_REFUSED not in text
+    bind = f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
+    assert (
+        f"server hosts bind={bind} allowed=127.0.0.1,[::1],localhost trusted_proxies=none" in text
+    )
 
 
 def test_serve_holds_the_lock_while_uvicorn_runs(

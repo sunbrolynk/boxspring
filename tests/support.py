@@ -25,7 +25,7 @@ with warnings.catch_warnings():
 __all__ = ["TestClient"]
 
 # Internal
-from app.core.config import SecretStr, Settings, allowed_hosts, load_settings
+from app.core.config import SecretStr, Settings, load_settings
 from app.db.adopt import prepare_database
 from app.main import create_app
 from app.services.auth import accounts, credentials, passwords
@@ -219,8 +219,6 @@ def serve(
 ) -> Iterator[Server]:
     """The app under TestClient with its worker not started; drive runtime.worker.run_next().
 
-    The Host names and the proxy flag come from the settings, as serve passes them.
-
     With auth the account OWNER exists and every request carries its admin API token; without,
     there is no account and setup-code.txt holds this start's setup code.
     """
@@ -245,11 +243,9 @@ def serve(
         sleep=clock.sleep,
         start_worker=False,
         setup_digest=digest,
-        allowed_hosts=allowed_hosts(loaded),
-        proxied=bool(loaded.trusted_proxies),
     )
     try:
-        # The app answers only to this computer's own names.
+        # A loopback name, which every Host setting accepts.
         with TestClient(app, base_url="http://127.0.0.1", headers=headers) as http:
             yield Server(
                 app,

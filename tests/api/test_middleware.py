@@ -1,10 +1,13 @@
 # Standard library
+import asyncio
 import logging
 from pathlib import Path
 
 # Third party
 import pytest
 from sqlalchemy.exc import OperationalError
+from starlette.types import Message, Receive, Send
+from starlette.types import Scope as ASGIScope
 from starlette.websockets import WebSocketDisconnect
 
 # Internal
@@ -12,6 +15,7 @@ from app.api import middleware
 from app.services.auth import credentials
 from app.services.auth.credentials import TokenRequest
 from app.services.auth.scopes import Scope
+from tests.api.test_main import LAN, PROXY, STRANGER, from_peer
 from tests.api.test_scopes import EXPECTED
 from tests.conftest import FakeClock
 from tests.support import Server, cookie, log_in, restored_logging, serve, session_of
@@ -241,7 +245,8 @@ def test_a_declared_length_reads_at_most_19_digits_and_never_raises(
     assert middleware._declared_length(scope) == expected
 
 
-PROXY_WARNING = "a request came through a proxy but TRUSTED_PROXIES is not set"
+PROXY_WARNING = "a request likely came through a proxy but TRUSTED_PROXIES is not set"
+IGNORED_WARNING = "is not in TRUSTED_PROXIES"
 SENTINEL_TOKEN = "sentinel-token-3c9e1a"
 
 
@@ -264,6 +269,7 @@ def test_forwarded_requests_without_trusted_proxies_warn_once(
         assert server.http.get("/api/system", headers=forwarded).status_code == 200
     [record] = proxy_warnings(caplog)
     assert record.levelno == logging.WARNING
+    assert "may be refused as cross-site" in record.getMessage()
     assert "set TRUSTED_PROXIES to the proxy's address" in record.getMessage()
 
 
@@ -275,15 +281,54 @@ def test_requests_without_forwarding_headers_never_warn(
     assert proxy_warnings(caplog) == []
 
 
-def test_forwarded_requests_with_trusted_proxies_never_warn(
-    tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture
+def ignored_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if IGNORED_WARNING in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    ("proxies", "peer", "headers"),
+    [
+        ("10.0.0.2", PROXY, {"x-forwarded-for": "203.0.113.7", "x-forwarded-proto": "https"}),
+        ("10.0.0.2", PROXY, {"x-forwarded-proto": "https"}),
+        ("10.0.0.0/24", ("10.0.0.9", 41000), {"x-forwarded-for": "203.0.113.7"}),
+        ("10.0.0.2", PROXY, {"x-forwarded-for": "203.0.113.7:5000"}),
+        ("10.0.0.2", PROXY, {"x-forwarded-for": "[2001:db8::7]:5000"}),
+        ("10.0.0.2", PROXY, {"x-forwarded-for": "198.51.100.4, 203.0.113.7"}),
+        ("10.0.0.2", STRANGER, {}),
+    ],
+    ids=["for-and-proto", "proto-only", "network", "port", "ipv6-port", "chain", "no-headers"],
+)
+def test_forwarded_requests_the_server_uses_never_warn(
+    tmp_path: Path,
+    clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+    proxies: str,
+    peer: tuple[str, int],
+    headers: dict[str, str],
 ) -> None:
-    caplog.set_level(logging.INFO)
-    forwarded = {"x-forwarded-for": "203.0.113.7", "x-forwarded-proto": "https"}
-    with restored_logging(), serve(tmp_path, clock, TRUSTED_PROXIES="127.0.0.1") as running:
+    env = {**LAN, "TRUSTED_PROXIES": proxies}
+    with restored_logging(), serve(tmp_path, clock, env=env) as running:
         for _ in range(2):
-            assert running.http.get("/api/system", headers=forwarded).status_code == 200
-    assert proxy_warnings(caplog) == []
+            assert from_peer(running, peer, "GET", "/api/health", headers).status_code == 200
+    assert ignored_warnings(caplog) == [] and proxy_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"x-forwarded-for": "203.0.113.7"}, {"x-forwarded-proto": "https"}],
+    ids=["for", "proto"],
+)
+def test_forwarded_requests_from_an_untrusted_peer_warn_once_naming_it(
+    tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture, headers: dict[str, str]
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, env=LAN) as running:
+        for _ in range(2):
+            assert from_peer(running, STRANGER, "GET", "/api/health", headers).status_code == 200
+    [record] = ignored_warnings(caplog)
+    assert record.levelno == logging.WARNING
+    assert f"a request from {STRANGER[0]} carried forwarding headers" in record.getMessage()
+    assert "add it to TRUSTED_PROXIES" in record.getMessage()
+    assert "203.0.113.7" not in caplog.text and proxy_warnings(caplog) == []
 
 
 def test_the_proxy_warning_carries_no_header_values(
@@ -299,3 +344,96 @@ def test_the_proxy_warning_carries_no_header_values(
     assert SENTINEL_TOKEN not in record.getMessage() and "203.0.113.77" not in record.getMessage()
     assert SENTINEL_TOKEN not in caplog.text
     assert server.token and server.token not in caplog.text
+
+
+REFUSED = "refused host="
+FURTHER = "further refused host names are not logged"
+
+
+def through_host_check(check: middleware.HostCheck, host: bytes | None) -> int:
+    """The status HostCheck answers one GET with; the app behind it answers 204."""
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "root_path": "",
+        "scheme": "http",
+        "server": ("127.0.0.1", 8000),
+        "headers": [] if host is None else [(b"host", host)],
+    }
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b""}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    asyncio.run(check(scope, receive, send))
+    return int(sent[0]["status"])
+
+
+async def no_content(scope: ASGIScope, receive: Receive, send: Send) -> None:
+    await send({"type": "http.response.start", "status": 204, "headers": []})
+    await send({"type": "http.response.body", "body": b""})
+
+
+def refused_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and (REFUSED in r.getMessage() or FURTHER in r.getMessage())
+    ]
+
+
+def test_a_refused_host_is_logged_once_per_name_and_an_allowed_one_never(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1", "archive.example"])
+    hosts = [b"evil.example", b"127.0.0.1:8000", b"evil.example", b"archive.example", None]
+    assert [through_host_check(check, host) for host in hosts] == [400, 204, 400, 204, 400]
+    assert refused_lines(caplog) == [
+        "refused host=evil.example: add the name to ALLOWED_HOSTS if this server is reached by it",
+        "refused host=(none): add the name to ALLOWED_HOSTS if this server is reached by it",
+    ]
+
+
+def test_with_any_host_allowed_nothing_is_refused_or_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    check = middleware.HostCheck(no_content, allowed_hosts=["*"])
+    assert through_host_check(check, b"evil.example") == 204
+    assert refused_lines(caplog) == []
+
+
+def test_a_refused_host_is_shown_escaped_and_cut(caplog: pytest.LogCaptureFixture) -> None:
+    check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1"])
+    long_name = b"a" * (middleware.SHOWN_HOST_CHARS + 50)
+    for host in (b"evil\x1b[2J\n.example \xe9", long_name):
+        assert through_host_check(check, host) == 400
+    shown = [line.removeprefix(REFUSED).split(": add")[0] for line in refused_lines(caplog)]
+    assert shown == [
+        "evil\\x1b[2J\\x0a.example\\x20\\xe9",
+        "a" * middleware.SHOWN_HOST_CHARS + "...",
+    ]
+
+
+def test_refused_hosts_stop_being_logged_after_the_tenth_name(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1"])
+    names = [f"evil{n}.example".encode() for n in range(middleware.MAX_REFUSED_NAMES + 3)]
+    for host in [*names, names[0]]:
+        assert through_host_check(check, host) == 400
+    lines = refused_lines(caplog)
+    assert len(lines) == middleware.MAX_REFUSED_NAMES + 1
+    assert all(REFUSED in line for line in lines[:-1]) and lines[-1] == FURTHER
+    assert f"host=evil{middleware.MAX_REFUSED_NAMES - 1}.example" in lines[-2]
+
+
+def test_the_app_logs_the_host_it_refuses(server: Server, caplog: pytest.LogCaptureFixture) -> None:
+    assert server.http.get("/api/system", headers={"host": "evil.example"}).status_code == 400
+    assert server.http.get("/api/system").status_code == 200
+    assert [line.split(":")[0] for line in refused_lines(caplog)] == ["refused host=evil.example"]
