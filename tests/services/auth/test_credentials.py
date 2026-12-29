@@ -1,0 +1,299 @@
+# Standard library
+from contextlib import AbstractContextManager
+from datetime import timedelta
+
+# Third party
+import pytest
+from sqlalchemy import Connection, Engine
+
+# Internal
+from app.db.session import write
+from app.services.auth import credentials, scopes
+from app.services.auth.credentials import TokenRequest, as_text
+from app.services.auth.errors import RuleError, ScopeTooWideError
+from app.services.auth.scopes import Scope
+from tests.services.auth.conftest import START, Now, sql
+from tests.support import cheap_owner_hash
+
+USER_ID = 1
+LIFETIMES = [
+    pytest.param(False, timedelta(hours=1), timedelta(hours=24), id="session"),
+    pytest.param(True, timedelta(days=7), timedelta(days=30), id="remember-me"),
+]
+
+
+def start_session(engine: Engine, remember: bool = False) -> str:
+    secret = credentials.issue_session(
+        engine, USER_ID, cheap_owner_hash(), remember=remember, ip="192.0.2.1", user_agent="test"
+    )
+    assert secret is not None
+    return secret
+
+
+def insert_session(engine: Engine, remember: bool = False) -> str:
+    """A session written without the pruning a login does first."""
+    with write(engine) as connection:
+        secret = credentials.insert_session(
+            connection, USER_ID, remember=remember, ip=None, user_agent=None
+        )
+    assert secret is not None
+    return secret
+
+
+def new_token(engine: Engine, scope: Scope = Scope.READ, days: int = 90) -> str:
+    secret, _row = credentials.create_token(
+        engine, USER_ID, TokenRequest("script", scope, days), via="test"
+    )
+    return secret
+
+
+@pytest.mark.parametrize(("remember", "idle", "_absolute"), LIFETIMES)
+def test_a_session_ends_after_its_idle_lifetime_and_not_a_second_before(
+    engine: Engine, now: Now, remember: bool, idle: timedelta, _absolute: timedelta
+) -> None:
+    kept, dropped = start_session(engine, remember), start_session(engine, remember)
+    now.move(seconds=idle.total_seconds() - 1)
+    assert credentials.resolve(engine, kept, "session") is not None
+    now.move(seconds=1)
+    assert credentials.resolve(engine, dropped, "session") is None
+    # The one used a second before its idle limit got a fresh idle period.
+    assert credentials.resolve(engine, kept, "session") is not None
+
+
+@pytest.mark.parametrize(("remember", "idle", "absolute"), LIFETIMES)
+def test_a_session_in_constant_use_still_ends_at_its_absolute_lifetime(
+    engine: Engine, now: Now, remember: bool, idle: timedelta, absolute: timedelta
+) -> None:
+    secret = start_session(engine, remember)
+    step = idle - timedelta(minutes=1)
+    while now.at + step < START + absolute:
+        now.move(seconds=step.total_seconds())
+        assert credentials.resolve(engine, secret, "session") is not None
+    now.at = START + absolute - timedelta(seconds=1)
+    assert credentials.resolve(engine, secret, "session") is not None
+    now.at = START + absolute
+    assert credentials.resolve(engine, secret, "session") is None
+
+
+def test_last_used_is_written_at_most_once_a_minute(engine: Engine, now: Now) -> None:
+    secret = start_session(engine)
+    last_used = "SELECT last_used_at FROM app_token WHERE kind = 'session'"
+    now.move(seconds=59)
+    assert credentials.resolve(engine, secret, "session") is not None
+    assert sql(engine, last_used) == [(as_text(START),)]
+    now.move(seconds=2)
+    assert credentials.resolve(engine, secret, "session") is not None
+    assert sql(engine, last_used) == [(as_text(START + timedelta(seconds=61)),)]
+
+
+def test_a_request_within_the_minute_opens_no_write_transaction(
+    engine: Engine, now: Now, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every write takes the database's one write lock, so a request that has nothing to
+    # record must not ask for it.
+    secret = start_session(engine)
+    writes: list[int] = []
+
+    def counted(target: Engine) -> AbstractContextManager[Connection]:
+        writes.append(1)
+        return write(target)
+
+    monkeypatch.setattr("app.services.auth.credentials.write", counted)
+    now.move(seconds=59)
+    assert credentials.resolve(engine, secret, "session") is not None
+    assert writes == []
+    now.move(seconds=2)
+    assert credentials.resolve(engine, secret, "session") is not None
+    assert writes == [1]
+
+
+def test_a_token_is_marked_used_on_its_first_request(engine: Engine, now: Now) -> None:
+    secret = new_token(engine)
+    assert sql(engine, "SELECT last_used_at FROM app_token") == [(None,)]
+    assert credentials.resolve(engine, secret, "token") is not None
+    assert sql(engine, "SELECT last_used_at FROM app_token") == [(as_text(START),)]
+
+
+def test_every_login_gets_a_new_secret_and_its_own_row(engine: Engine) -> None:
+    first, second = start_session(engine), start_session(engine)
+    assert first != second
+    assert sql(engine, "SELECT count(*) FROM app_token WHERE kind = 'session'") == [(2,)]
+    stored = {row[0] for row in sql(engine, "SELECT token_hash FROM app_token")}
+    assert first not in stored and second not in stored
+
+
+def test_pruning_drops_ended_sessions_and_keeps_live_ones_and_tokens(
+    engine: Engine, now: Now
+) -> None:
+    now.at = START - timedelta(days=31)
+    stale_but_used = insert_session(engine, remember=True)
+    expired_token = new_token(engine, days=1)
+    now.at = START - timedelta(days=8)
+    insert_session(engine, remember=True)  # idle past 7 days
+    now.at = START - timedelta(days=2)
+    remembered = insert_session(engine, remember=True)
+    now.at = START - timedelta(hours=2)
+    insert_session(engine)  # idle past 1 hour
+    now.at = START - timedelta(minutes=30)
+    recent = insert_session(engine)
+    # Used an hour ago, so only its 30-day absolute lifetime has run out.
+    sql(
+        engine,
+        "UPDATE app_token SET last_used_at = ? WHERE id = 1",
+        as_text(START - timedelta(hours=1)),
+    )
+    now.at = START
+    with write(engine) as connection:
+        assert credentials.prune_sessions(connection) == 3
+    assert credentials.resolve(engine, remembered, "session") is not None
+    assert credentials.resolve(engine, recent, "session") is not None
+    assert credentials.resolve(engine, stale_but_used, "session") is None
+    assert sql(engine, "SELECT kind, count(*) FROM app_token GROUP BY kind") == [
+        ("session", 2),
+        ("token", 1),
+    ]
+    assert credentials.resolve(engine, expired_token, "token") is None
+
+
+def test_a_login_prunes_ended_sessions_in_the_same_transaction(engine: Engine, now: Now) -> None:
+    start_session(engine)
+    now.move(hours=2)
+    start_session(engine)
+    assert sql(engine, "SELECT count(*) FROM app_token") == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "UPDATE app_token SET scope = 'superuser'",
+        "UPDATE app_token SET scope = 'ADMIN'",
+        "UPDATE app_user SET role = 'root'",
+        "UPDATE app_token SET revoked_at = '2026-12-28T12:00:00+00:00'",
+        "UPDATE app_token SET expires_at = 'never'",
+        "UPDATE app_token SET expires_at = NULL",
+        "UPDATE app_token SET kind = 'session'",
+        "DELETE FROM app_user",
+    ],
+)
+def test_a_row_with_an_unknown_word_or_unreadable_time_denies(engine: Engine, tamper: str) -> None:
+    secret = new_token(engine, Scope.ADMIN)
+    assert credentials.resolve(engine, secret, "token") is not None
+    sql(engine, tamper)
+    assert credentials.resolve(engine, secret, "token") is None
+
+
+def test_a_session_row_relabelled_as_a_token_no_longer_works_as_a_cookie(engine: Engine) -> None:
+    # The secret shapes differ too; the kind column is checked anyway, as rows are untrusted.
+    secret = start_session(engine)
+    assert credentials.resolve(engine, secret, "session") is not None
+    sql(engine, "UPDATE app_token SET kind = 'token'")
+    assert credentials.resolve(engine, secret, "session") is None
+
+
+def test_a_token_expires_at_its_time(engine: Engine, now: Now) -> None:
+    secret = new_token(engine, days=1)
+    now.move(days=1, seconds=-1)
+    assert credentials.resolve(engine, secret, "token") is not None
+    now.move(seconds=1)
+    assert credentials.resolve(engine, secret, "token") is None
+
+
+@pytest.mark.parametrize(
+    ("authorization", "cookie_kind", "found"),
+    [
+        ("token", None, "token"),
+        (None, "session", "session"),
+        ("token", "session", "token"),
+        ("Bearer nha_not-a-real-token", "session", None),
+        ("Basic dXNlcjpwYXNz", "session", None),
+        ("", "session", None),
+        ("session-as-bearer", None, None),
+        (None, "token-as-cookie", None),
+    ],
+)
+def test_the_authorization_header_decides_and_never_falls_back_to_the_cookie(
+    engine: Engine, authorization: str | None, cookie_kind: str | None, found: str | None
+) -> None:
+    token, session = new_token(engine), start_session(engine)
+    header = {
+        "token": f"Bearer {token}",
+        "session-as-bearer": f"Bearer {session}",
+        None: None,
+    }.get(authorization, authorization)
+    cookie = {"session": session, "token-as-cookie": token, None: None}[cookie_kind]
+    caller = credentials.authenticate(engine, header, cookie)
+    assert (caller.kind if caller else None) == found
+
+
+def test_a_new_token_expires_in_90_days_unless_told_otherwise(engine: Engine) -> None:
+    _secret, row = credentials.create_token(
+        engine, USER_ID, TokenRequest("script", Scope.RUN), via="test"
+    )
+    assert row["expires_at"] == as_text(START + timedelta(days=90))
+    assert (row["scope"], row["name"], row["revoked_at"]) == ("run", "script", None)
+
+
+@pytest.mark.parametrize(("days", "ok"), [(0, False), (1, True), (3650, True), (3651, False)])
+def test_a_token_expires_in_1_to_3650_days(engine: Engine, days: int, ok: bool) -> None:
+    request = TokenRequest("script", Scope.READ, days)
+    if ok:
+        _secret, row = credentials.create_token(engine, USER_ID, request, via="test")
+        assert row["expires_at"] == as_text(START + timedelta(days=days))
+    else:
+        with pytest.raises(RuleError, match="1 to 3650 days"):
+            credentials.create_token(engine, USER_ID, request, via="test")
+
+
+@pytest.mark.parametrize("name", ["", "   ", "x" * 65, "tab\there", "line\nbreak"])
+def test_a_token_name_must_be_1_to_64_printable_characters(engine: Engine, name: str) -> None:
+    with pytest.raises(RuleError, match="1 to 64 printable") as caught:
+        credentials.create_token(engine, USER_ID, TokenRequest(name, Scope.READ), via="test")
+    assert not name.strip() or name not in str(caught.value)
+    assert sql(engine, "SELECT count(*) FROM app_token") == [(0,)]
+
+
+def test_a_token_cannot_be_wider_than_its_owners_role(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(scopes.ROLE_SCOPES, "viewer", Scope.READ)
+    sql(engine, "UPDATE app_user SET role = 'viewer'")
+    with pytest.raises(ScopeTooWideError, match="more than the read scope"):
+        new_token(engine, Scope.RUN)
+    assert sql(engine, "SELECT count(*) FROM app_token") == [(0,)]
+    caller = credentials.resolve(engine, new_token(engine, Scope.READ), "token")
+    assert caller is not None and caller.scope is Scope.READ
+
+
+def test_a_token_from_before_a_role_narrowed_is_capped_at_the_new_role(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = new_token(engine, Scope.ADMIN)
+    monkeypatch.setitem(scopes.ROLE_SCOPES, "viewer", Scope.READ)
+    sql(engine, "UPDATE app_user SET role = 'viewer'")
+    caller = credentials.resolve(engine, secret, "token")
+    assert caller is not None and caller.scope is Scope.READ
+
+
+def test_the_token_list_shows_no_secret_and_no_hash(engine: Engine) -> None:
+    secret = new_token(engine)
+    [row] = credentials.list_tokens(engine)
+    assert "token_hash" not in row and "token" not in row
+    assert all(secret not in str(value) for value in row.values())
+    assert secret.startswith(row["display_prefix"]) and len(row["display_prefix"]) == 12
+
+
+def test_revoking_a_token_takes_effect_at_once_and_a_second_revoke_finds_nothing(
+    engine: Engine,
+) -> None:
+    secret = new_token(engine)
+    assert credentials.resolve(engine, secret, "token") is not None
+    assert credentials.revoke_token(engine, 1, via="test") is True
+    assert credentials.resolve(engine, secret, "token") is None
+    assert credentials.revoke_token(engine, 1, via="test") is False
+    assert [row["revoked_at"] for row in credentials.list_tokens(engine)] == [as_text(START)]
+
+
+def test_revoke_token_never_touches_a_session(engine: Engine) -> None:
+    secret = start_session(engine)
+    assert credentials.revoke_token(engine, 1, via="test") is False
+    assert credentials.resolve(engine, secret, "session") is not None

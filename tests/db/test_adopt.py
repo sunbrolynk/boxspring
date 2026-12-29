@@ -38,7 +38,7 @@ def prepare(path: Path) -> None:
     prepare_database(path).dispose()
 
 
-HEAD_REVISION = "0002"
+HEAD_REVISION = "0003"
 
 
 def rust_part(entries: list[tuple[object, ...]]) -> list[tuple[object, ...]]:
@@ -168,6 +168,20 @@ def test_a_file_that_is_not_sqlite_is_refused_and_left_byte_identical(tmp_path: 
     assert isinstance(caught.value.__cause__, sqlite3.DatabaseError)
     assert path.read_bytes() == before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["db.sqlite"]
+
+
+def test_a_db_a_newer_version_upgraded_is_refused_and_left_byte_identical(
+    tmp_path: Path,
+) -> None:
+    # An older build opening a newer database would serve it without the newer one's logins.
+    path = tmp_path / "db.sqlite"
+    prepare(path)
+    execute(path, "UPDATE alembic_version SET version_num = '9999'")
+    before = path.read_bytes()
+    with pytest.raises(DatabaseError, match="upgraded by a newer version") as caught:
+        prepare(path)
+    assert str(caught.value).endswith("The database file was left untouched.")
+    assert path.read_bytes() == before
 
 
 def test_db_already_at_head_just_upgrades_and_skips_the_rust_check(tmp_path: Path) -> None:

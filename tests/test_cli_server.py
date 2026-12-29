@@ -1,4 +1,5 @@
 # Standard library
+import io
 import os
 import socket
 import sqlite3
@@ -217,7 +218,7 @@ def test_serve_refuses_a_host_beyond_this_computer_with_exit_2(
     monkeypatch.setenv("HOST", host)
     assert cli.main(["serve"]) == 2
     text = server_log(tmp_path)
-    assert f"HOST={host} refused: the server has no login yet" in text
+    assert f"HOST={host} refused: this version only listens on this computer" in text
     assert text.count("server start version=") == 1
     assert text.count("server start failed") == 1
     assert servers == []
@@ -519,3 +520,49 @@ def test_a_tag_run_from_the_command_line_reads_every_search_page(api: Nhentai) -
     assert cli.main(["metadata", "--tags", "tag:a"]) == 0
     assert api.paths == ["search", "search", "search", "galleries/300000"]
     assert [r.url.params["page"] for r in api.requests[:3]] == ["1", "2", "3"]
+
+
+def setup_file(root: Path) -> Path:
+    return root / "db" / "setup-code.txt"
+
+
+def test_serve_without_an_account_writes_a_new_setup_code_each_start_and_logs_only_its_path(
+    monkeypatch: pytest.MonkeyPatch, servers: list[FakeServer], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
+    assert cli.main(["serve"]) == 0
+    first = setup_file(tmp_path).read_text(encoding="ascii").strip()
+    assert cli.main(["serve"]) == 0
+    second = setup_file(tmp_path).read_text(encoding="ascii").strip()
+    assert first != second and len(second) == 20
+    assert oct(setup_file(tmp_path).stat().st_mode & 0o777) == "0o600"
+    text = server_log(tmp_path)
+    assert text.count(f"setup code written path={setup_file(tmp_path)}") == 2
+    assert first not in text and second not in text
+
+
+def test_serve_with_an_account_removes_a_stale_setup_code(
+    monkeypatch: pytest.MonkeyPatch, servers: list[FakeServer], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
+    monkeypatch.setattr("sys.stdin", io.StringIO("a long enough passphrase 1\n"))
+    assert cli.main(["serve"]) == 0
+    assert setup_file(tmp_path).exists()
+    assert cli.main(["user", "create", "owner", "--password-stdin"]) == 0
+    assert cli.main(["serve"]) == 0
+    assert not setup_file(tmp_path).exists()
+
+
+def test_serve_refuses_a_symlink_where_the_setup_code_goes_with_exit_2(
+    monkeypatch: pytest.MonkeyPatch, servers: list[FakeServer], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PORT", str(free_port("127.0.0.1")))
+    target = tmp_path / "target.txt"
+    target.write_text("keep me\n", encoding="ascii")
+    prepare_database(tmp_path / "db" / "db.sqlite").dispose()
+    setup_file(tmp_path).symlink_to(target)
+    assert cli.main(["serve"]) == 2
+    assert servers == []
+    assert target.read_text(encoding="ascii") == "keep me\n"
+    assert setup_file(tmp_path).is_symlink()
+    assert "server start failed error_type=FileExistsError" in server_log(tmp_path)

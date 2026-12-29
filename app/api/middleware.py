@@ -1,5 +1,5 @@
-"""Every HTTP exchange: a cross-site check, a body size cap, security headers and the
-optional access line.
+"""Every HTTP exchange: a cross-site check, a body size cap, security headers, the optional
+access line, and the gate that refuses anything not public without a valid credential.
 """
 
 # Standard library
@@ -8,9 +8,19 @@ import time
 
 # Third party
 from fastapi import HTTPException
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+# Internal
+from app.api.deps import UNAUTHENTICATED
+from app.core.logging import log_failure
+from app.services.auth.accounts import has_account
+from app.services.auth.credentials import SESSION_COOKIE, authenticate
+
 log = logging.getLogger("app.access")
+gate_log = logging.getLogger("app.auth")
 
 MAX_BODY_BYTES = 1024 * 1024
 HEALTH_PATH = "/api/v1/health"
@@ -20,9 +30,21 @@ SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"no-referrer"),
     (b"cache-control", b"no-store"),
+    (b"x-frame-options", b"DENY"),
+    (b"cross-origin-resource-policy", b"same-origin"),
 ]
 TOO_LARGE = f"request body larger than {MAX_BODY_BYTES} bytes"
 CROSS_SITE = b'{"detail":"cross-site request refused"}'
+API_PATHS = "/api/"
+DATABASE_BUSY = b'{"detail":"the database is busy or unavailable; try again"}'
+# Every request not listed here needs a valid session or API token before any route sees it.
+PUBLIC = frozenset(
+    {
+        ("GET", HEALTH_PATH),
+        ("POST", "/api/v1/setup"),
+        ("POST", "/api/v1/session"),
+    }
+)
 
 
 class Guard:
@@ -104,7 +126,13 @@ def _declared_length(scope: Scope) -> int:
     return 0
 
 
-async def _refuse(send: Send, status: int, content_type: bytes, body: bytes) -> None:
+async def _refuse(
+    send: Send,
+    status: int,
+    content_type: bytes,
+    body: bytes,
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
     await send(
         {
             "type": "http.response.start",
@@ -112,7 +140,51 @@ async def _refuse(send: Send, status: int, content_type: bytes, body: bytes) -> 
             "headers": [
                 (b"content-type", content_type),
                 (b"content-length", str(len(body)).encode()),
+                *(headers or []),
             ],
         }
     )
     await send({"type": "http.response.body", "body": body})
+
+
+class AuthGate:
+    """Default deny: a request off the PUBLIC list without a valid credential never reaches
+    the app. The API answers 401; any other path is sent to the setup or login page, and an
+    unknown path is refused the same way rather than answering 404.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan" or (
+            scope["type"] == "http" and (scope["method"], scope["path"]) in PUBLIC
+        ):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        request = Request(scope)
+        engine = scope["app"].state.runtime.engine
+        try:
+            caller = await run_in_threadpool(
+                authenticate,
+                engine,
+                request.headers.get("authorization"),
+                request.cookies.get(SESSION_COOKIE),
+            )
+            page = None
+            if caller is None and not scope["path"].startswith(API_PATHS):
+                page = b"/login" if await run_in_threadpool(has_account, engine) else b"/setup"
+        except SQLAlchemyError as error:
+            log_failure(gate_log, "credential check failed on the database", error)
+            await _refuse(send, 503, b"application/json", DATABASE_BUSY)
+            return
+        if caller is not None:
+            await self.app(scope, receive, send)
+        elif page is None:
+            body = b'{"detail":"' + UNAUTHENTICATED.encode() + b'"}'
+            await _refuse(send, 401, b"application/json", body, [(b"www-authenticate", b"Bearer")])
+        else:
+            await _refuse(send, 302, b"text/plain", b"", [(b"location", page)])

@@ -1,13 +1,23 @@
 # Third party
 import pytest
+from sqlalchemy.exc import OperationalError
+from starlette.websockets import WebSocketDisconnect
 
 # Internal
-from tests.support import Server
+from app.api import middleware
+from app.services.auth import credentials
+from app.services.auth.credentials import TokenRequest
+from app.services.auth.scopes import Scope
+from tests.api.test_scopes import EXPECTED
+from tests.conftest import FakeClock
+from tests.support import Server, cookie, log_in, restored_logging, serve, session_of
 
 SECURITY = {
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
     "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "cross-origin-resource-policy": "same-origin",
 }
 # One request per write route; each is harmless when it gets through.
 WRITES = [
@@ -104,3 +114,112 @@ def test_the_origin_matches_the_host_with_its_port(server: Server) -> None:
         headers={"host": "localhost:8123", "origin": "http://localhost:8124"},
     )
     assert other.status_code == 403
+
+
+UNAUTHENTICATED = {"detail": "sign in, or send a valid API token as a Bearer token"}
+PRIVATE_ROUTES = [key for key, rule in EXPECTED.items() if rule is not None]
+UNKNOWN_API = ["/api/v1/nope", "/api/v1/runs/1/nope", "/api/v2/runs", "/api/", "/api/v1/health/"]
+PAGES = ["/", "/login", "/setup", "/index.html", "/favicon.ico", "/assets/app.js", "/api"]
+
+
+def assert_unauthenticated(response: object) -> None:
+    assert response.status_code == 401  # type: ignore[attr-defined]
+    assert response.json() == UNAUTHENTICATED  # type: ignore[attr-defined]
+    assert response.headers["www-authenticate"] == "Bearer"  # type: ignore[attr-defined]
+    assert security(response) == SECURITY
+
+
+@pytest.mark.parametrize(
+    ("method", "path"), PRIVATE_ROUTES, ids=[" ".join(k) for k in PRIVATE_ROUTES]
+)
+def test_every_private_route_without_a_credential_is_401(
+    browser: Server, method: str, path: str
+) -> None:
+    response = browser.http.request(method, path.replace("{", "").replace("}", ""), json={})
+    assert_unauthenticated(response)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+@pytest.mark.parametrize("path", UNKNOWN_API)
+def test_an_unknown_api_path_is_401_not_404_without_a_credential(
+    browser: Server, method: str, path: str
+) -> None:
+    response = browser.http.request(method, path)
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_an_unknown_api_path_is_404_once_signed_in(browser: Server) -> None:
+    secret = session_of(log_in(browser.http))
+    assert browser.http.get("/api/v1/nope", headers=cookie(secret)).status_code == 404
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "HEAD"])
+@pytest.mark.parametrize("path", PAGES)
+def test_a_page_without_a_credential_goes_to_login_with_no_next(
+    browser: Server, method: str, path: str
+) -> None:
+    response = browser.http.request(method, path, follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["location"] == "/login"
+    assert response.content == b""
+
+
+def test_a_page_before_any_account_exists_goes_to_setup(
+    tmp_path: object, clock: FakeClock, cheap_scrypt: None
+) -> None:
+    with restored_logging(), serve(tmp_path, clock, auth=False) as server:  # type: ignore[arg-type]
+        for path in ("/", "/login", "/anything"):
+            response = server.http.get(path, follow_redirects=False)
+            assert (response.status_code, response.headers["location"]) == (302, "/setup")
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("GET", "/api/v1/health"), ("POST", "/api/v1/session"), ("POST", "/api/v1/setup")],
+)
+def test_the_public_routes_answer_without_a_credential(
+    browser: Server, method: str, path: str
+) -> None:
+    assert browser.http.request(method, path, json={}).status_code in (200, 404, 422)
+
+
+def test_the_openapi_schema_needs_the_read_scope(browser: Server) -> None:
+    assert_unauthenticated(browser.http.get("/api/v1/openapi.json"))
+    secret, _row = credentials.create_token(
+        browser.engine, 1, TokenRequest("reader", Scope.READ), via="test"
+    )
+    response = browser.http.get(
+        "/api/v1/openapi.json", headers={"Authorization": f"Bearer {secret}"}
+    )
+    assert response.status_code == 200 and "/api/v1/runs" in response.json()["paths"]
+
+
+@pytest.mark.parametrize("failing", ["authenticate", "has_account"])
+def test_a_database_failure_in_the_gate_is_503_with_one_log_line(
+    browser: Server,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing: str,
+) -> None:
+    def locked(*_args: object) -> None:
+        raise OperationalError("SELECT app_token", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(middleware, failing, locked)
+    for path in ("/api/v1/system", "/"):
+        if failing == "has_account" and path.startswith("/api/"):
+            continue
+        response = browser.http.get(path, follow_redirects=False)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "the database is busy or unavailable; try again"}
+    lines = [
+        r for r in caplog.records if "credential check failed on the database" in r.getMessage()
+    ]
+    assert len(lines) == (2 if failing == "authenticate" else 1)
+
+
+def test_a_websocket_is_closed_with_policy_violation_before_it_opens(browser: Server) -> None:
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with browser.http.websocket_connect("/api/v1/ws", headers={"host": "127.0.0.1"}):
+            pass
+    assert closed.value.code == 1008

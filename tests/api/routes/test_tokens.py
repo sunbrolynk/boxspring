@@ -1,0 +1,158 @@
+# Standard library
+from datetime import UTC, datetime, timedelta
+
+# Third party
+import httpx
+import pytest
+from sqlalchemy import Engine
+
+# Internal
+from app.services.auth import credentials
+from app.services.auth.credentials import TokenRequest, as_text
+from app.services.auth.scopes import Scope
+from tests.api.test_scopes import EXPECTED
+from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
+
+PATH_VALUES = {"{run_id}": "999", "{session_id}": "999", "{token_id}": "999"}
+FIXED = datetime(2026, 12, 28, 9, 30, tzinfo=UTC)
+
+
+def concrete(path: str) -> str:
+    for name, value in PATH_VALUES.items():
+        path = path.replace(name, value)
+    return path
+
+
+def bearer(engine: Engine, scope: Scope) -> dict[str, str]:
+    secret, _row = credentials.create_token(
+        engine,
+        1,
+        TokenRequest(f"{scope.word} script", scope),
+        via="test",
+    )
+    return {"Authorization": f"Bearer {secret}"}
+
+
+@pytest.mark.parametrize("scope", list(Scope), ids=[s.word for s in Scope])
+def test_each_token_scope_reaches_exactly_the_routes_its_scope_allows(
+    browser: Server, scope: Scope
+) -> None:
+    headers = bearer(browser.engine, scope)
+    wrong: list[str] = []
+    for (method, path), rule in EXPECTED.items():
+        # A body no route accepts: whatever gets past the access rule stops at validation.
+        response = browser.http.request(
+            method, concrete(path), headers=headers, json={"unknown_field": [1]}
+        )
+        if rule is None:
+            allowed = True
+        else:
+            needed, session_only = rule
+            allowed = not session_only and scope >= needed
+        refused = response.status_code in (401, 403)
+        if refused == allowed:
+            wrong.append(f"{method} {path} -> {response.status_code}")
+        if refused:
+            assert response.status_code == 403, f"{method} {path}"
+    assert wrong == []
+
+
+def test_a_signed_in_session_reaches_every_route(browser: Server) -> None:
+    secret = session_of(log_in(browser.http))
+    for method, path in EXPECTED:
+        if (method, path) in {("DELETE", "/api/v1/session"), ("DELETE", "/api/v1/sessions")}:
+            continue  # each would end the session the loop goes on with
+        response = browser.http.request(
+            method, concrete(path), headers=cookie(secret), json={"unknown_field": [1]}
+        )
+        assert response.status_code not in (401, 403), f"{method} {path}"
+
+
+@pytest.fixture
+def session(browser: Server) -> dict[str, str]:
+    return cookie(session_of(log_in(browser.http)))
+
+
+def create(browser: Server, session: dict[str, str], **body: object) -> httpx.Response:
+    response: httpx.Response = browser.http.post(
+        "/api/v1/tokens", headers=session, json={"name": "s", **body}
+    )
+    return response
+
+
+def test_an_admin_token_needs_the_right_current_password(
+    browser: Server, session: dict[str, str]
+) -> None:
+    missing = create(browser, session, scope="admin")
+    wrong = create(browser, session, scope="admin", current_password="not my password")
+    assert missing.status_code == 403
+    assert wrong.status_code == 403
+    assert wrong.json() == {"detail": "the current password is wrong"}
+    right = create(browser, session, scope="admin", current_password=OWNER_PASSWORD)
+    assert right.status_code == 201
+    assert right.json()["scope"] == "admin"
+    assert create(browser, session, scope="run").status_code == 201
+
+
+def test_wrong_current_passwords_for_an_admin_token_are_throttled(
+    browser: Server, session: dict[str, str]
+) -> None:
+    for _ in range(5):
+        response = create(browser, session, scope="admin", current_password="nope nope")
+        assert response.status_code == 403
+    throttled = create(browser, session, scope="admin", current_password=OWNER_PASSWORD)
+    assert throttled.status_code == 429
+    assert throttled.headers["retry-after"] == "1"
+    browser.clock.now += 1
+    right = create(browser, session, scope="admin", current_password=OWNER_PASSWORD)
+    assert right.status_code == 201
+
+
+def test_a_new_token_is_shown_once_expires_in_90_days_and_the_list_never_shows_it(
+    browser: Server, session: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(credentials, "now", lambda: FIXED)
+    created = create(browser, session, scope="read").json()
+    secret = created["token"]
+    assert secret.startswith("nha_") and len(secret) == 47
+    assert created["expires_at"] == as_text(FIXED + timedelta(days=90))
+    listed = browser.http.get("/api/v1/tokens", headers=session)
+    assert listed.status_code == 200
+    assert secret not in listed.text and "token_hash" not in listed.text
+    names = [(t["name"], t["scope"]) for t in listed.json()["tokens"]]
+    assert names == [("tests", "admin"), ("s", "read")]
+    who = browser.http.get("/api/v1/session", headers={"Authorization": f"Bearer {secret}"})
+    assert who.json()["scope"] == "read"
+
+
+@pytest.mark.parametrize(("days", "status"), [(0, 422), (1, 201), (3650, 201), (3651, 422)])
+def test_expires_days_is_1_to_3650(
+    browser: Server, session: dict[str, str], days: int, status: int
+) -> None:
+    response = create(browser, session, scope="read", expires_days=days)
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize("scope", ["owner", "ADMIN", "", None])
+def test_an_unknown_scope_is_refused(
+    browser: Server, session: dict[str, str], scope: object
+) -> None:
+    assert create(browser, session, scope=scope).status_code == 422
+
+
+def test_revoking_a_token_takes_effect_on_the_next_request_and_twice_is_404(
+    browser: Server, session: dict[str, str]
+) -> None:
+    token = bearer(browser.engine, Scope.READ)
+    assert browser.http.get("/api/v1/system", headers=token).status_code == 200
+    assert browser.http.delete("/api/v1/tokens/3", headers=session).status_code == 204
+    assert browser.http.get("/api/v1/system", headers=token).status_code == 401
+    assert browser.http.delete("/api/v1/tokens/3", headers=session).status_code == 404
+    listed = browser.http.get("/api/v1/tokens", headers=session).json()["tokens"]
+    assert [t["revoked_at"] is not None for t in listed] == [False, True]
+
+
+def test_a_session_id_is_not_a_token_to_revoke(browser: Server, session: dict[str, str]) -> None:
+    # Row 2 is the session itself.
+    assert browser.http.delete("/api/v1/tokens/2", headers=session).status_code == 404
+    assert browser.http.get("/api/v1/session", headers=session).status_code == 200
