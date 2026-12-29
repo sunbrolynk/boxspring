@@ -13,7 +13,7 @@ from pathlib import Path
 
 # Internal
 from app.core.logging.context import ContextFilter, current_run
-from app.core.logging.format import LineFormatter, local_time
+from app.core.logging.format import LineFormatter, local_time, log_zone
 
 SERVER_LOG = "server.log"
 SECURITY_LOG = "security.log"
@@ -49,15 +49,23 @@ def _day_of(timestamp: float) -> tuple[str, float]:
 
 class DailyFileHandler(BaseRotatingHandler):
     """Rolls over at midnight in the log zone into `{name}.YYYY-MM-DD`, named by the day it
-    holds; deleting old days is retention's job."""
+    holds."""
 
     def __init__(self, path: Path) -> None:
         super().__init__(path, "a", encoding="utf-8", delay=True)
         # A file left by an earlier start belongs to the day it was last written.
-        started = path.stat().st_mtime if path.exists() else time.time()
-        self.day, self.next_day = _day_of(started)
+        self.started = path.stat().st_mtime if path.exists() else time.time()
+        self._count_days()
+
+    def _count_days(self) -> None:
+        self.zone = log_zone()
+        self.day, self.next_day = _day_of(self.started)
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
+        # The zone is set once the settings are read, after this handler exists, and can
+        # change while it runs; the day and its midnight follow it.
+        if self.zone is not log_zone():
+            self._count_days()
         return record.created >= self.next_day
 
     def doRollover(self) -> None:
@@ -67,7 +75,8 @@ class DailyFileHandler(BaseRotatingHandler):
         target = f"{self.baseFilename}.{self.day}"
         if os.path.exists(self.baseFilename) and not os.path.exists(target):
             self.rotate(self.baseFilename, target)
-        self.day, self.next_day = _day_of(time.time())
+        self.started = time.time()
+        self._count_days()
 
 
 def _is_security(record: logging.LogRecord) -> bool:

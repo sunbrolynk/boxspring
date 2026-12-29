@@ -31,6 +31,7 @@ from app.core.logging import (
 from app.core.validation import parse_decimal
 from app.services.auth.accounts import has_account
 from app.services.auth.credentials import SESSION_COOKIE, authenticate
+from app.services.auth.second_factor import REFUSED_SIGN_IN
 
 log = logging.getLogger("app.access")
 gate_log = logging.getLogger("app.auth")
@@ -182,14 +183,14 @@ class HostCheck(TrustedHostMiddleware):
         shown = "(none)" if raw is None else _printable(raw.decode("latin-1"))
         if shown in self.refused:
             return
-        if len(self.refused) < MAX_REFUSED_NAMES:
-            self.refused.add(shown)
-        budgeted(
+        logged = budgeted(
             gate_log,
             "refused host",
             "refused host=%s: add the name to ALLOWED_HOSTS if this server is reached by it",
             shown,
         )
+        if logged and len(self.refused) < MAX_REFUSED_NAMES:
+            self.refused.add(shown)
 
 
 def _printable(value: str) -> str:
@@ -332,8 +333,9 @@ class AuthGate:
 class WriteOperation:
     """One operation, named by its route, around every write a route answers.
 
-    Its outcome follows the status: 4xx refused, 5xx failed, an exception failed. Reads and
-    requests no route answers pass through without a line.
+    Its outcome follows the status: 4xx refused, 5xx failed, an exception failed. A public
+    write, made without a credential, logs only its end line, and a refused one spends the
+    refused sign-in budget. Reads and requests no route answers pass through without a line.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -357,6 +359,7 @@ class WriteOperation:
             name,
             None if caller is None else actor(caller),
             slow_seconds=SLOW_HTTP_WRITE_SECONDS,
+            refusal_budget=REFUSED_SIGN_IN if caller is None else None,
         ) as op:
             await self.app(scope, receive, send_status)
             op.set(status=status)

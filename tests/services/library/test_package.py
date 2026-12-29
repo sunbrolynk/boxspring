@@ -11,10 +11,9 @@ from zoneinfo import ZoneInfo
 # Third party
 import pytest
 
+# Internal
 from app.core.logging import set_zone
 from app.services.library import LibraryError, package
-
-# Internal
 from app.services.library.package import build_cbz, keep_or_clean
 from app.services.library.pages import page_name
 from tests.conftest import FIXTURES, image_bytes

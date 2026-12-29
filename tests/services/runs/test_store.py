@@ -341,3 +341,8 @@ def test_recovery_logs_one_start_and_one_end_with_how_many_runs_it_found(
     assert lines[1].startswith("recovery end outcome=success duration_ms=")
     assert lines[1].endswith(f" found={found}")
     assert actors == ["recovery"] and current_actor.get() is None
+
+
+def test_each_loop_outcome_word_is_counted_under_its_own_column() -> None:
+    counts = Counter({"saved": 1, "skipped": 2, "not found": 3, "failed": 4, "other": 9})
+    assert store.counted(counts) == {"saved": 1, "skipped": 2, "not_found": 3, "failed": 4}

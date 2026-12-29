@@ -603,3 +603,23 @@ def test_a_zone_the_database_spells_that_way_is_taken(
 def test_only_tz_has_its_leading_colon_stripped(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="^TIMEZONE "):
         load_settings({"TIMEZONE": ":America/New_York"}, tmp_path / "absent.toml")
+
+
+@pytest.mark.parametrize(
+    ("key", "taken", "refused"),
+    [
+        ("SERVER_LOG_MB", ("1", "100"), ("0", "101")),
+        ("SERVER_LOG_FILES", ("1", "20"), ("0", "21")),
+        ("SECURITY_LOG_DAYS", ("0", "7", "3650"), ("6", "3651", "-1")),
+        ("LOG_MAX_MB", ("0", "1024"), ("-1",)),
+    ],
+)
+def test_log_limits_are_taken_inside_their_range_and_refused_outside(
+    tmp_path: Path, key: str, taken: tuple[str, ...], refused: tuple[str, ...]
+) -> None:
+    for value in taken:
+        settings = load_settings({key: value}, tmp_path / "absent.toml")
+        assert getattr(settings, key.lower()) == int(value)
+    for value in refused:
+        with pytest.raises(ConfigError, match=f"^{key} must be"):
+            load_settings({key: value}, tmp_path / "absent.toml")

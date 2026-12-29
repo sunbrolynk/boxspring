@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 # Third party
@@ -16,12 +17,14 @@ from sqlalchemy import Engine
 # Internal
 from app.core.cancel import RunCancelledError
 from app.core.config import Settings
+from app.core.logging import Op, bound
 from app.db.adopt import prepare_database
 from app.services.library import LibraryError
 from app.services.library.archive import Outcome
 from app.services.nhentai.client import BlockedError, ImageClient, NhentaiClient
+from app.services.runs import execute as execute_module
 from app.services.runs import store
-from app.services.runs.execute import RunOutcome, RunResult, Tools, execute
+from app.services.runs.execute import RunOutcome, RunResult, Tools, execute, log_run_done
 from app.services.runs.spec import RunSpec
 from tests.conftest import FakeCdn, FakeClock, rows
 from tests.support import Nhentai, settings_for
@@ -59,15 +62,16 @@ class Bench:
             archive=archive_tool,
             image_client=lambda _workers: nullcontext(self.images),
         )
-        result = execute(
-            spec,
-            self.settings,
-            engine=self.engine,
-            client=self.client,
-            run_id=run_id,
-            stop=stop,
-            tools=tools,
-        )
+        with bound(Op(f"{kind} run")):
+            result = execute(
+                spec,
+                self.settings,
+                engine=self.engine,
+                client=self.client,
+                run_id=run_id,
+                stop=stop,
+                tools=tools,
+            )
         return result, run_id
 
     def items(self, run_id: int | None) -> list[tuple[int, str]]:
@@ -226,7 +230,10 @@ def test_an_unreadable_id_file_is_a_setup_failure_exiting_2(
 ) -> None:
     spec = RunSpec("download", id_file=tmp_path / "absent.txt")
     run_id = store.create_run(bench.engine, spec, bench.settings, "cli")
-    result = execute(spec, bench.settings, engine=bench.engine, client=bench.client, run_id=run_id)
+    with bound(Op("download run")):
+        result = execute(
+            spec, bench.settings, engine=bench.engine, client=bench.client, run_id=run_id
+        )
     assert (result.outcome, result.outcome.exit_code) == (RunOutcome.SETUP_FAILED, 2)
     assert bench.run_row(run_id)[0] == "failed"
     assert bench.api.requests == []
@@ -245,3 +252,33 @@ def test_without_a_run_id_nothing_is_recorded(bench: Bench) -> None:
     assert run_id is None and result.outcome is RunOutcome.FINISHED
     assert rows(bench.db, "SELECT count(*) FROM app_run") == [(0,)]
     assert rows(bench.db, "SELECT count(*) FROM app_run_item") == [(0,)]
+
+
+@pytest.mark.parametrize(("held", "slow"), [(300.0, False), (300.001, True)])
+def test_only_a_gallery_over_five_minutes_warns(
+    bench: Bench,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    held: float,
+    slow: bool,
+) -> None:
+    readings = iter([0.0, held])
+    monkeypatch.setattr(execute_module, "time", SimpleNamespace(monotonic=lambda: next(readings)))
+    bench.run((300000,), scripted())
+    warned = [r.getMessage() for r in caplog.records if r.getMessage().startswith("gallery slow")]
+    assert warned == (["gallery slow id=300000 duration_ms=300001"] if slow else [])
+
+
+def test_skipped_and_not_found_each_land_in_their_own_column(
+    bench: Bench, caplog: pytest.LogCaptureFixture
+) -> None:
+    archive = scripted(g1=Outcome.SKIPPED, g2=Outcome.SKIPPED, g3=Outcome.NOT_FOUND)
+    _result, run_id = bench.run((1, 2, 3, 4), archive)
+    assert bench.run_row(run_id) == ("succeeded", 4, 1, 2, 1, 0, None)
+    [done] = end_lines(caplog, "download")[1]
+    assert " saved=1 skipped=2 not_found=1 failed=0 " in done
+
+
+def test_a_run_done_line_without_an_operation_to_time_is_refused() -> None:
+    with pytest.raises(RuntimeError, match="no operation is running"):
+        log_run_done("download", RunResult(ids=[1]))

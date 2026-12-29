@@ -50,9 +50,7 @@ def make_engine(path: Path) -> Engine:
 @contextmanager
 def write(engine: Engine) -> Iterator[Connection]:
     """A transaction that holds the write lock from its start; commits on success.
-
-    One held longer than SLOW_DB_WRITE_SECONDS logs a warning: every other writer waited.
-    """
+    Warns when it takes over SLOW_DB_WRITE_SECONDS, waiting for the lock included."""
     started = time.monotonic()
     try:
         with engine.connect().execution_options(immediate=True) as connection, connection.begin():

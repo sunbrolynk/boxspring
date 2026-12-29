@@ -1,6 +1,7 @@
 # Standard library
 import argparse
 import io
+import re
 import sqlite3
 import sys
 from collections.abc import Iterator
@@ -90,7 +91,7 @@ def test_two_different_passwords_exit_1_and_create_nothing(
     assert cli.main(["user", "create", "owner"]) == 1
     assert users(tmp_path) == []
     text = server_log(tmp_path)
-    assert "cli command refused command=user create" in text and "differ" in text
+    assert 'cli command refused command="user create"' in text and "differ" in text
     assert PASSWORD not in text and OTHER not in text
 
 
@@ -157,12 +158,12 @@ def test_each_command_logs_start_and_done_or_refused_in_the_audit_log(
         for line in lines
     ]
     assert events == [
-        "start command=user create",
-        "done command=user create",
-        "start command=user create",
-        "refused command=user create",
-        "start command=token revoke",
-        "refused command=token revoke",
+        'start command="user create"',
+        'done command="user create"',
+        'start command="user create"',
+        'refused command="user create"',
+        'start command="token revoke"',
+        'refused command="token revoke"',
     ]
     assert PASSWORD not in text and PASSWORD not in capsys.readouterr().err
 
@@ -174,8 +175,10 @@ def test_a_database_failure_logs_failed_and_exits_2(
     (tmp_path / "db" / "db.sqlite").write_bytes(b"not a database " * 100)
     assert cli.main(["token", "list"]) == 2
     text = server_log(tmp_path)
-    assert "cli command start command=token list" in text
-    assert "cli command failed command=token list error_type=DatabaseError" in text
+    assert 'cli command start command="token list"' in text
+    assert re.search(
+        r'cli command failed command="token list" duration_ms=\d+ error_type=DatabaseError', text
+    )
 
 
 @pytest.mark.parametrize("argv", [["user", "create", "x"], ["token", "list"]])
@@ -186,8 +189,8 @@ def test_an_early_settings_failure_is_logged_as_the_command_not_a_server_start(
     assert cli.main(argv) == 2
     err = capsys.readouterr().err
     name = " ".join(argv[:2])
-    assert f"cli command start command={name}" in err
-    assert f"cli command failed command={name} error_type=ConfigError" in err
+    assert f'cli command start command="{name}"' in err
+    assert f'cli command failed command="{name}" error_type=ConfigError' in err
     assert "server start" not in err
 
 
@@ -290,9 +293,10 @@ def test_the_largest_token_id_is_accepted_and_refused_only_as_no_live_token(
 ) -> None:
     assert cli.main(["token", "revoke", str(MAX_SQLITE_INTEGER)]) == 1
     text = server_log(tmp_path)
-    assert (
-        f"cli command refused command=token revoke error_type=RefusedError error=no live token {MAX_SQLITE_INTEGER}"
-        in text
+    assert re.search(
+        r'cli command refused command="token revoke" duration_ms=\d+ error_type=RefusedError '
+        rf"error=no live token {MAX_SQLITE_INTEGER}",
+        text,
     )
 
 
@@ -335,3 +339,14 @@ def test_reset_password_turns_two_factor_off_only_with_disable_totp(
         assert (state, left) == ([(SENTINEL_SEED, "P", 5, 7)], [(10,)])
         assert "two-factor turned off" not in text and "two-factor" not in out
     assert SENTINEL_SEED not in text and not any(c in text for c in codes)
+
+
+def test_a_command_writes_its_very_first_line_in_the_configured_zone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TIMEZONE", "Asia/Tokyo")
+    monkeypatch.setenv("TZ", "UTC")
+    assert create(monkeypatch) == 0
+    security = (tmp_path / "log" / "security.log").read_text(encoding="utf-8").splitlines()
+    assert security and all(re.match(r"^\[[^\]]+\+09:00\] ", line) for line in security)
+    assert "cli command start" in security[0]

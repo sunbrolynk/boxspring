@@ -1,7 +1,4 @@
-"""Logging: one line format for every handler, the context keys, operations and budgets.
-
-The parts live in the modules beside this one; their public names are re-exported here.
-"""
+"""Logging: one line format for every handler, the context keys, operations and budgets."""
 
 # Standard library
 import logging
@@ -9,6 +6,7 @@ import logging
 # Internal
 from app.core.logging.budget import budgeted
 from app.core.logging.context import (
+    bound,
     current_actor,
     current_op,
     current_request,
@@ -37,6 +35,7 @@ from app.core.logging.operation import (
     SLOW_GALLERY_SECONDS,
     SLOW_HTTP_WRITE_SECONDS,
     Op,
+    elapsed_ms,
     fields_text,
     operation,
 )
@@ -50,12 +49,14 @@ __all__ = [
     "SLOW_GALLERY_SECONDS",
     "SLOW_HTTP_WRITE_SECONDS",
     "Op",
+    "bound",
     "budgeted",
     "configure_logging",
     "current_actor",
     "current_op",
     "current_request",
     "current_run",
+    "elapsed_ms",
     "fields_text",
     "local_time",
     "log_failure",
@@ -84,15 +85,16 @@ def log_failure(
 ) -> None:
     """Log `{event} {key}={value} ... error_type={class} error={error}{suffix}`.
 
-    Values go in as logging arguments, never into the format string. error_type replaces
+    Values go in as logging arguments, never into the format string, quoted as fields_text
+    quotes them. error_type replaces
     the class name when the error wraps a more telling cause. exc_info adds the traceback
     of the exception being handled.
     """
-    names = "".join(f" {key}=%s" for key in fields)
+    names, values = fields_text(fields)
     logger.log(
         level,
         event.replace("%", "%%") + names + " error_type=%s error=%s%s",
-        *fields.values(),
+        *values,
         error_type or type(error).__name__,
         error,
         suffix,

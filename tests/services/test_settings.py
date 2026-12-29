@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 # Third party
@@ -14,11 +15,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import BOOTSTRAP_KEYS, ConfigError, SecretStr, load_settings
+from app.core.logging import configure_logging
 from app.core.logging.format import LineFormatter
 from app.db.adopt import prepare_database
 from app.services.settings import STORED_KEYS, SettingLockedError, SettingsService
 from tests.conftest import rows
-from tests.support import settings_for
+from tests.support import restored_logging, settings_for
 
 SENTINEL = "sentinel-key-6f1d2c9a"
 
@@ -336,3 +338,40 @@ def test_a_changed_zone_shows_in_the_next_line_without_a_restart(
     service.update({"TIMEZONE": "Europe/London"})
     assert line_time() == "2026-01-15T12:00:00+00:00"
     assert stored(tmp_path)["TIMEZONE"] == "Europe/London"
+
+
+def formatted_now(message: str) -> str:
+    return LineFormatter().format(logging.makeLogRecord({"name": "app.t", "msg": message}))
+
+
+def test_the_loaded_api_key_never_shows_in_a_line(engine: Engine, tmp_path: Path) -> None:
+    assert SENTINEL in formatted_now(f"sent key={SENTINEL}")
+    service = SettingsService(engine, env={})
+    service.load(settings_for(tmp_path, NHENTAI_API_KEY=SENTINEL))
+    line = formatted_now(f"upstream echoed {SENTINEL} back")
+    assert SENTINEL not in line and line.endswith("upstream echoed *** back")
+
+
+def live_rotation() -> tuple[int, int]:
+    [server] = [h for h in logging.getLogger().handlers if type(h) is RotatingFileHandler]
+    return server.maxBytes, server.backupCount
+
+
+def test_server_log_size_and_count_reach_the_running_handler_on_load_and_change(
+    engine: Engine, tmp_path: Path
+) -> None:
+    with restored_logging():
+        configure_logging(False, tmp_path / "log")
+        service = loaded(engine, tmp_path, {})
+        service.update({"SERVER_LOG_MB": 1, "SERVER_LOG_FILES": 2})
+        assert live_rotation() == (1048576, 2)
+        service = loaded(engine, tmp_path, {})
+        assert live_rotation() == (1048576, 2)
+        service.update({"SERVER_LOG_MB": 3, "SERVER_LOG_FILES": 4})
+        assert live_rotation() == (3145728, 4)
+
+
+def test_with_both_variables_set_the_lock_names_timezone(engine: Engine, tmp_path: Path) -> None:
+    service = loaded(engine, tmp_path, {"TZ": "America/New_York", "TIMEZONE": "Europe/London"})
+    with pytest.raises(SettingLockedError, match="set in the environment by TIMEZONE;"):
+        service.update({"TIMEZONE": "Asia/Tokyo"})

@@ -46,7 +46,6 @@ _RULES = (
     ),
 )
 
-# None is the system zone; the settings service replaces both through the setters below.
 _zone: tzinfo | None = None
 _known_values: re.Pattern[str] | None = None
 
@@ -55,6 +54,11 @@ def set_zone(zone: tzinfo | None) -> None:
     """Write every following line's time in zone; None is the system zone."""
     global _zone
     _zone = zone
+
+
+def log_zone() -> tzinfo | None:
+    """The zone lines are written in; None is the system zone."""
+    return _zone
 
 
 def set_redacted_values(values: Iterable[str]) -> None:

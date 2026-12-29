@@ -58,10 +58,10 @@ def search_ids(
     try:
         found, pages, truncated = _collect(client, query, stop)
     except NhentaiError as error:
-        log_failure(log, "search failed", error, query=repr(query))
+        log_failure(log, "search failed", error, query=query)
         raise
     except RunCancelledError as error:
-        log_failure(log, "search stopped", error, level=logging.INFO, query=repr(query))
+        log_failure(log, "search stopped", error, level=logging.INFO, query=query)
         raise
     if not found:
         log.warning(

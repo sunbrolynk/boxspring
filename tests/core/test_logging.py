@@ -57,9 +57,9 @@ class CannotFetchError(Exception):
             lambda log, e: log_failure(log, "gallery failed", e, id=300000),
         ),
         (
-            "search failed query=%r error_type=%s error=%s",
-            ("tag:a b", "CannotFetchError", "boom"),
-            lambda log, e: log_failure(log, "search failed", e, query=repr("tag:a b")),
+            "search failed query=%s error_type=%s error=%s",
+            ('"tag:a b"', "CannotFetchError", "boom"),
+            lambda log, e: log_failure(log, "search failed", e, query="tag:a b"),
         ),
         (
             "database prepare failed path=%s error_type=%s error=%s",

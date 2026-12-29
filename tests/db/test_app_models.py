@@ -12,9 +12,8 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 
-from app.core.logging import set_zone
-
 # Internal
+from app.core.logging import set_zone
 from app.db.adopt import BASELINE_REVISION, _alembic_config, prepare_database
 from app.db.app_models import AppBase, as_text, utc_now
 from app.db.models import Base

@@ -129,12 +129,6 @@ def _as_count(key: str, value: object) -> int:
     raise ConfigError(f"{key} must be a whole number of 0 or more")
 
 
-def _as_workers(key: str, value: object) -> int:
-    if is_int_in(value, 1, MAX_WORKERS):
-        return value
-    raise ConfigError(f"{key} must be a whole number from 1 to {MAX_WORKERS}")
-
-
 def _as_path(key: str, value: object) -> Path:
     if not isinstance(value, str) or not value or "\0" in value:
         raise ConfigError(f"{key} must be a non-empty path")
@@ -151,12 +145,6 @@ def _as_host(key: str, value: object) -> str:
     if isinstance(value, str) and value and all(" " < char < "\x7f" for char in value):
         return value
     raise ConfigError(f"{key} must be a host name or IP address")
-
-
-def _as_port(key: str, value: object) -> int:
-    if is_int_in(value, 1, 65535):
-        return value
-    raise ConfigError(f"{key} must be a whole number from 1 to 65535")
 
 
 def _as_entries(key: str, value: object) -> list[str]:
@@ -291,7 +279,7 @@ _PARSERS: dict[str, Callable[[str, object], Any]] = {
     "CLEANUP_TEMPORARY_FILES": _as_bool,
     "DEBUG": _as_bool,
     "DONTDOWNLOADME_FILEPATH": _as_path,
-    "DOWNLOAD_WORKERS": _as_workers,
+    "DOWNLOAD_WORKERS": _as_range(1, MAX_WORKERS),
     "DOWNLOADME_FILEPATH": _as_path,
     "FILENAME_TITLE_TYPE": _as_title_type,
     "LIBRARY_PATH": _as_path,
@@ -305,7 +293,7 @@ _PARSERS: dict[str, Callable[[str, object], Any]] = {
     "HISTORY_KEEP_RUNS": _as_count,
     "LOG_PATH": _as_path,
     "HOST": _as_host,
-    "PORT": _as_port,
+    "PORT": _as_range(1, 65535),
     "ALLOWED_HOSTS": _as_allowed_hosts,
     "TRUSTED_PROXIES": _as_proxies,
     "ACCESS_LOG": _as_bool,
@@ -399,6 +387,23 @@ def _read_file(config_file: Path) -> dict[str, Any]:
     return data
 
 
+def tz_zone(env: Mapping[str, str]) -> str | None:
+    """The zone TZ names without POSIX's optional leading ':', None when TZ is unset."""
+    tz = env.get("TZ")
+    return None if tz is None else tz.removeprefix(":")
+
+
+def env_zone(env: Mapping[str, str]) -> tuple[str, str] | None:
+    """The zone the environment sets and the variable that sets it: TIMEZONE, else TZ.
+
+    None when neither is set. Either one locks the TIMEZONE setting.
+    """
+    if "TIMEZONE" in env:
+        return env["TIMEZONE"], "TIMEZONE"
+    tz = tz_zone(env)
+    return None if tz is None else (tz, "TZ")
+
+
 def load_settings(
     env: Mapping[str, str] | None = None, config_file: Path = DEFAULT_CONFIG_FILE
 ) -> Settings:
@@ -416,8 +421,9 @@ def load_settings(
         else:
             raw = file_values.get(key, _DEFAULTS[key])
         values[key.lower()] = parse_setting(key, raw)
-    if "TIMEZONE" not in env and "TZ" in env:
-        values["timezone"] = _as_timezone("TZ", env["TZ"].removeprefix(":"))
+    zone = env_zone(env)
+    if zone is not None:
+        values["timezone"] = _as_timezone(zone[1], zone[0])
     return Settings(**values)
 
 

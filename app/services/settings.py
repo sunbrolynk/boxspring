@@ -30,7 +30,9 @@ from app.core.config import (
     ConfigError,
     SecretStr,
     Settings,
+    env_zone,
     parse_setting,
+    tz_zone,
 )
 from app.core.logging import (
     log_failure,
@@ -49,8 +51,6 @@ STORED_KEYS = tuple(key for key in SETTING_KEYS if key not in BOOTSTRAP_KEYS)
 API_KEY = "NHENTAI_API_KEY"
 PATH_KEYS = ("DONTDOWNLOADME_FILEPATH", "DOWNLOADME_FILEPATH", "LIBRARY_PATH")
 ZONE_KEY = "TIMEZONE"
-# TZ is not a setting name, so it would never lock TIMEZONE by itself.
-ENV_ALIASES = {ZONE_KEY: ("TIMEZONE", "TZ")}
 MB = 1024 * 1024
 Source = Literal["env", "stored"]
 
@@ -104,7 +104,7 @@ def _stored_zone(text: str) -> str:
 def _system_zone_name() -> str:
     """The process's own zone: TZ when it names one, else where /etc/localtime links, else
     its abbreviation."""
-    named = os.environ.get("TZ", "").removeprefix(":")
+    named = tz_zone(os.environ)
     if named:
         return named
     try:
@@ -119,7 +119,7 @@ def _offset() -> str:
     return utc_offset(time.time())
 
 
-def _apply(settings: Settings) -> None:
+def apply_logging(settings: Settings) -> None:
     """Push the settings the log lines depend on into the logging core."""
     set_zone(zoneinfo.ZoneInfo(settings.timezone) if settings.timezone else None)
     set_rotation(settings.server_log_mb * MB, settings.server_log_files)
@@ -150,7 +150,10 @@ class SettingsService:
 
     def _env_name(self, key: str) -> str | None:
         """The environment variable that sets key, None when none does."""
-        return next((name for name in ENV_ALIASES.get(key, (key,)) if name in self._env), None)
+        if key == ZONE_KEY:
+            zone = env_zone(self._env)
+            return None if zone is None else zone[1]
+        return key if key in self._env else None
 
     def load(self, loaded: Settings) -> Settings:
         """Seed the missing keys from loaded, then build Settings from the stored values.
@@ -173,8 +176,8 @@ class SettingsService:
         except (ConfigError, SQLAlchemyError) as error:
             log_failure(log, "settings load failed", error)
             raise
-        tz, timezone = self._env.get("TZ"), self._env.get(ZONE_KEY)
-        if tz is not None and timezone is not None and tz.removeprefix(":") != timezone:
+        tz, timezone = tz_zone(self._env), self._env.get(ZONE_KEY)
+        if tz is not None and timezone is not None and tz != timezone:
             # Logged here, not where TZ is read, so it reaches server.log on every start.
             log.warning(
                 "TIMEZONE and TZ are both set and differ; TIMEZONE wins timezone=%s tz=%s",
@@ -189,7 +192,7 @@ class SettingsService:
             )
         self._sources = {key: "env" if key in env_keys else "stored" for key in STORED_KEYS}
         self._settings = replace(loaded, **values)
-        _apply(self._settings)
+        apply_logging(self._settings)
         log.info(
             "settings load done stored=%d env=%d", len(STORED_KEYS) - len(env_keys), len(env_keys)
         )
@@ -282,7 +285,7 @@ class SettingsService:
                 self._settings = replace(
                     self.current, **{key.lower(): value for key, value in parsed.items()}
                 )
-                _apply(self._settings)
+                apply_logging(self._settings)
         except (ConfigError, SettingLockedError, SQLAlchemyError) as error:
             log_failure(log, "settings update failed", error, keys=names)
             raise

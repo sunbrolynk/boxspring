@@ -12,7 +12,7 @@ from sqlalchemy import Engine
 # Internal
 from app.cli.shared import EXIT_SETUP, guarded, open_store
 from app.core.config import ConfigError, Settings
-from app.core.logging import current_op, log_failure
+from app.core.logging import elapsed_ms, fields_text, log_failure
 from app.core.validation import MAX_SQLITE_INTEGER, is_row_id, parse_decimal
 from app.services.auth import accounts, credentials
 from app.services.auth.errors import (
@@ -130,15 +130,15 @@ def _token(args: argparse.Namespace, engine: Engine) -> None:
         raise RefusedError(f"no live token {args.id}")
 
 
-def _elapsed_ms() -> int:
-    op = current_op.get()
-    return 0 if op is None else op.elapsed_ms()
+def _audit(event: str, **fields: object) -> None:
+    names, values = fields_text(fields)
+    audit.info(event + names, *values)
 
 
 def account_command(args: argparse.Namespace, loaded: Settings) -> int:
     """A user or token command; it writes beside a running server, so it takes no lock."""
     name = f"{args.command} {args.action}"
-    audit.info("cli command start command=%s", name)
+    _audit("cli command start", command=name)
 
     def body() -> int:
         with open_store(loaded, lock=False) as (engine, _service):
@@ -151,10 +151,10 @@ def account_command(args: argparse.Namespace, loaded: Settings) -> int:
                     error,
                     level=logging.WARNING,
                     command=name,
-                    suffix=f" duration_ms={_elapsed_ms()}",
+                    duration_ms=elapsed_ms(),
                 )
                 return EXIT_REFUSED
-        audit.info("cli command done command=%s duration_ms=%d", name, _elapsed_ms())
+        _audit("cli command done", command=name, duration_ms=elapsed_ms())
         return 0
 
     def failed(error: BaseException, outcome: RunOutcome) -> int:
@@ -165,7 +165,7 @@ def account_command(args: argparse.Namespace, loaded: Settings) -> int:
             error,
             exc_info=crashed,
             command=name,
-            suffix=f" duration_ms={_elapsed_ms()}",
+            duration_ms=elapsed_ms(),
         )
         return outcome.exit_code
 
@@ -175,6 +175,6 @@ def account_command(args: argparse.Namespace, loaded: Settings) -> int:
 def account_setup_failed(args: argparse.Namespace, error: BaseException) -> int:
     """A failure before the command could log its start: both lines are logged here."""
     name = f"{args.command} {args.action}"
-    audit.info("cli command start command=%s", name)
+    _audit("cli command start", command=name)
     log_failure(audit, "cli command failed", error, command=name)
     return EXIT_SETUP

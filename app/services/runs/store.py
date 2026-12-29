@@ -111,6 +111,11 @@ def set_item(
         )
 
 
+def counted(counts: Counter[str]) -> dict[str, int]:
+    """The loop's counts by outcome word, as app_run's count columns."""
+    return {column: counts[word] for word, column in (*ITEM_STATUS.items(), ("failed", "failed"))}
+
+
 def finish_run(
     engine: Engine, run_id: int, status: str, counts: Counter[str], error: str | None
 ) -> None:
@@ -118,15 +123,7 @@ def finish_run(
         connection.execute(
             update(AppRun)
             .where(AppRun.id == run_id)
-            .values(
-                status=status,
-                saved=counts["saved"],
-                skipped=counts["skipped"],
-                not_found=counts["not found"],
-                failed=counts["failed"],
-                finished_at=utc_now(),
-                error=error,
-            )
+            .values(status=status, **counted(counts), finished_at=utc_now(), error=error)
         )
 
 

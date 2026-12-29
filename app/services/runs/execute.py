@@ -12,7 +12,6 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,7 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app.core.cancel import RunCancelledError, raise_if_stopped
 from app.core.config import Settings
-from app.core.logging import SLOW_GALLERY_SECONDS, log_failure
+from app.core.logging import SLOW_GALLERY_SECONDS, elapsed_ms, fields_text, log_failure
 from app.services.library import LibraryError
 from app.services.library.archive import Outcome, archive_gallery
 from app.services.library.pages import Pause
@@ -46,7 +45,6 @@ log = logging.getLogger(__name__)
 
 # These fail every later request the same way, so the run stops instead of spending calls.
 RUN_STOPPING_ERRORS = (ApiKeyError, BlockedError, RateLimitedError)
-_run_started: ContextVar[float | None] = ContextVar("run_started", default=None)
 
 
 class RunOutcome(enum.Enum):
@@ -297,24 +295,24 @@ def end_run(
 
 
 def log_run_start(kind: str) -> None:
-    _run_started.set(time.monotonic())
     log.info("%s run start", kind)
 
 
 def log_run_done(kind: str, result: RunResult) -> None:
-    """The run's one end line, whichever way it ended; the duration runs from its start line."""
-    started = _run_started.get()
-    log.info(
-        "%s run done ids=%d truncated=%s"
-        + "".join(f" {name}=%d" for name in store.COUNTED)
-        + " duration_ms=%d outcome=%s",
-        kind,
-        len(result.ids),
-        result.truncated,
-        *(result.counts[word] for word in (*store.ITEM_STATUS, "failed")),
-        0 if started is None else (time.monotonic() - started) * 1000,
-        result.outcome.word,
+    """The run's one end line, whichever way it ended; the duration is its operation's.
+
+    Raises RuntimeError when the run has no operation to time.
+    """
+    names, values = fields_text(
+        {
+            "ids": len(result.ids),
+            "truncated": result.truncated,
+            **store.counted(result.counts),
+            "duration_ms": elapsed_ms(),
+            "outcome": result.outcome.word,
+        }
     )
+    log.info("%s run done" + names, kind, *values)
 
 
 def crashed(kind: str, error: BaseException) -> str:

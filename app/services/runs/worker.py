@@ -23,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import ConfigError
-from app.core.logging import Op, current_actor, current_op, current_run, log_failure, run_logging
+from app.core.logging import Op, bound, current_run, log_failure, run_logging
 from app.services.library.pages import Pause
 from app.services.nhentai.client import ImageClient, NhentaiClient
 from app.services.runs import store
@@ -133,33 +133,30 @@ class Worker:
             if not self._shutdown.is_set():
                 self._halt.clear()
         announced = False
-        # The run's lines carry the worker as actor and an op id of its own, with no request.
-        op_token, actor_token = current_op.set(Op(f"{kind} run")), current_actor.set("worker")
-        try:
-            with run_logging(run_id, self._settings.current.log_path):
-                log_run_start(kind)
-                announced = True
-                try:
-                    self._run(run_id, kind, source_json, options_json)
-                except Exception as error:
-                    # Inside the run's log context, so the traceback lands in its own file too.
-                    self._crashed(kind, run_id, error)
-        except Exception as error:
-            # The run's log file failed to open or close; tag the lines with the run by hand.
-            token = current_run.set(run_id)
+        with bound(Op(f"{kind} run"), "worker"):
             try:
-                if announced:
-                    log_failure(log, "run log not closed", error, run_id=run_id)
-                else:
+                with run_logging(run_id, self._settings.current.log_path):
                     log_run_start(kind)
-                    self._crashed(kind, run_id, error)
+                    announced = True
+                    try:
+                        self._run(run_id, kind, source_json, options_json)
+                    except Exception as error:
+                        # Inside the run's log context, so the traceback lands in its own file.
+                        self._crashed(kind, run_id, error)
+            except Exception as error:
+                # The run's log file failed to open or close; tag the lines with the run by hand.
+                token = current_run.set(run_id)
+                try:
+                    if announced:
+                        log_failure(log, "run log not closed", error, run_id=run_id)
+                    else:
+                        log_run_start(kind)
+                        self._crashed(kind, run_id, error)
+                finally:
+                    current_run.reset(token)
             finally:
-                current_run.reset(token)
-        finally:
-            current_actor.reset(actor_token)
-            current_op.reset(op_token)
-            with self._lock:
-                self._current = None
+                with self._lock:
+                    self._current = None
         self._after_run()
         return True
 

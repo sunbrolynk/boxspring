@@ -3,6 +3,8 @@
 # Standard library
 import logging
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
@@ -19,6 +21,19 @@ current_run: ContextVar[int | None] = ContextVar("current_run", default=None)
 def new_id() -> str:
     """A request or operation id: 8 hex characters."""
     return secrets.token_hex(4)
+
+
+@contextmanager
+def bound(op: "Op", actor: str | None = None) -> Iterator[None]:
+    """Mark every line of the block with op's id and, when given, actor."""
+    op_token = current_op.set(op)
+    actor_token = None if actor is None else current_actor.set(actor)
+    try:
+        yield
+    finally:
+        if actor_token is not None:
+            current_actor.reset(actor_token)
+        current_op.reset(op_token)
 
 
 def context_text() -> str:

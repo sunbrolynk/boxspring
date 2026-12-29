@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from typing import Literal
 
 # Internal
-from app.core.logging.context import current_actor, current_op, new_id
+from app.core.logging.budget import budgeted
+from app.core.logging.context import bound, current_op, new_id
 
 Outcome = Literal["success", "refused", "failed", "stopped"]
 SLOW_HTTP_WRITE_SECONDS = 2.0
@@ -65,6 +66,18 @@ class Op:
         self._end("stopped", reason)
 
 
+def elapsed_ms() -> int:
+    """How long the running operation has taken so far.
+
+    Raises RuntimeError when no operation is running: a duration it cannot measure is a
+    wiring fault, never a 0 in the log.
+    """
+    op = current_op.get()
+    if op is None:
+        raise RuntimeError("no operation is running to take a duration from")
+    return op.elapsed_ms()
+
+
 @contextmanager
 def operation(
     name: str,
@@ -72,21 +85,27 @@ def operation(
     *,
     logger: logging.Logger | None = None,
     slow_seconds: float | None = None,
+    refusal_budget: str | None = None,
     **fields: object,
 ) -> Iterator[Op]:
     """Log `{name} start`, run the block, then `{name} end outcome=... duration_ms=N`.
 
     The end line is written whatever the block does: an exception ends it failed with its
     error_type (stopped for Ctrl+C) and goes on up. actor, when given, marks every line of the
-    block. Over slow_seconds the end line is a WARNING with slow=true.
+    block. Over slow_seconds the end line is a WARNING with slow=true. refusal_budget is for
+    work anyone can ask for without a credential: no start line (fields go on the end line),
+    and a refused end line spends that warning budget, so a flood of refusals cannot fill the
+    log.
     """
     logger = logger or log
     op = Op(name)
-    op_token = current_op.set(op)
-    actor_token = None if actor is None else current_actor.set(actor)
-    try:
-        names, values = fields_text(fields)
-        logger.info(name.replace("%", "%%") + " start" + names, *values)
+    event = name.replace("%", "%%")
+    with bound(op, actor):
+        if refusal_budget is None:
+            names, values = fields_text(fields)
+            logger.info(event + " start" + names, *values)
+        else:
+            op.set(**fields)
         try:
             yield op
         except KeyboardInterrupt:
@@ -104,12 +123,11 @@ def operation(
             if slow:
                 end["slow"] = "true"
             names, values = fields_text(end)
-            logger.log(
-                logging.WARNING if slow or op.outcome == "failed" else logging.INFO,
-                name.replace("%", "%%") + " end" + names,
-                *values,
-            )
-    finally:
-        if actor_token is not None:
-            current_actor.reset(actor_token)
-        current_op.reset(op_token)
+            if refusal_budget is not None and op.outcome == "refused":
+                budgeted(logger, refusal_budget, event + " end" + names, *values)
+            else:
+                logger.log(
+                    logging.WARNING if slow or op.outcome == "failed" else logging.INFO,
+                    event + " end" + names,
+                    *values,
+                )

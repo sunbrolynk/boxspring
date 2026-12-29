@@ -3,6 +3,7 @@ the route, carrying who asked and how it ended."""
 
 # Standard library
 import asyncio
+import importlib
 import logging
 import re
 import time
@@ -23,7 +24,7 @@ from app.api import middleware
 from app.core.logging import budget, configure_logging, current_actor, current_op, current_request
 from app.services import settings as settings_module
 from app.services.auth.errors import BusyError
-from tests.api.test_middleware import no_content, through_host_check
+from tests.api.test_middleware import no_content, refused_lines, through_host_check
 from tests.conftest import FakeClock
 from tests.core.logging.conftest import lines
 from tests.support import Server, cookie, log_in, restored_logging, serve, session_of
@@ -108,7 +109,11 @@ def test_every_write_a_route_answers_gets_one_start_and_one_end_line(
     for method, path, name in routes:
         seen.seen.clear()
         status = server.http.request(method, path, json={}).status_code
-        _start, end = pair(seen, name)
+        if (method, path) in PUBLIC_WRITES:
+            [end] = seen.operations()
+            assert end.message.startswith(f"{name} end outcome=")
+        else:
+            _start, end = pair(seen, name)
         assert f" outcome={outcome(status)} " in end.message, (method, path, end.message)
         assert re.search(rf" status={status}( |$)", end.message), (method, path, end.message)
 
@@ -251,9 +256,9 @@ def test_a_session_writes_as_its_user_down_to_the_endpoint(
 
 def test_a_public_write_has_no_actor(browser: Server, seen: Lines) -> None:
     log_in(browser.http, "a wrong password")
-    start, end = pair(seen, "log_in")
-    assert start.actor is None and end.actor is None
-    assert " outcome=refused " in end.message
+    [end] = seen.operations()
+    assert end.message.startswith("log_in end outcome=refused ")
+    assert end.actor is None
 
 
 def test_each_request_has_its_own_id_shared_by_all_its_lines(
@@ -381,3 +386,81 @@ def test_the_system_view_needs_a_credential(browser: Server) -> None:
     response = browser.http.get("/api/system")
     assert response.status_code == 401
     assert "timezone" not in response.text
+
+
+operation_module = importlib.import_module("app.core.logging.operation")
+
+
+@pytest.mark.parametrize(("held", "slow"), [(2.0, False), (2.001, True)])
+def test_only_a_write_over_two_seconds_ends_with_a_slow_warning(
+    server: Server, seen: Lines, monkeypatch: pytest.MonkeyPatch, held: float, slow: bool
+) -> None:
+    moment = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(operation_module, "time", SimpleNamespace(monotonic=lambda: moment.now))
+    real = server.runtime.enqueue
+
+    def slow_enqueue(*args: Any) -> dict[str, Any]:
+        moment.now += held
+        return real(*args)
+
+    monkeypatch.setattr(server.runtime, "enqueue", slow_enqueue)
+    server.http.post("/api/runs", json={"kind": "metadata", "ids": [300000]})
+    _start, end = pair(seen, "create_run")
+    assert (end.level == logging.WARNING) is slow
+    assert end.message.endswith(" slow=true") is slow
+
+
+def sign_in_lines(seen: Lines) -> list[str]:
+    return [line.message for line in seen.operations() if line.message.startswith("log_in ")]
+
+
+def test_a_successful_sign_in_writes_one_end_line_and_no_start(
+    browser: Server, seen: Lines
+) -> None:
+    assert log_in(browser.http).status_code == 204
+    [end] = [line for line in seen.operations() if line.message.startswith("log_in ")]
+    assert end.level == logging.INFO
+    assert end.message.startswith("log_in end outcome=success ")
+
+
+def test_a_flood_of_wrong_sign_ins_spends_one_budget_and_is_counted_next_window(
+    browser: Server, seen: Lines, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(budget, "_budget", budget.WarningBudget(clock))
+    for _ in range(12):
+        log_in(browser.http, "a wrong password")
+    lines = sign_in_lines(seen)
+    assert 0 < len(lines) <= 10
+    assert all(line.startswith("log_in end outcome=refused ") for line in lines)
+    # The sign-in's own refusal lines share the budget; the throttle logs once per wait.
+    spent = [
+        line
+        for line in seen.seen
+        if line.message.startswith(("login failed ", "log_in end outcome=refused "))
+    ]
+    assert len(spent) == 10
+    clock.now += 600
+    seen.seen.clear()
+    log_in(browser.http, "a wrong password")
+    budgeted = [line.message for line in seen.seen if line.level == logging.WARNING]
+    assert re.fullmatch(r"suppressed \d+ refused sign-in warnings", budgeted[0])
+    assert budgeted[1].startswith(("login failed ", "log_in end outcome=refused "))
+
+
+def test_a_refused_host_met_with_the_budget_spent_is_logged_once_the_window_passes(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(budget, "_budget", budget.WarningBudget(clock))
+    check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1"])
+    for n in range(10):
+        through_host_check(check, f"evil{n}.example".encode())
+    through_host_check(check, b"late.example")
+    assert "late.example" not in check.refused
+    assert not [line for line in refused_lines(caplog) if "late.example" in line]
+    clock.now += 600
+    through_host_check(check, b"late.example")
+    through_host_check(check, b"late.example")
+    late = [line for line in refused_lines(caplog) if "host=late.example" in line]
+    assert len(late) == 1 and "late.example" in check.refused

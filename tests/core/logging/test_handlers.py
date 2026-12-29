@@ -103,3 +103,46 @@ def test_new_rotation_limits_reach_the_running_server_log(tmp_path: Path) -> Non
     configure_logging(False, tmp_path / "again")
     [again] = [h for h in logging.getLogger().handlers if type(h) is RotatingFileHandler]
     assert (again.maxBytes, again.backupCount) == (1234, 2)
+
+
+def test_a_rollover_never_overwrites_a_day_file_already_there(
+    tmp_path: Path, clock: SimpleNamespace
+) -> None:
+    path = tmp_path / "security.log"
+    kept = tmp_path / "security.log.2026-01-15"
+    kept.write_text("[2026-01-15T09:00:00-05:00] INFO    app.auth: kept line\n", encoding="utf-8")
+    handler = prepared(handlers.DailyFileHandler(path))
+    try:
+        write(handler, at("2026-01-15T23:00:00"), "late on the 15th")
+        clock.now = at("2026-01-16T00:00:01")
+        write(handler, clock.now, "early on the 16th")
+    finally:
+        handler.close()
+    assert [line.split(": ", 1)[1] for line in lines(kept)] == ["kept line"]
+    assert [line.split(": ", 1)[1] for line in lines(path)] == [
+        "late on the 15th",
+        "early on the 16th",
+    ]
+
+
+def test_a_handler_built_before_the_zone_was_known_rolls_at_the_zones_midnight(
+    tmp_path: Path, clock: SimpleNamespace
+) -> None:
+    set_zone(ZoneInfo("UTC"))
+    clock.now = at("2026-01-15T18:00:00")  # 23:00 UTC, an hour before UTC midnight
+    path = tmp_path / "security.log"
+    handler = prepared(handlers.DailyFileHandler(path))
+    try:
+        set_zone(NEW_YORK)
+        write(handler, clock.now, "six in the evening")
+        assert handler.next_day == at("2026-01-16T00:00:00")
+        clock.now = at("2026-01-15T19:30:00")  # past UTC midnight, still the 15th here
+        write(handler, clock.now, "half past seven")
+        assert not (tmp_path / "security.log.2026-01-15").exists()
+        clock.now = at("2026-01-16T00:00:01")
+        write(handler, clock.now, "just past midnight")
+    finally:
+        handler.close()
+    held = [line.split(": ", 1)[1] for line in lines(tmp_path / "security.log.2026-01-15")]
+    assert held == ["six in the evening", "half past seven"]
+    assert [line.split(": ", 1)[1] for line in lines(path)] == ["just past midnight"]

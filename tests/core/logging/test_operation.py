@@ -8,7 +8,16 @@ from types import SimpleNamespace
 import pytest
 
 # Internal
-from app.core.logging import current_actor, current_op, fields_text, operation
+from app.core.logging import (
+    Op,
+    bound,
+    budget,
+    current_actor,
+    current_op,
+    elapsed_ms,
+    fields_text,
+    operation,
+)
 
 # The package re-exports operation(), which hides the module of the same name.
 operation_module = importlib.import_module("app.core.logging.operation")
@@ -128,3 +137,58 @@ def test_the_actor_and_op_are_put_back_after_the_operation(ticks: Ticks) -> None
 )
 def test_a_value_with_a_space_a_quote_or_nothing_is_quoted(value: object, shown: object) -> None:
     assert fields_text({"key": value}) == (" key=%s", (shown,))
+
+
+def test_elapsed_ms_refuses_to_guess_without_an_operation() -> None:
+    with pytest.raises(RuntimeError, match="no operation is running"):
+        elapsed_ms()
+
+
+def test_elapsed_ms_is_the_running_operations_time(ticks: Ticks) -> None:
+    with bound(Op("x")):
+        ticks.now += 1.234
+        assert elapsed_ms() == 1234
+
+
+def test_bound_puts_back_the_op_and_actor_even_when_the_block_raises() -> None:
+    outer_op, outer_actor = Op("outer"), "cli"
+    with bound(outer_op, outer_actor):
+        with pytest.raises(ValueError), bound(Op("inner"), "worker"):
+            assert current_actor.get() == "worker"
+            raise ValueError
+        assert current_op.get() is outer_op and current_actor.get() == outer_actor
+        with bound(Op("no actor")):
+            assert current_actor.get() == outer_actor
+    assert current_op.get() is None and current_actor.get() is None
+
+
+def test_a_budgeted_operation_writes_no_start_and_puts_its_fields_on_the_end_line(
+    caplog: pytest.LogCaptureFixture, ticks: Ticks
+) -> None:
+    caplog.set_level(logging.INFO)
+    with operation("log_in", refusal_budget="refused sign-in", via="browser"):
+        pass
+    with operation("log_in", refusal_budget="refused sign-in", via="browser") as op:
+        op.refused("wrong password")
+    assert op_lines(caplog) == [
+        (logging.INFO, "log_in end outcome=success duration_ms=0 via=browser"),
+        (
+            logging.WARNING,
+            'log_in end outcome=refused duration_ms=0 via=browser reason="wrong password"',
+        ),
+    ]
+
+
+def test_budgeted_refusals_stop_at_the_budget_and_successes_are_never_counted(
+    caplog: pytest.LogCaptureFixture, ticks: Ticks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(budget, "_budget", budget.WarningBudget(lambda: 0.0))
+    for _ in range(12):
+        with operation("log_in", refusal_budget="refused sign-in") as op:
+            op.refused("wrong password")
+        with operation("log_in", refusal_budget="refused sign-in"):
+            pass
+    lines = op_lines(caplog)
+    assert len([m for _l, m in lines if "outcome=refused" in m]) == 10
+    assert len([m for _l, m in lines if "outcome=success" in m]) == 12

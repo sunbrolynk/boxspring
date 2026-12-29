@@ -154,7 +154,7 @@ def test_a_failing_page_aborts_the_whole_search(
 
     with make_client(handler) as client, pytest.raises(ApiUnavailableError):
         search_ids(client, ["a"])
-    assert "search failed query='a' error_type=ApiUnavailableError" in caplog.text
+    assert "search failed query=a error_type=ApiUnavailableError" in caplog.text
     assert good.asked == [1]
 
 
