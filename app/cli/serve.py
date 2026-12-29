@@ -1,7 +1,7 @@
 """serve: the web API on HOST:PORT until it is stopped.
 
 A HOST beyond this computer serves plain HTTP, which every start warns about, as it does while
-any Host name is accepted or a proxy forwards names that ALLOWED_HOSTS does not list.
+any Host name is accepted or TRUSTED_PROXIES is set and ALLOWED_HOSTS is empty.
 """
 
 # Standard library
