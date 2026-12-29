@@ -10,7 +10,7 @@ SESSION_ENDED = "your session ended; sign in again"
 
 
 class AuthError(Exception):
-    """No valid credential came with the request."""
+    """No valid credential came with the request, or it ended while the request ran."""
 
     headers = BEARER_CHALLENGE
 

@@ -251,7 +251,7 @@ def _refuse_unless_changed(
         return
     if proof.step is None:
         refusal = second_factor.Refused("wrong_code", second_factor.WRONG)
-    elif fresh.failures >= second_factor.LOCK_AFTER:
+    elif fresh.locked:
         refusal = second_factor.Refused("locked", second_factor.LOCKED)
     else:
         refusal = second_factor.Refused("replayed", second_factor.REPLAYED)

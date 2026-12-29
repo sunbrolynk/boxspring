@@ -80,6 +80,10 @@ class Factor:
     def unchanged(self) -> tuple[ColumnElement[bool], ...]:
         return credentials.unchanged(self.user_id, self.password_hash, self.secret)
 
+    @property
+    def locked(self) -> bool:
+        return self.failures >= LOCK_AFTER
+
     @classmethod
     def from_row(cls, row: Any) -> "Factor":
         user_id, password_hash, secret, pending, failures = row
@@ -143,7 +147,7 @@ def proof_for(factor: Factor, code: str | None) -> Proof:
     if not code:
         raise Refused("missing", CODE_MISSING)
     if totp.is_code(code):
-        if factor.failures >= LOCK_AFTER:
+        if factor.locked:
             raise Refused("locked", LOCKED)
         key = totp.decode_secret(factor.secret)
         if key is None:
@@ -276,7 +280,7 @@ def state(engine: Engine, user_id: int) -> dict[str, Any]:
     return {
         "enabled": enabled,
         "pending": factor is not None and not enabled and factor.pending is not None,
-        "locked": enabled and factor is not None and factor.failures >= LOCK_AFTER,
+        "locked": enabled and factor is not None and factor.locked,
         "recovery_codes_left": recovery_codes_left(engine, user_id),
     }
 
