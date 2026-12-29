@@ -1,0 +1,21 @@
+name: "nhentai_archivist"
+
+services:
+    nhentai_archivist:
+        container_name: "nhentai_archivist"
+        build: "."
+        image: "nhentai_archivist:local"
+        mem_limit: "1G"
+        # A run gets 30 seconds to stop after the server's own shutdown.
+        stop_grace_period: "45s"
+        environment:
+            PUID: "1000"
+            PGID: "1000"
+            UMASK: "022"
+            TZ: "Etc/UTC"
+            # NHENTAI_API_KEY: ""
+        volumes:
+            - "/path/to/nhentai_archivist/config/:/app/config/"
+            - "/path/to/nhentai_archivist/db/:/app/db/"
+            - "/path/to/nhentai_archivist/log/:/app/log/"
+            - "/path/to/hentai_library/:/app/hentai/"
