@@ -208,3 +208,13 @@ def test_each_midnight_starts_a_new_day_file_holding_only_that_day(
     assert held("security.log.2026-01-15") == ["the 15th"]
     assert held("security.log.2026-01-16") == ["early on the 16th", "late on the 16th"]
     assert held("security.log") == ["the 17th"]
+
+
+def test_a_name_that_is_not_utf8_is_written_escaped_instead_of_losing_the_line(
+    tmp_path: Path,
+) -> None:
+    configure_logging(False, tmp_path / "log")
+    logging.getLogger("app.library").warning("stray name=%s", "bad\udce9name")
+    logging.getLogger("app.library").warning("next line")
+    server = [line.split(": ", 1)[1] for line in lines(tmp_path / "log" / "server.log")]
+    assert server[-2:] == ["stray name=bad\\udce9name", "next line"]
