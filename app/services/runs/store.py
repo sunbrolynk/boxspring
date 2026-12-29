@@ -20,7 +20,7 @@ from sqlalchemy import Connection, Engine, Row, delete, func, insert, select, up
 from app.core.config import ConfigError, Settings, parse_setting
 from app.core.files import remove_regular
 from app.core.logging import log_failure
-from app.db.app_models import AppRun, AppRunItem, utc_now
+from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
 from app.db.session import write
 from app.services.library.paths import split_folder
 from app.services.nhentai.validation import is_gallery_id
@@ -352,7 +352,7 @@ def prune(engine: Engine, keep_days: int, keep_runs: int, log_dir: Path) -> list
     Whichever rule keeps more wins. Items and runs go in one transaction, then the log files
     named by the deleted ids; queued and running runs are never touched.
     """
-    cutoff = (datetime.now(UTC) - timedelta(days=keep_days)).isoformat(timespec="seconds")
+    cutoff = as_text(datetime.now(UTC) - timedelta(days=keep_days))
     finished = AppRun.status.in_(FINISHED)
     newest = select(AppRun.id).where(finished).order_by(AppRun.id.desc()).limit(keep_runs)
     prunable = select(AppRun.id).where(

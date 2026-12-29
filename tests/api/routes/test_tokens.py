@@ -6,9 +6,11 @@ import httpx
 import pytest
 from sqlalchemy import Engine
 
+from app.db.app_models import as_text
+
 # Internal
 from app.services.auth import credentials
-from app.services.auth.credentials import TokenRequest, as_text
+from app.services.auth.credentials import TokenRequest
 from app.services.auth.scopes import Scope
 from tests.api.test_scopes import EXPECTED
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of

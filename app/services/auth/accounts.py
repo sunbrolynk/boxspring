@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 # Third party
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, exists, insert, literal, select, update
 
 # Internal
+from app.db.app_models import AppToken, AppUser, as_text
 from app.db.session import write
 from app.services.auth import credentials, passwords
 from app.services.auth.errors import (
@@ -60,14 +61,14 @@ def checked_username(username: str) -> str:
 
 def has_account(engine: Engine) -> bool:
     with engine.connect() as connection:
-        return connection.execute(text("SELECT 1 FROM app_user LIMIT 1")).first() is not None
+        return connection.execute(select(AppUser.id).limit(1)).first() is not None
 
 
 def the_account(engine: Engine) -> tuple[int, str]:
     """The one account's id and username; NoAccountError when there is none yet."""
     with engine.connect() as connection:
         row = connection.execute(
-            text("SELECT id, username FROM app_user ORDER BY id LIMIT 1")
+            select(AppUser.id, AppUser.username).order_by(AppUser.id).limit(1)
         ).first()
     if row is None:
         raise NoAccountError("no account exists yet; create one with `user create`")
@@ -86,22 +87,21 @@ def insert_first_account(engine: Engine, username: str, password_hash: str, *, v
 
     One transaction holding the write lock, so two racing claims cannot both win.
     """
-    stamp = credentials.as_text(credentials.now())
+    stamp = as_text(credentials.now())
+    values = {
+        "username": username,
+        "username_key": username_key(username),
+        "password_hash": password_hash,
+        "role": "admin",
+        "password_changed_at": stamp,
+        "created_at": stamp,
+        "updated_at": stamp,
+    }
+    only_if_none = select(*(literal(value) for value in values.values())).where(
+        ~exists().select_from(AppUser)
+    )
     with write(engine) as connection:
-        result = connection.execute(
-            text(
-                "INSERT INTO app_user (username, username_key, password_hash, role, "
-                "password_changed_at, created_at, updated_at) "
-                "SELECT :username, :key, :hash, 'admin', :now, :now, :now "
-                "WHERE NOT EXISTS (SELECT 1 FROM app_user)"
-            ),
-            {
-                "username": username,
-                "key": username_key(username),
-                "hash": password_hash,
-                "now": stamp,
-            },
-        )
+        result = connection.execute(insert(AppUser).from_select(list(values), only_if_none))
         user_id = result.lastrowid if result.rowcount == 1 else None
     if user_id is None:
         raise AccountExistsError("an account already exists; use `user reset-password`")
@@ -124,8 +124,9 @@ def check_login(
     if not passwords.has_refused_characters(key):
         with engine.connect() as connection:
             row = connection.execute(
-                text("SELECT id, username, password_hash FROM app_user WHERE username_key = :key"),
-                {"key": key},
+                select(AppUser.id, AppUser.username, AppUser.password_hash).where(
+                    AppUser.username_key == key
+                )
             ).first()
     if row is None:
         passwords.check_password(password, passwords.dummy_hash())
@@ -154,11 +155,9 @@ def _rehashed(engine: Engine, user_id: int, password: str, stored: str) -> str:
     fresh = passwords.hash_password(password)
     with write(engine) as connection:
         result = connection.execute(
-            text(
-                "UPDATE app_user SET password_hash = :fresh WHERE id = :id "
-                "AND password_hash = :stored"
-            ),
-            {"fresh": fresh, "id": user_id, "stored": stored},
+            update(AppUser)
+            .where(AppUser.id == user_id, AppUser.password_hash == stored)
+            .values(password_hash=fresh)
         )
     if result.rowcount != 1:
         return stored
@@ -208,7 +207,7 @@ def confirm_password(
     throttle.check(client.ip, key)
     with engine.connect() as connection:
         stored = connection.execute(
-            text("SELECT password_hash FROM app_user WHERE id = :id"), {"id": caller.user_id}
+            select(AppUser.password_hash).where(AppUser.id == caller.user_id)
         ).scalar()
     if not isinstance(stored, str) or passwords.check_password(current, stored) != Check.MATCH:
         throttle.failed(client.ip, key)
@@ -247,17 +246,15 @@ def change_password(
     """
     stored = confirm_password(engine, throttle, caller, current, client)
     fresh = passwords.hash_password(passwords.checked_password(new, caller.username))
-    stamp = credentials.as_text(credentials.now())
+    stamp = as_text(credentials.now())
     with write(engine) as connection:
         remember = connection.execute(
-            text("SELECT remember FROM app_token WHERE id = :id"), {"id": caller.credential_id}
+            select(AppToken.remember).where(AppToken.id == caller.credential_id)
         ).scalar()
         changed = connection.execute(
-            text(
-                "UPDATE app_user SET password_hash = :fresh, password_changed_at = :now, "
-                "updated_at = :now WHERE id = :id AND password_hash = :stored"
-            ),
-            {"fresh": fresh, "now": stamp, "id": caller.user_id, "stored": stored},
+            update(AppUser)
+            .where(AppUser.id == caller.user_id, AppUser.password_hash == stored)
+            .values(password_hash=fresh, password_changed_at=stamp, updated_at=stamp)
         ).rowcount
         if changed != 1:
             raise CurrentPasswordError
@@ -281,14 +278,12 @@ def reset_password(engine: Engine, password: str, *, revoke_tokens: bool) -> tup
     """
     user_id, username = the_account(engine)
     fresh = passwords.hash_password(passwords.checked_password(password, username))
-    stamp = credentials.as_text(credentials.now())
+    stamp = as_text(credentials.now())
     with write(engine) as connection:
         connection.execute(
-            text(
-                "UPDATE app_user SET password_hash = :fresh, password_changed_at = :now, "
-                "updated_at = :now WHERE id = :id"
-            ),
-            {"fresh": fresh, "now": stamp, "id": user_id},
+            update(AppUser)
+            .where(AppUser.id == user_id)
+            .values(password_hash=fresh, password_changed_at=stamp, updated_at=stamp)
         )
         ended = credentials.end_all_sessions(connection, user_id)
         revoked = credentials.revoke_all_tokens(connection, user_id) if revoke_tokens else 0

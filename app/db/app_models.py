@@ -13,9 +13,16 @@ from sqlalchemy import Boolean, Index, Integer, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
+def as_text(moment: datetime) -> str:
+    """moment as RFC 3339 UTC text to the second, the form every app_* time column holds, so
+    stored times compare as text.
+    """
+    return moment.astimezone(UTC).isoformat(timespec="seconds")
+
+
 def utc_now() -> str:
-    """Now as RFC 3339 UTC text, the form every app_* time column holds."""
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    """Now in the form every app_* time column holds."""
+    return as_text(datetime.now(UTC))
 
 
 class AppBase(DeclarativeBase):

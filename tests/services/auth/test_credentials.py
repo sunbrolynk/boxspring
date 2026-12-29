@@ -6,10 +6,12 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import Connection, Engine
 
+from app.db.app_models import as_text
+
 # Internal
 from app.db.session import write
 from app.services.auth import credentials, scopes
-from app.services.auth.credentials import TokenRequest, as_text
+from app.services.auth.credentials import TokenRequest
 from app.services.auth.errors import RuleError, ScopeTooWideError
 from app.services.auth.scopes import Scope
 from tests.services.auth.conftest import START, Now, sql
@@ -75,15 +77,17 @@ def test_a_session_in_constant_use_still_ends_at_its_absolute_lifetime(
     assert credentials.resolve(engine, secret, "session") is None
 
 
-def test_last_used_is_written_at_most_once_a_minute(engine: Engine, now: Now) -> None:
+def test_last_used_is_rewritten_a_full_minute_on_and_not_a_second_sooner(
+    engine: Engine, now: Now
+) -> None:
     secret = start_session(engine)
     last_used = "SELECT last_used_at FROM app_token WHERE kind = 'session'"
     now.move(seconds=59)
     assert credentials.resolve(engine, secret, "session") is not None
     assert sql(engine, last_used) == [(as_text(START),)]
-    now.move(seconds=2)
+    now.move(seconds=1)
     assert credentials.resolve(engine, secret, "session") is not None
-    assert sql(engine, last_used) == [(as_text(START + timedelta(seconds=61)),)]
+    assert sql(engine, last_used) == [(as_text(START + timedelta(seconds=60)),)]
 
 
 def test_a_request_within_the_minute_opens_no_write_transaction(
@@ -102,7 +106,7 @@ def test_a_request_within_the_minute_opens_no_write_transaction(
     now.move(seconds=59)
     assert credentials.resolve(engine, secret, "session") is not None
     assert writes == []
-    now.move(seconds=2)
+    now.move(seconds=1)
     assert credentials.resolve(engine, secret, "session") is not None
     assert writes == [1]
 
@@ -153,6 +157,62 @@ def test_pruning_drops_ended_sessions_and_keeps_live_ones_and_tokens(
         ("token", 1),
     ]
     assert credentials.resolve(engine, expired_token, "token") is None
+
+
+@pytest.mark.parametrize(
+    ("remember", "idle", "ended"),
+    [
+        pytest.param(True, timedelta(hours=2), False, id="remember-idle-2h"),
+        pytest.param(
+            True, timedelta(days=7) - timedelta(seconds=1), False, id="remember-idle-7d-1s"
+        ),
+        pytest.param(True, timedelta(days=7), True, id="remember-idle-7d"),
+        pytest.param(False, timedelta(hours=1) - timedelta(seconds=1), False, id="idle-1h-1s"),
+        pytest.param(False, timedelta(hours=1), True, id="idle-1h"),
+    ],
+)
+def test_pruning_ends_a_session_at_exactly_its_own_idle_lifetime(
+    engine: Engine, now: Now, remember: bool, idle: timedelta, ended: bool
+) -> None:
+    secret = insert_session(engine, remember)
+    now.move(seconds=idle.total_seconds())
+    with write(engine) as connection:
+        assert credentials.prune_sessions(connection) == int(ended)
+    assert sql(engine, "SELECT count(*) FROM app_token") == [(0 if ended else 1,)]
+    if not ended:
+        assert credentials.resolve(engine, secret, "session") is not None
+
+
+def add_second_account(engine: Engine) -> int:
+    """Another admin account written straight into the table; the services allow only one."""
+    sql(
+        engine,
+        "INSERT INTO app_user (username, username_key, password_hash, role, "
+        "password_changed_at, created_at, updated_at) "
+        "VALUES ('other', 'other', 'x', 'admin', 't', 't', 't')",
+    )
+    return 2
+
+
+def test_the_token_list_holds_every_accounts_tokens_unless_one_is_named(engine: Engine) -> None:
+    other = add_second_account(engine)
+    new_token(engine)
+    credentials.create_token(engine, other, TokenRequest("theirs", Scope.READ), via="test")
+    every = [(row["user_id"], row["name"]) for row in credentials.list_tokens(engine)]
+    assert every == [(USER_ID, "script"), (other, "theirs")]
+    assert [row["name"] for row in credentials.list_tokens(engine, USER_ID)] == ["script"]
+    assert [row["name"] for row in credentials.list_tokens(engine, other)] == ["theirs"]
+
+
+def test_revoking_another_accounts_token_finds_nothing_and_leaves_it_live(engine: Engine) -> None:
+    other = add_second_account(engine)
+    theirs, row = credentials.create_token(
+        engine, other, TokenRequest("theirs", Scope.READ), via="test"
+    )
+    assert credentials.revoke_token(engine, row["id"], USER_ID, via="test") is False
+    assert credentials.resolve(engine, theirs, "token") is not None
+    assert credentials.revoke_token(engine, row["id"], other, via="test") is True
+    assert credentials.resolve(engine, theirs, "token") is None
 
 
 def test_a_login_prunes_ended_sessions_in_the_same_transaction(engine: Engine, now: Now) -> None:

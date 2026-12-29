@@ -14,9 +14,23 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 # Third party
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    CursorResult,
+    Engine,
+    delete,
+    exists,
+    false,
+    insert,
+    literal,
+    or_,
+    select,
+    update,
+)
 
 # Internal
+from app.db.app_models import AppToken, AppUser, as_text
 from app.db.session import write
 from app.services.auth.errors import RuleError, ScopeTooWideError
 from app.services.auth.scopes import Scope, role_scope
@@ -37,16 +51,16 @@ _SHAPES: dict[Kind, re.Pattern[str]] = {
     "session": re.compile(_SECRET),
     "token": re.compile(TOKEN_PREFIX + _SECRET),
 }
-_ROW = (
-    "SELECT t.id, t.user_id, t.kind, t.scope, t.created_at, t.last_used_at, t.expires_at, "
-    "t.revoked_at, t.remember, u.role, u.username "
-    "FROM app_token t JOIN app_user u ON u.id = t.user_id WHERE t.token_hash = :hash"
-)
-_INSERT = (
-    "INSERT INTO app_token (user_id, kind, name, scope, token_hash, display_prefix, created_at, "
-    "last_used_at, expires_at, revoked_at, remember, ip, user_agent) "
-    "SELECT :user_id, :kind, :name, :scope, :hash, :prefix, :now, :last_used, :expires, NULL, "
-    ":remember, :ip, :user_agent"
+_TOKEN_COLUMNS = (
+    AppToken.id,
+    AppToken.user_id,
+    AppToken.name,
+    AppToken.scope,
+    AppToken.display_prefix,
+    AppToken.created_at,
+    AppToken.last_used_at,
+    AppToken.expires_at,
+    AppToken.revoked_at,
 )
 
 
@@ -72,11 +86,6 @@ class Caller:
 
 def now() -> datetime:
     return datetime.now(UTC)
-
-
-def as_text(moment: datetime) -> str:
-    """The form utc_now() writes, so stored times compare as text."""
-    return moment.astimezone(UTC).isoformat(timespec="seconds")
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -114,49 +123,76 @@ def resolve(engine: Engine, secret: str, kind: Kind) -> Caller | None:
     """The live credential of this kind whose secret this is, or None; marks it used."""
     if not _SHAPES[kind].fullmatch(secret):
         return None
+    query = (
+        select(
+            AppToken.id,
+            AppToken.user_id,
+            AppToken.kind,
+            AppToken.scope,
+            AppToken.last_used_at,
+            AppToken.expires_at,
+            AppToken.revoked_at,
+            AppToken.remember,
+            AppUser.role,
+            AppUser.username,
+        )
+        .join(AppUser, AppUser.id == AppToken.user_id)
+        .where(AppToken.token_hash == _digest(secret))
+    )
     with engine.connect() as connection:
-        row = connection.execute(text(_ROW), {"hash": _digest(secret)}).mappings().first()
-    if row is None or row["kind"] != kind or row["revoked_at"] is not None:
+        row = connection.execute(query).first()
+    if row is None or row.kind != kind or row.revoked_at is not None:
         return None
     # Rows are read back untrusted: an unknown word or an unreadable time denies.
-    scope, widest = Scope.parse(row["scope"]), role_scope(row["role"])
-    expires, last_used = _parse_time(row["expires_at"]), _parse_time(row["last_used_at"])
+    scope, widest = Scope.parse(row.scope), role_scope(row.role)
+    expires, last_used = _parse_time(row.expires_at), _parse_time(row.last_used_at)
     moment = now()
     if scope is None or widest is None or expires is None or expires <= moment:
         return None
     if kind == "session":
-        idle, _absolute = lifetimes(bool(row["remember"]))
+        idle, _absolute = lifetimes(bool(row.remember))
         if last_used is None or last_used + idle <= moment:
             return None
+    # The same rule as the WHERE below: a credential last used a full minute ago is touched.
     if last_used is None or last_used + TOUCH_EVERY <= moment:
         with write(engine) as connection:
             connection.execute(
-                text(
-                    "UPDATE app_token SET last_used_at = :now WHERE id = :id "
-                    "AND (last_used_at IS NULL OR last_used_at < :cutoff)"
-                ),
-                {"now": as_text(moment), "id": row["id"], "cutoff": as_text(moment - TOUCH_EVERY)},
+                update(AppToken)
+                .where(
+                    AppToken.id == row.id,
+                    or_(
+                        AppToken.last_used_at.is_(None),
+                        AppToken.last_used_at <= as_text(moment - TOUCH_EVERY),
+                    ),
+                )
+                .values(last_used_at=as_text(moment))
             )
-    return Caller(row["user_id"], row["username"], row["id"], kind, min(scope, widest))
+    return Caller(row.user_id, row.username, row.id, kind, min(scope, widest))
 
 
 def prune_sessions(connection: Connection) -> int:
     """Delete sessions past their absolute or idle lifetime; returns how many."""
     moment = now()
-    result = connection.execute(
-        text(
-            "DELETE FROM app_token WHERE kind = 'session' AND (expires_at IS NULL "
-            "OR expires_at <= :now OR revoked_at IS NOT NULL OR last_used_at IS NULL "
-            "OR (remember = 0 AND last_used_at <= :idle) "
-            "OR (remember != 0 AND last_used_at <= :remember_idle))"
-        ),
-        {
-            "now": as_text(moment),
-            "idle": as_text(moment - SESSION_IDLE),
-            "remember_idle": as_text(moment - REMEMBER_IDLE),
-        },
+    ended = or_(
+        AppToken.expires_at.is_(None),
+        AppToken.expires_at <= as_text(moment),
+        AppToken.revoked_at.is_not(None),
+        AppToken.last_used_at.is_(None),
+        (AppToken.remember == false()) & (AppToken.last_used_at <= as_text(moment - SESSION_IDLE)),
+        (AppToken.remember != false()) & (AppToken.last_used_at <= as_text(moment - REMEMBER_IDLE)),
     )
-    return result.rowcount
+    return connection.execute(delete(AppToken).where(AppToken.kind == "session", ended)).rowcount
+
+
+def _insert_token(
+    connection: Connection, values: dict[str, object], condition: ColumnElement[bool] | None
+) -> CursorResult[Any]:
+    """INSERT ... SELECT the values, written only when condition holds."""
+    columns = AppToken.__table__.c
+    query = select(*(literal(value, columns[name].type) for name, value in values.items()))
+    if condition is not None:
+        query = query.where(condition)
+    return connection.execute(insert(AppToken).from_select(list(values), query))
 
 
 def insert_session(
@@ -176,30 +212,25 @@ def insert_session(
     secret = secrets.token_urlsafe(32)
     moment = now()
     _idle, absolute = lifetimes(remember)
-    statement = _INSERT
+    condition = None
     if verified_hash is not None:
-        statement += (
-            " WHERE EXISTS (SELECT 1 FROM app_user WHERE id = :user_id "
-            "AND password_hash = :verified)"
-        )
-    result = connection.execute(
-        text(statement),
-        {
-            "user_id": user_id,
-            "kind": "session",
-            "name": None,
-            "scope": Scope.ADMIN.word,
-            "hash": _digest(secret),
-            "prefix": None,
-            "now": as_text(moment),
-            "last_used": as_text(moment),
-            "expires": as_text(moment + absolute),
-            "remember": remember,
-            "ip": ip,
-            "user_agent": None if user_agent is None else user_agent[:USER_AGENT_MAX],
-            "verified": verified_hash,
-        },
-    )
+        condition = exists().where(AppUser.id == user_id, AppUser.password_hash == verified_hash)
+    values: dict[str, object] = {
+        "user_id": user_id,
+        "kind": "session",
+        "name": None,
+        "scope": Scope.ADMIN.word,
+        "token_hash": _digest(secret),
+        "display_prefix": None,
+        "created_at": as_text(moment),
+        "last_used_at": as_text(moment),
+        "expires_at": as_text(moment + absolute),
+        "revoked_at": None,
+        "remember": remember,
+        "ip": ip,
+        "user_agent": None if user_agent is None else user_agent[:USER_AGENT_MAX],
+    }
+    result = _insert_token(connection, values, condition)
     return secret if result.rowcount == 1 else None
 
 
@@ -226,15 +257,21 @@ def issue_session(
 
 
 def list_sessions(engine: Engine, user_id: int, current_id: int) -> list[dict[str, Any]]:
+    query = (
+        select(
+            AppToken.id,
+            AppToken.created_at,
+            AppToken.last_used_at,
+            AppToken.expires_at,
+            AppToken.remember,
+            AppToken.ip,
+            AppToken.user_agent,
+        )
+        .where(AppToken.user_id == user_id, AppToken.kind == "session")
+        .order_by(AppToken.id)
+    )
     with engine.connect() as connection:
-        rows = connection.execute(
-            text(
-                "SELECT id, created_at, last_used_at, expires_at, remember, ip, user_agent "
-                "FROM app_token "
-                "WHERE user_id = :user_id AND kind = 'session' ORDER BY id"
-            ),
-            {"user_id": user_id},
-        ).mappings()
+        rows = connection.execute(query).mappings()
         return [
             {**row, "remember": bool(row["remember"]), "current": row["id"] == current_id}
             for row in rows
@@ -245,10 +282,11 @@ def end_session(engine: Engine, user_id: int, session_id: int, *, reason: str) -
     """Delete one of user_id's sessions; False when it has no such session."""
     with write(engine) as connection:
         result = connection.execute(
-            text(
-                "DELETE FROM app_token WHERE id = :id AND user_id = :user_id AND kind = 'session'"
-            ),
-            {"id": session_id, "user_id": user_id},
+            delete(AppToken).where(
+                AppToken.id == session_id,
+                AppToken.user_id == user_id,
+                AppToken.kind == "session",
+            )
         )
     if result.rowcount:
         log.info("session ended reason=%s user_id=%d session_id=%d", reason, user_id, session_id)
@@ -266,8 +304,7 @@ def end_every_session(engine: Engine, user_id: int) -> int:
 def end_all_sessions(connection: Connection, user_id: int) -> int:
     """Delete every session of user_id inside the caller's transaction."""
     return connection.execute(
-        text("DELETE FROM app_token WHERE user_id = :user_id AND kind = 'session'"),
-        {"user_id": user_id},
+        delete(AppToken).where(AppToken.user_id == user_id, AppToken.kind == "session")
     ).rowcount
 
 
@@ -288,28 +325,26 @@ def create_token(
     secret = TOKEN_PREFIX + secrets.token_urlsafe(32)
     moment = now()
     with write(engine) as connection:
-        role = connection.execute(
-            text("SELECT role FROM app_user WHERE id = :id"), {"id": user_id}
-        ).scalar()
+        role = connection.execute(select(AppUser.role).where(AppUser.id == user_id)).scalar()
         widest = role_scope(role)
         if widest is None or scope > widest:
             raise ScopeTooWideError(widest or Scope.READ)
         result = connection.execute(
-            text(_INSERT),
-            {
-                "user_id": user_id,
-                "kind": "token",
-                "name": name,
-                "scope": scope.word,
-                "hash": _digest(secret),
-                "prefix": secret[: len(TOKEN_PREFIX) + 8],
-                "now": as_text(moment),
-                "last_used": None,
-                "expires": as_text(moment + timedelta(days=expires_days)),
-                "remember": False,
-                "ip": None,
-                "user_agent": None,
-            },
+            insert(AppToken).values(
+                user_id=user_id,
+                kind="token",
+                name=name,
+                scope=scope.word,
+                token_hash=_digest(secret),
+                display_prefix=secret[: len(TOKEN_PREFIX) + 8],
+                created_at=as_text(moment),
+                last_used_at=None,
+                expires_at=as_text(moment + timedelta(days=expires_days)),
+                revoked_at=None,
+                remember=False,
+                ip=None,
+                user_agent=None,
+            )
         )
         token_id = result.lastrowid
     log.info(
@@ -326,28 +361,24 @@ def create_token(
 
 def list_tokens(engine: Engine, user_id: int | None = None) -> list[dict[str, Any]]:
     """API tokens, revoked ones included; every account's when user_id is None."""
+    query = select(*_TOKEN_COLUMNS).where(AppToken.kind == "token").order_by(AppToken.id)
+    if user_id is not None:
+        query = query.where(AppToken.user_id == user_id)
     with engine.connect() as connection:
-        rows = connection.execute(
-            text(
-                "SELECT id, user_id, name, scope, display_prefix, created_at, last_used_at, "
-                "expires_at, revoked_at FROM app_token WHERE kind = 'token' "
-                "AND (:user_id IS NULL OR user_id = :user_id) ORDER BY id"
-            ),
-            {"user_id": user_id},
-        ).mappings()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in connection.execute(query).mappings()]
 
 
 def revoke_token(engine: Engine, token_id: int, user_id: int | None = None, *, via: str) -> bool:
     """Mark a live token revoked; False when there is no such live token (for user_id)."""
+    statement = (
+        update(AppToken)
+        .where(AppToken.id == token_id, AppToken.kind == "token", AppToken.revoked_at.is_(None))
+        .values(revoked_at=as_text(now()))
+    )
+    if user_id is not None:
+        statement = statement.where(AppToken.user_id == user_id)
     with write(engine) as connection:
-        result = connection.execute(
-            text(
-                "UPDATE app_token SET revoked_at = :now WHERE id = :id AND kind = 'token' "
-                "AND revoked_at IS NULL AND (:user_id IS NULL OR user_id = :user_id)"
-            ),
-            {"now": as_text(now()), "id": token_id, "user_id": user_id},
-        )
+        result = connection.execute(statement)
     if result.rowcount:
         log.info("token revoked token_id=%d via=%s", token_id, via)
     return bool(result.rowcount)
@@ -356,9 +387,11 @@ def revoke_token(engine: Engine, token_id: int, user_id: int | None = None, *, v
 def revoke_all_tokens(connection: Connection, user_id: int) -> int:
     """Revoke every live token of user_id inside the caller's transaction."""
     return connection.execute(
-        text(
-            "UPDATE app_token SET revoked_at = :now WHERE user_id = :user_id "
-            "AND kind = 'token' AND revoked_at IS NULL"
-        ),
-        {"now": as_text(now()), "user_id": user_id},
+        update(AppToken)
+        .where(
+            AppToken.user_id == user_id,
+            AppToken.kind == "token",
+            AppToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=as_text(now()))
     ).rowcount
