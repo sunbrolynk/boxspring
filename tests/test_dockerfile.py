@@ -11,14 +11,12 @@ from fastapi.routing import iter_route_contexts
 
 # Internal
 from tests.conftest import FakeClock
+from tests.dockerfile import instructions, text, volumes
 from tests.support import serve
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def healthcheck_code(dockerfile: str) -> str:
-    joined = dockerfile.replace("\\\n", " ")
-    lines = [line for line in joined.splitlines() if line.startswith("HEALTHCHECK ")]
+    lines = [line for line in instructions(dockerfile) if line.startswith("HEALTHCHECK ")]
     assert len(lines) == 1, lines
     command = json.loads(lines[0].split(" CMD ", 1)[1])
     assert command[:3] == ["python", "-I", "-c"]
@@ -34,7 +32,7 @@ def healthcheck_url(code: str) -> str:
 def test_the_healthcheck_asks_a_get_route_of_the_app_and_a_wrong_path_is_told_apart(
     tmp_path: Path, clock: FakeClock
 ) -> None:
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerfile = text()
     path = urlsplit(healthcheck_url(healthcheck_code(dockerfile))).path
     wrong = dockerfile.replace(f"{path}'", "/api/v1/health'")
     wrong_path = urlsplit(healthcheck_url(healthcheck_code(wrong))).path
@@ -53,24 +51,23 @@ def test_the_healthcheck_asks_a_get_route_of_the_app_and_a_wrong_path_is_told_ap
 
 
 def test_the_healthcheck_asks_loopback_past_any_proxy_setting() -> None:
-    code = healthcheck_code((ROOT / "Dockerfile").read_text(encoding="utf-8"))
+    code = healthcheck_code(text())
     assert urlsplit(healthcheck_url(code)).hostname == "127.0.0.1"
     assert "build_opener(urllib.request.ProxyHandler({})).open(" in code
     assert "urlopen(" not in code
 
 
-def instructions(dockerfile: str) -> list[str]:
-    joined = dockerfile.replace("\\\n", " ")
-    return [line for line in joined.splitlines() if line and not line.startswith("#")]
-
-
 def test_every_volume_is_made_before_it_and_owned_by_puid_and_pgid() -> None:
-    lines = instructions((ROOT / "Dockerfile").read_text(encoding="utf-8"))
+    lines = instructions(text())
     [volume_at] = [i for i, line in enumerate(lines) if line.startswith("VOLUME ")]
-    volumes = json.loads(lines[volume_at].removeprefix("VOLUME "))
     made = 'install -d -o "$PUID" -g "$PGID" '
     owned = [
         line.split(made, 1)[1].split("&&")[0].split() for line in lines[:volume_at] if made in line
     ]
-    assert volumes
-    assert any(set(volumes) <= set(paths) for paths in owned), owned
+    assert volumes()
+    assert any(set(volumes()) <= set(paths) for paths in owned), owned
+    # The default owner the changelog promises.
+    assert any(
+        line.startswith("ENV ") and {"PUID=1000", "PGID=1000"} <= set(line.split())
+        for line in lines
+    )
