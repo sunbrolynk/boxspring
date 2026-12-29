@@ -865,7 +865,7 @@ def test_a_code_that_confirmed_a_change_is_used_up_and_never_confirms_another(
         assert found is not None
         caller = found
     if first == "change_password":
-        # The changed password is what the second change has to confirm with.
+        # Put the old password back: reauth_change confirms with it.
         sql(engine, "UPDATE app_user SET password_hash = ?", cheap_owner_hash())
     before = account_state(engine)
     with pytest.raises(ChangeCodeError, match="already used"):

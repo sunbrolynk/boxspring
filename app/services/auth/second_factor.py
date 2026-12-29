@@ -220,8 +220,8 @@ def consume_now(engine: Engine, factor: Factor, proof: Proof) -> bool:
 
 
 def refused(engine: Engine, factor: Factor, refusal: Refused, ip: str) -> None:
-    """Log a refused code and, while two-factor is on, add it to the account's run of wrong
-    codes; the run reaching LOCK_AFTER locks authenticator codes.
+    """Log a refused code and, when it counts and two-factor is on, add it to the account's run
+    of wrong codes; the run reaching LOCK_AFTER locks authenticator codes.
     """
     failures = None
     if refusal.counts and factor.secret is not None:

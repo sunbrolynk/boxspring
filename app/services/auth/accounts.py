@@ -1,5 +1,5 @@
 """The account: create it, check a login with its two-factor code, change or reset its
-password, create admin API tokens, and turn two-factor on and off.
+password, create API tokens, and turn two-factor on and off.
 
 Hashing always happens before any transaction opens, so a slow scrypt never holds the write
 lock. A login costs exactly one scrypt whether or not the username exists.
@@ -223,8 +223,8 @@ def _not_used_up(
     *,
     at_login: bool,
 ) -> NoReturn:
-    """Refuse a code the write could not use up: an authenticator step already used, or a
-    recovery code that is not one of the account's unused ones.
+    """Refuse a code the write could not use up, reported and counted as a used step or an
+    unknown recovery code, even when the account changed or codes locked meanwhile.
     """
     if proof.step is not None:
         refusal = second_factor.Refused("replayed", second_factor.REPLAYED)

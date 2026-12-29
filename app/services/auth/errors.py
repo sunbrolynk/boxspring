@@ -92,11 +92,11 @@ class CodeRequiredError(AuthError):
 
 
 class CodeRefusedError(AuthError):
-    """The two-factor code given at sign-in is wrong, already used, or codes are locked."""
+    """The two-factor code given at sign-in was refused."""
 
 
 class ChangeCodeError(ForbiddenError):
-    """The two-factor code confirming a change is missing, wrong, already used, or locked."""
+    """The two-factor code confirming a change was refused."""
 
     def __init__(self, message: str, code: str | None = None) -> None:
         super().__init__(message)
@@ -104,4 +104,4 @@ class ChangeCodeError(ForbiddenError):
 
 
 class TwoFactorStateError(Exception):
-    """Two-factor is not in the state this change needs, such as turning it on twice."""
+    """Two-factor is not in the state this change needs, or the account changed under it."""

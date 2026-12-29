@@ -1,7 +1,7 @@
 """Time-based one-time codes (RFC 6238): HMAC-SHA1, 6 digits, a 30 second step.
 
-Pure functions: the time is always passed in as Unix seconds from the wall clock, never a
-monotonic clock, because the authenticator app counts from the Unix epoch too.
+No function here reads the clock: the time is passed in as Unix seconds from the wall clock,
+never a monotonic clock, because the authenticator app counts from the Unix epoch too.
 """
 
 # Standard library
@@ -15,9 +15,8 @@ from urllib.parse import quote, urlencode
 
 DIGITS = 6
 PERIOD = 30
-# One step either side forgives a phone clock up to 30 seconds off, as RFC 6238 section 5.2
-# recommends. ASVS 6.5.5 limits a code to a 30 second lifetime; this window allows longer, for
-# usability.
+# One step either side allows for network delay and clock drift, as RFC 6238 recommends.
+# ASVS 6.5.5 limits a code to a 30 second lifetime; this window allows longer, for usability.
 WINDOW = 1
 ISSUER = "Boxspring"
 SECRET_BYTES = 20
