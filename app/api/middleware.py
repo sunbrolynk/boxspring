@@ -31,9 +31,10 @@ from app.core.logging import (
 from app.core.validation import parse_decimal
 from app.services.auth.accounts import has_account
 from app.services.auth.credentials import SESSION_COOKIE, authenticate
-from app.services.auth.second_factor import REFUSED_SIGN_IN
 
 log = logging.getLogger("app.access")
+# Its own budget, so these server.log lines never spend the one security.log keeps.
+REFUSED_PUBLIC_WRITE = "refused public write"
 gate_log = logging.getLogger("app.auth")
 
 MAX_BODY_BYTES = 1024 * 1024
@@ -359,7 +360,7 @@ class WriteOperation:
             name,
             None if caller is None else actor(caller),
             slow_seconds=SLOW_HTTP_WRITE_SECONDS,
-            refusal_budget=REFUSED_SIGN_IN if caller is None else None,
+            refusal_budget=REFUSED_PUBLIC_WRITE if caller is None else None,
         ) as op:
             await self.app(scope, receive, send_status)
             op.set(status=status)

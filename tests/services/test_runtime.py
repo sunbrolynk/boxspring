@@ -15,7 +15,7 @@ from app.services.runs import store
 from app.services.runs.spec import TooManyIdsError
 from app.services.runtime import QueueFullError, RunStateError
 from tests.conftest import FakeClock
-from tests.support import Server, restored_logging, serve
+from tests.support import Server, log_in, restored_logging, serve
 
 
 def test_closing_the_runtime_stops_the_worker_and_closes_every_client(
@@ -110,6 +110,24 @@ def test_a_prune_logs_one_start_and_one_end_with_what_it_dropped(
     assert start == "prune start"
     assert end.startswith("prune end outcome=success duration_ms=")
     assert end.endswith(" sessions=0 runs=0")
+
+
+def test_a_prune_counts_the_ended_session_and_old_run_it_dropped(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert log_in(server.http).status_code == 204
+    server.sql(
+        "UPDATE app_token SET expires_at = '2000-01-01T00:00:00+00:00' WHERE kind = 'session'"
+    )
+    server.runtime.settings.update({"HISTORY_KEEP_DAYS": 0, "HISTORY_KEEP_RUNS": 1})
+    for day in ("01", "02"):
+        server.add_run("succeeded", finished_at=f"2026-01-{day}T00:00:00+00:00")
+    caplog.clear()
+    server.runtime.prune()
+    [_start, end] = prune_lines(caplog)
+    assert end.endswith(" sessions=1 runs=1")
+    assert server.sql("SELECT COUNT(*) FROM app_token WHERE kind = 'session'") == [(0,)]
+    assert server.sql("SELECT COUNT(*) FROM app_run") == [(1,)]
 
 
 def test_a_prune_whose_database_fails_still_ends_once_and_failed(

@@ -146,3 +146,28 @@ def test_a_handler_built_before_the_zone_was_known_rolls_at_the_zones_midnight(
     held = [line.split(": ", 1)[1] for line in lines(tmp_path / "security.log.2026-01-15")]
     assert held == ["six in the evening", "half past seven"]
     assert [line.split(": ", 1)[1] for line in lines(path)] == ["just past midnight"]
+
+
+def test_each_midnight_starts_a_new_day_file_holding_only_that_day(
+    tmp_path: Path, clock: SimpleNamespace
+) -> None:
+    path = tmp_path / "security.log"
+    handler = prepared(handlers.DailyFileHandler(path))
+    try:
+        for moment, message in (
+            ("2026-01-15T23:00:00", "the 15th"),
+            ("2026-01-16T00:00:01", "early on the 16th"),
+            ("2026-01-16T23:59:59", "late on the 16th"),
+            ("2026-01-17T00:00:01", "the 17th"),
+        ):
+            clock.now = at(moment)
+            write(handler, clock.now, message)
+    finally:
+        handler.close()
+
+    def held(name: str) -> list[str]:
+        return [line.split(": ", 1)[1] for line in lines(tmp_path / name)]
+
+    assert held("security.log.2026-01-15") == ["the 15th"]
+    assert held("security.log.2026-01-16") == ["early on the 16th", "late on the 16th"]
+    assert held("security.log") == ["the 17th"]

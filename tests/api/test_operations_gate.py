@@ -1,5 +1,5 @@
-"""The operation lines every API write gets from the gate: one start and one end, named for
-the route, carrying who asked and how it ended."""
+"""The operation lines API writes get from the gate: named for the route, carrying who asked
+and how it ended."""
 
 # Standard library
 import asyncio
@@ -410,10 +410,6 @@ def test_only_a_write_over_two_seconds_ends_with_a_slow_warning(
     assert end.message.endswith(" slow=true") is slow
 
 
-def sign_in_lines(seen: Lines) -> list[str]:
-    return [line.message for line in seen.operations() if line.message.startswith("log_in ")]
-
-
 def test_a_successful_sign_in_writes_one_end_line_and_no_start(
     browser: Server, seen: Lines
 ) -> None:
@@ -424,28 +420,55 @@ def test_a_successful_sign_in_writes_one_end_line_and_no_start(
 
 
 def test_a_flood_of_wrong_sign_ins_spends_one_budget_and_is_counted_next_window(
-    browser: Server, seen: Lines, monkeypatch: pytest.MonkeyPatch
+    browser: Server, seen: Lines, clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clock = Clock()
-    monkeypatch.setattr(budget, "_budget", budget.WarningBudget(clock))
-    for _ in range(12):
-        log_in(browser.http, "a wrong password")
-    lines = sign_in_lines(seen)
-    assert 0 < len(lines) <= 10
-    assert all(line.startswith("log_in end outcome=refused ") for line in lines)
-    # The sign-in's own refusal lines share the budget; the throttle logs once per wait.
-    spent = [
-        line
-        for line in seen.seen
-        if line.message.startswith(("login failed ", "log_in end outcome=refused "))
-    ]
-    assert len(spent) == 10
-    clock.now += 600
+    """security.log keeps its own ten sign-in refusals a window and server.log's operation
+    lines their own ten; each summary counts only its own kind and goes where its kind goes."""
+    window = Clock()
+    monkeypatch.setattr(budget, "_budget", budget.WarningBudget(window))
+    configure_logging(False, tmp_path / "log")
+    logging.getLogger().addHandler(seen)
+
+    def attempt(wait: bool) -> int:
+        if wait:
+            clock.now += 3600  # past every throttle delay, so the password is checked
+        return log_in(browser.http, "a wrong password").status_code
+
+    statuses = [attempt(wait=True) for _ in range(12)]
+    statuses.append(attempt(wait=False))
+    while statuses[-1] != 429:
+        statuses.append(attempt(wait=False))
+    auth_events, op_events = statuses.count(401), len(statuses)
+    assert auth_events >= 12 and set(statuses) == {401, 429}
+
+    def auth_lines() -> list[str]:
+        return [line.message for line in seen.seen if line.message.startswith("login failed ")]
+
+    def op_lines() -> list[str]:
+        return [line.message for line in seen.operations() if line.message.startswith("log_in ")]
+
+    assert len(auth_lines()) == 10
+    assert len(op_lines()) == 10
+    assert all(line.startswith("log_in end outcome=refused ") for line in op_lines())
+
+    window.now += 600
     seen.seen.clear()
-    log_in(browser.http, "a wrong password")
-    budgeted = [line.message for line in seen.seen if line.level == logging.WARNING]
-    assert re.fullmatch(r"suppressed \d+ refused sign-in warnings", budgeted[0])
-    assert budgeted[1].startswith(("login failed ", "log_in end outcome=refused "))
+    assert attempt(wait=False) == 429
+    assert [line.message for line in seen.seen if line.message.startswith("suppressed ")] == [
+        f"suppressed {op_events - 10} refused public write warnings"
+    ]
+    [summary] = [line for line in seen.seen if line.message.startswith("suppressed ")]
+    assert summary.name == "app.operation"
+    assert attempt(wait=True) == 401
+    summaries = [line for line in seen.seen if line.message.startswith("suppressed ")]
+    assert [(line.name, line.message) for line in summaries[1:]] == [
+        ("app.auth", f"suppressed {auth_events - 10} refused sign-in warnings")
+    ]
+    security = (tmp_path / "log" / "security.log").read_text(encoding="utf-8")
+    server_log = (tmp_path / "log" / "server.log").read_text(encoding="utf-8")
+    assert f"suppressed {auth_events - 10} refused sign-in warnings" in security
+    assert "refused public write" not in security
+    assert f"suppressed {op_events - 10} refused public write warnings" in server_log
 
 
 def test_a_refused_host_met_with_the_budget_spent_is_logged_once_the_window_passes(

@@ -62,8 +62,8 @@ class DailyFileHandler(BaseRotatingHandler):
         self.day, self.next_day = _day_of(self.started)
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
-        # The zone is set once the settings are read, after this handler exists, and can
-        # change while it runs; the day and its midnight follow it.
+        # A stored zone is applied after this handler exists, and can change while it runs;
+        # the day and its midnight follow it.
         if self.zone is not log_zone():
             self._count_days()
         return record.created >= self.next_day

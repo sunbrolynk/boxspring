@@ -1,4 +1,4 @@
-"""operation(): one start line and exactly one end line for a unit of work, on every path."""
+"""operation(): a unit of work's start and end lines, and how it ended."""
 
 # Standard library
 import logging
