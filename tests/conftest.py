@@ -16,6 +16,8 @@ import pytest
 
 # Internal
 from app.core.config import SecretStr
+from app.core.logging import budget, handlers
+from app.core.logging import format as log_format
 from app.services.auth import passwords, second_factor, totp
 from app.services.nhentai.client import ImageClient, NhentaiClient
 
@@ -29,6 +31,22 @@ MAGIC = {
     "gif": b"GIF89a\x01\x00\x01\x00",
     "webp": b"RIFF\x24\x00\x00\x00WEBPVP8 ",
 }
+
+
+@pytest.fixture(autouse=True)
+def fresh_warning_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts with every warning kind's budget unspent."""
+    monkeypatch.setattr(budget, "_budget", budget.WarningBudget())
+
+
+@pytest.fixture(autouse=True)
+def fresh_log_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The zone, hidden values and rotation a settings load pushes into the logging core are
+    put back after each test, so one test's TIMEZONE never shows in another's lines."""
+    monkeypatch.setattr(log_format, "_zone", None)
+    monkeypatch.setattr(log_format, "_known_values", None)
+    monkeypatch.setattr(handlers, "_rotation", handlers._rotation)
+    monkeypatch.setattr(handlers, "_server_handler", None)
 
 
 @pytest.fixture(autouse=True)

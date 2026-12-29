@@ -8,6 +8,7 @@ from fastapi import Depends, Request, Response
 from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
 # Internal
+from app.core.logging import current_actor
 from app.services.auth import credentials
 from app.services.auth.accounts import Client
 from app.services.auth.credentials import SESSION_COOKIE, Caller
@@ -41,6 +42,13 @@ def _caller(
     return found
 
 
+def actor(caller: Caller) -> str:
+    """How log lines name a caller: the account behind a session, or the token itself."""
+    if caller.kind == "session":
+        return f"user:{caller.user_id}"
+    return f"token:{caller.credential_id}"
+
+
 class Require:
     """A route's one access rule: the least scope it needs, and whether only a browser
     session will do (API tokens never manage credentials).
@@ -50,7 +58,9 @@ class Require:
         self.scope = scope
         self.session_only = session_only
 
-    def __call__(self, caller: Annotated[Caller, Depends(_caller)]) -> Caller:
+    async def __call__(self, caller: Annotated[Caller, Depends(_caller)]) -> Caller:
+        # Async so the actor is set in the request's own context, not a worker thread's copy.
+        current_actor.set(actor(caller))
         if self.session_only and caller.kind != "session":
             raise ForbiddenError("only a signed-in browser session can do this")
         if caller.scope < self.scope:

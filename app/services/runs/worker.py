@@ -13,6 +13,7 @@ How a stopped run is recorded:
 # Standard library
 import logging
 import threading
+import time
 from collections.abc import Callable
 from contextlib import nullcontext
 
@@ -22,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import ConfigError
-from app.core.logging import current_run, log_failure, run_logging
+from app.core.logging import Op, current_actor, current_op, current_run, log_failure, run_logging
 from app.services.library.pages import Pause
 from app.services.nhentai.client import ImageClient, NhentaiClient
 from app.services.runs import store
@@ -104,6 +105,7 @@ class Worker:
 
     def _loop(self) -> None:
         log.info("run worker start")
+        started = time.monotonic()
         while not self._shutdown.is_set():
             try:
                 ran = self.run_next()
@@ -114,7 +116,7 @@ class Worker:
             if not ran:
                 self._wake.wait(IDLE_POLL_SECONDS)
                 self._wake.clear()
-        log.info("run worker stop")
+        log.info("run worker stop duration_ms=%d", (time.monotonic() - started) * 1000)
 
     def run_next(self) -> bool:
         """Run the oldest queued run to its end; False when none is queued or shutting down."""
@@ -131,6 +133,8 @@ class Worker:
             if not self._shutdown.is_set():
                 self._halt.clear()
         announced = False
+        # The run's lines carry the worker as actor and an op id of its own, with no request.
+        op_token, actor_token = current_op.set(Op(f"{kind} run")), current_actor.set("worker")
         try:
             with run_logging(run_id, self._settings.current.log_path):
                 log_run_start(kind)
@@ -152,6 +156,8 @@ class Worker:
             finally:
                 current_run.reset(token)
         finally:
+            current_actor.reset(actor_token)
+            current_op.reset(op_token)
             with self._lock:
                 self._current = None
         self._after_run()

@@ -152,7 +152,10 @@ def test_each_command_logs_start_and_done_or_refused_in_the_audit_log(
     assert cli.main(["token", "revoke", "7"]) == 1
     text = server_log(tmp_path)
     lines = [line for line in text.splitlines() if "app.auth" in line and "cli command" in line]
-    events = [line.split("cli command ", 1)[1].split(" error_type")[0] for line in lines]
+    events = [
+        line.split("cli command ", 1)[1].split(" error_type")[0].split(" duration_ms")[0]
+        for line in lines
+    ]
     assert events == [
         "start command=user create",
         "done command=user create",

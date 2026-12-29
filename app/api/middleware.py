@@ -1,6 +1,6 @@
-"""Every HTTP exchange: a cross-site check, a body size cap, security headers, the optional
-access line, the Host check, and the gate that refuses anything not public without a valid
-credential.
+"""Every HTTP exchange: a request id, a cross-site check, a body size cap, security headers,
+the optional access line, the Host check, the gate that refuses anything not public without a
+valid credential, and one operation around every write a route answers.
 """
 
 # Standard library
@@ -10,15 +10,24 @@ import time
 
 # Third party
 from fastapi import HTTPException
+from fastapi.routing import iter_route_contexts
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
+from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 # Internal
-from app.api.deps import UNAUTHENTICATED
-from app.core.logging import log_failure
+from app.api.deps import UNAUTHENTICATED, actor
+from app.core.logging import (
+    SLOW_HTTP_WRITE_SECONDS,
+    budgeted,
+    current_request,
+    log_failure,
+    new_id,
+    operation,
+)
 from app.core.validation import parse_decimal
 from app.services.auth.accounts import has_account
 from app.services.auth.credentials import SESSION_COOKIE, authenticate
@@ -33,7 +42,7 @@ HEALTH_PATH = "/api/health"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 FORWARDED_HEADERS = frozenset({b"x-forwarded-for", b"x-forwarded-proto"})
 HOST_PASSED = "app.host_passed"
-MAX_REFUSED_NAMES = 10
+MAX_REFUSED_NAMES = 32
 SHOWN_HOST_CHARS = 100
 SAME_SITE = (b"same-origin", b"none")
 SECURITY_HEADERS = [
@@ -74,6 +83,14 @@ class Guard:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        # Reset here, or a streaming response could carry this id into the next request.
+        request = current_request.set(new_id())
+        try:
+            await self._guard(scope, receive, send)
+        finally:
+            current_request.reset(request)
+
+    async def _guard(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self.proxy_warned:
             self._warn_about_proxy(scope)
         started = time.perf_counter()
@@ -120,7 +137,7 @@ class Guard:
         if not any(name in FORWARDED_HEADERS for name, _value in scope["headers"]):
             return
         if not self.networks:
-            log.warning(
+            gate_log.warning(
                 "a request likely came through a proxy but TRUSTED_PROXIES is not set: every "
                 "client shares the proxy's address for login throttling, cookies are not marked "
                 "Secure and writes from an HTTPS page may be refused as cross-site; set "
@@ -130,7 +147,7 @@ class Guard:
             peer = _ignored_peer(scope, self.networks)
             if peer is None:
                 return
-            log.warning(
+            gate_log.warning(
                 "a request from %s carried forwarding headers that were ignored because that "
                 "address is not in TRUSTED_PROXIES; add it to TRUSTED_PROXIES if it is your proxy",
                 peer,
@@ -141,8 +158,8 @@ class Guard:
 class HostCheck(TrustedHostMiddleware):
     """Starlette's Host check, with a warning naming each refused Host.
 
-    Each name is logged once, up to MAX_REFUSED_NAMES, so a flood of made-up names cannot
-    fill the log.
+    Each of the first MAX_REFUSED_NAMES names is logged once; every refusal shares one warning
+    budget, so a flood of made-up names cannot fill the log.
     """
 
     def __init__(self, app: ASGIApp, allowed_hosts: list[str]) -> None:
@@ -163,13 +180,13 @@ class HostCheck(TrustedHostMiddleware):
     def _log_refused(self, scope: Scope) -> None:
         raw = next((value for name, value in scope["headers"] if name == b"host"), None)
         shown = "(none)" if raw is None else _printable(raw.decode("latin-1"))
-        if shown in self.refused or len(self.refused) > MAX_REFUSED_NAMES:
+        if shown in self.refused:
             return
-        self.refused.add(shown)
-        if len(self.refused) > MAX_REFUSED_NAMES:
-            log.warning("further refused host names are not logged")
-            return
-        log.warning(
+        if len(self.refused) < MAX_REFUSED_NAMES:
+            self.refused.add(shown)
+        budgeted(
+            gate_log,
+            "refused host",
             "refused host=%s: add the name to ALLOWED_HOSTS if this server is reached by it",
             shown,
         )
@@ -294,9 +311,68 @@ class AuthGate:
             await _refuse(send, 503, b"application/json", DATABASE_BUSY)
             return
         if caller is not None:
+            scope.setdefault("state", {})["caller"] = caller
             await self.app(scope, receive, send)
-        elif page is None:
+            return
+        if scope["method"] in UNSAFE_METHODS:
+            budgeted(
+                gate_log,
+                "refused write",
+                "refused write without a valid credential method=%s path=%s",
+                scope["method"],
+                scope["path"],
+            )
+        if page is None:
             body = b'{"detail":"' + UNAUTHENTICATED.encode() + b'"}'
             await _refuse(send, 401, b"application/json", body, [(b"www-authenticate", b"Bearer")])
         else:
             await _refuse(send, 302, b"text/plain", b"", [(b"location", page)])
+
+
+class WriteOperation:
+    """One operation, named by its route, around every write a route answers.
+
+    Its outcome follows the status: 4xx refused, 5xx failed, an exception failed. Reads and
+    requests no route answers pass through without a line.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        name = _write_route(scope)
+        if name is None:
+            await self.app(scope, receive, send)
+            return
+        status = 0
+
+        async def send_status(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        caller = scope.get("state", {}).get("caller")
+        with operation(
+            name,
+            None if caller is None else actor(caller),
+            slow_seconds=SLOW_HTTP_WRITE_SECONDS,
+        ) as op:
+            await self.app(scope, receive, send_status)
+            op.set(status=status)
+            if status >= 500:
+                op.failed(f"status {status}")
+            elif status >= 400:
+                op.refused(f"status {status}")
+
+
+def _write_route(scope: Scope) -> str | None:
+    """The name of the route that will answer this write, matched as the router matches it."""
+    if scope["type"] != "http" or scope["method"] not in UNSAFE_METHODS:
+        return None
+    for route in iter_route_contexts(scope["app"].routes):
+        match, _child = route.matches(scope)
+        if match is Match.FULL:
+            name: str | None = route.name
+            return name
+    return None

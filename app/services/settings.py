@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import threading
+import time
+import zoneinfo
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -30,7 +32,13 @@ from app.core.config import (
     Settings,
     parse_setting,
 )
-from app.core.logging import log_failure
+from app.core.logging import (
+    log_failure,
+    set_redacted_values,
+    set_rotation,
+    set_zone,
+    utc_offset,
+)
 from app.db.adopt import protect_database
 from app.db.app_models import AppSetting, utc_now
 from app.db.session import write
@@ -40,6 +48,10 @@ log = logging.getLogger(__name__)
 STORED_KEYS = tuple(key for key in SETTING_KEYS if key not in BOOTSTRAP_KEYS)
 API_KEY = "NHENTAI_API_KEY"
 PATH_KEYS = ("DONTDOWNLOADME_FILEPATH", "DOWNLOADME_FILEPATH", "LIBRARY_PATH")
+ZONE_KEY = "TIMEZONE"
+# TZ is not a setting name, so it would never lock TIMEZONE by itself.
+ENV_ALIASES = {ZONE_KEY: ("TIMEZONE", "TZ")}
+MB = 1024 * 1024
 Source = Literal["env", "stored"]
 
 
@@ -69,6 +81,52 @@ def _parsed(key: str, text: str) -> object:
     return parse_setting(key, value)
 
 
+def _stored_zone(text: str) -> str:
+    """The stored TIMEZONE, or "" (the system zone) with a warning when this machine's zone
+    database does not know the name, as after moving a database from Docker to Windows.
+
+    Raises ConfigError, like any stored setting, when the value is not a string at all.
+    """
+    try:
+        zone = str(_parsed(ZONE_KEY, text))
+    except ConfigError:
+        if not text.startswith('"'):
+            raise
+        log.warning(
+            "stored TIMEZONE is not a zone this machine knows; using the system zone instead "
+            "stored=%.80s",
+            text,
+        )
+        return ""
+    return zone
+
+
+def _system_zone_name() -> str:
+    """The process's own zone: TZ when it names one, else where /etc/localtime links, else
+    its abbreviation."""
+    named = os.environ.get("TZ", "").removeprefix(":")
+    if named:
+        return named
+    try:
+        target = os.readlink("/etc/localtime")
+    except OSError:
+        target = ""
+    _, found, name = target.partition("zoneinfo/")
+    return name if found and name else time.strftime("%Z")
+
+
+def _offset() -> str:
+    return utc_offset(time.time())
+
+
+def _apply(settings: Settings) -> None:
+    """Push the settings the log lines depend on into the logging core."""
+    set_zone(zoneinfo.ZoneInfo(settings.timezone) if settings.timezone else None)
+    set_rotation(settings.server_log_mb * MB, settings.server_log_files)
+    key = settings.nhentai_api_key
+    set_redacted_values([] if key is None else [key.get_secret_value()])
+
+
 class SettingsService:
     """The current Settings, replaced whole on every load so a run's snapshot never changes."""
 
@@ -90,13 +148,17 @@ class SettingsService:
         """Where each stored key's value came from; env keys are read-only for the API."""
         return dict(self._sources)
 
+    def _env_name(self, key: str) -> str | None:
+        """The environment variable that sets key, None when none does."""
+        return next((name for name in ENV_ALIASES.get(key, (key,)) if name in self._env), None)
+
     def load(self, loaded: Settings) -> Settings:
         """Seed the missing keys from loaded, then build Settings from the stored values.
 
         loaded is load_settings()'s answer: environment, then config file, then defaults.
         Raises ConfigError naming the key when a stored value is unusable.
         """
-        env_keys = [key for key in STORED_KEYS if key in self._env]
+        env_keys = [key for key in STORED_KEYS if self._env_name(key) is not None]
         log.info("settings load start")
         try:
             stored = self._seed_and_read(loaded, env_keys)
@@ -104,19 +166,30 @@ class SettingsService:
             for key in STORED_KEYS:
                 if key in env_keys:
                     values[key.lower()] = getattr(loaded, key.lower())
+                elif key == ZONE_KEY:
+                    values[key.lower()] = _stored_zone(stored[key])
                 else:
                     values[key.lower()] = _parsed(key, stored[key])
         except (ConfigError, SQLAlchemyError) as error:
             log_failure(log, "settings load failed", error)
             raise
+        tz, timezone = self._env.get("TZ"), self._env.get(ZONE_KEY)
+        if tz is not None and timezone is not None and tz.removeprefix(":") != timezone:
+            # Logged here, not where TZ is read, so it reaches server.log on every start.
+            log.warning(
+                "TIMEZONE and TZ are both set and differ; TIMEZONE wins timezone=%s tz=%s",
+                timezone,
+                tz,
+            )
         for key in env_keys:
             log.warning(
                 "setting %s is set in the environment and overrides the stored value; "
                 "change or unset it there",
-                key,
+                self._env_name(key),
             )
         self._sources = {key: "env" if key in env_keys else "stored" for key in STORED_KEYS}
         self._settings = replace(loaded, **values)
+        _apply(self._settings)
         log.info(
             "settings load done stored=%d env=%d", len(STORED_KEYS) - len(env_keys), len(env_keys)
         )
@@ -140,6 +213,16 @@ class SettingsService:
                 key: value
                 for key, value in connection.execute(select(AppSetting.key, AppSetting.value))
             }
+
+    def timezone(self) -> dict[str, str]:
+        """The zone log lines are written in: its name, where it came from and its offset now.
+
+        source is "system" whenever the system's own zone is in use, whatever TIMEZONE says.
+        """
+        name = self.current.timezone
+        if not name:
+            return {"name": _system_zone_name(), "source": "system", "utc_offset": _offset()}
+        return {"name": name, "source": self._sources[ZONE_KEY], "utc_offset": _offset()}
 
     def public(self) -> dict[str, Any]:
         """Every stored setting as JSON-ready values; the API key only as whether one is set."""
@@ -199,6 +282,7 @@ class SettingsService:
                 self._settings = replace(
                     self.current, **{key.lower(): value for key, value in parsed.items()}
                 )
+                _apply(self._settings)
         except (ConfigError, SettingLockedError, SQLAlchemyError) as error:
             log_failure(log, "settings update failed", error, keys=names)
             raise
@@ -208,8 +292,11 @@ class SettingsService:
     def _check(self, key: str, value: object, *, allow_api_key: bool) -> Any:
         if key not in STORED_KEYS or (key == API_KEY) != allow_api_key:
             raise ConfigError(f"{key} cannot be changed here")
-        if key in self._env:
-            raise SettingLockedError(f"{key} is set in the environment; change or unset it there")
+        name = self._env_name(key)
+        if name is not None:
+            raise SettingLockedError(
+                f"{key} is set in the environment by {name}; change or unset it there"
+            )
         if key in PATH_KEYS:
             return self._checked_path(key, value)
         return parse_setting(key, value)

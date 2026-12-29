@@ -1,0 +1,105 @@
+# Standard library
+import importlib
+import logging
+import os
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+# Third party
+import pytest
+
+# Internal
+from app.core.logging import configure_logging, prepared, set_rotation, set_zone
+from tests.core.logging.conftest import lines
+
+handlers = importlib.import_module("app.core.logging.handlers")
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def at(text: str) -> float:
+    """A New York wall-clock time as Unix seconds."""
+    return datetime.fromisoformat(text).replace(tzinfo=NEW_YORK).timestamp()
+
+
+def test_every_sign_in_event_reaches_security_log_and_server_log_and_nothing_else_does(
+    tmp_path: Path,
+) -> None:
+    configure_logging(False, tmp_path / "log")
+    logging.getLogger("app.auth").warning("login failed reason=wrong_password")
+    logging.getLogger("app.auth.gate").info("token created token_id=3")
+    logging.getLogger("app.runs").info("download run start")
+    logging.getLogger("app.authors").info("not an auth logger")
+    security = [line.split(": ", 1)[1] for line in lines(tmp_path / "log" / "security.log")]
+    server = [line.split(": ", 1)[1] for line in lines(tmp_path / "log" / "server.log")]
+    assert security == ["login failed reason=wrong_password", "token created token_id=3"]
+    assert server == [
+        "login failed reason=wrong_password",
+        "token created token_id=3",
+        "download run start",
+        "not an auth logger",
+    ]
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The wall clock security.log's handler reads, New York time, moved by the test."""
+    fake = SimpleNamespace(now=at("2026-01-15T20:00:00"))
+    monkeypatch.setattr(handlers, "time", SimpleNamespace(time=lambda: fake.now))
+    set_zone(NEW_YORK)
+    return fake
+
+
+def write(handler: logging.Handler, created: float, message: str) -> None:
+    record = logging.makeLogRecord({"name": "app.auth", "msg": message, "levelname": "INFO"})
+    record.created = created
+    handler.handle(record)
+
+
+def test_security_log_rolls_at_midnight_in_the_log_zone_into_the_day_it_holds(
+    tmp_path: Path, clock: SimpleNamespace
+) -> None:
+    path = tmp_path / "security.log"
+    handler = prepared(handlers.DailyFileHandler(path))
+    try:
+        # 04:59 UTC: past midnight in London, still the 15th in New York.
+        write(handler, at("2026-01-15T23:59:59"), "late on the 15th")
+        assert not (tmp_path / "security.log.2026-01-15").exists()
+        clock.now = at("2026-01-16T00:00:01")
+        write(handler, clock.now, "early on the 16th")
+    finally:
+        handler.close()
+    held = [line.split(": ", 1)[1] for line in lines(tmp_path / "security.log.2026-01-15")]
+    assert held == ["late on the 15th"]
+    assert [line.split(": ", 1)[1] for line in lines(path)] == ["early on the 16th"]
+    assert lines(path)[0].startswith("[2026-01-16T00:00:01-05:00] ")
+
+
+def test_a_file_left_by_an_earlier_start_rolls_under_the_day_it_was_last_written(
+    tmp_path: Path, clock: SimpleNamespace
+) -> None:
+    path = tmp_path / "security.log"
+    path.write_text("[2026-01-10T12:00:00-05:00] INFO    app.auth: old line\n", encoding="utf-8")
+    written = at("2026-01-10T12:00:00")
+    os.utime(path, (written, written))
+    handler = prepared(handlers.DailyFileHandler(path))
+    try:
+        write(handler, clock.now, "today")
+    finally:
+        handler.close()
+    assert [line.split(": ", 1)[1] for line in lines(tmp_path / "security.log.2026-01-10")] == [
+        "old line"
+    ]
+    assert [line.split(": ", 1)[1] for line in lines(path)] == ["today"]
+
+
+def test_new_rotation_limits_reach_the_running_server_log(tmp_path: Path) -> None:
+    configure_logging(False, tmp_path / "log")
+    set_rotation(1234, 2)
+    [server] = [h for h in logging.getLogger().handlers if type(h) is RotatingFileHandler]
+    assert (server.maxBytes, server.backupCount) == (1234, 2)
+    configure_logging(False, tmp_path / "again")
+    [again] = [h for h in logging.getLogger().handlers if type(h) is RotatingFileHandler]
+    assert (again.maxBytes, again.backupCount) == (1234, 2)

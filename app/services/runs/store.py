@@ -19,7 +19,7 @@ from sqlalchemy import Connection, Engine, Row, delete, func, insert, select, up
 # Internal
 from app.core.config import ConfigError, Settings, parse_setting
 from app.core.files import remove_regular
-from app.core.logging import log_failure
+from app.core.logging import log_failure, operation
 from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
 from app.db.session import write
 from app.services.library.paths import split_folder
@@ -284,6 +284,13 @@ def recover_runs(engine: Engine) -> list[int]:
     under a name of its own; its pages stay for the next run to reuse. The run's counts are
     rebuilt from its galleries.
     """
+    with operation("recovery", "recovery", logger=log) as op:
+        ids = _recover(engine)
+        op.set(found=len(ids))
+    return ids
+
+
+def _recover(engine: Engine) -> list[int]:
     with engine.connect() as connection:
         runs = connection.execute(
             select(AppRun.id, AppRun.options_json).where(AppRun.status == "running")

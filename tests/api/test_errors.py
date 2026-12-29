@@ -143,9 +143,9 @@ def test_the_api_key_shows_up_nowhere_but_its_own_setting_row(
     assert all(SENTINEL not in text for text in answers)
     assert SENTINEL not in caplog.text
     logs = sorted((server.root / "log").rglob("*.log"))
-    assert [p.name for p in logs] == ["1.log", "server.log"]
+    assert [p.name for p in logs] == ["1.log", "security.log", "server.log"]
     assert all(SENTINEL not in p.read_text(encoding="utf-8") for p in logs)
-    assert "settings changed keys=NHENTAI_API_KEY" in logs[1].read_text(encoding="utf-8")
+    assert "settings changed keys=NHENTAI_API_KEY" in logs[2].read_text(encoding="utf-8")
     assert all(SENTINEL not in text for text in every_column_text(server.settings.database_path))
     key_row = server.sql("SELECT value FROM app_setting WHERE key = 'NHENTAI_API_KEY'")
     assert key_row == [(f'"{SENTINEL}"',)]
@@ -288,10 +288,10 @@ def test_no_password_code_token_or_cookie_reaches_a_log_an_answer_or_the_databas
     assert all(secret not in text for secret in secrets for text in answers)
     assert all(secret not in caplog.text for secret in secrets)
     logs = sorted((server.root / "log").rglob("*.log"))
-    assert [p.name for p in logs] == ["server.log"]
-    log_text = logs[0].read_text(encoding="utf-8")
+    assert [p.name for p in logs] == ["security.log", "server.log"]
+    security_text, log_text = (p.read_text(encoding="utf-8") for p in logs)
     assert "setup code claimed user_id=1" in log_text and "password changed user_id=1" in log_text
-    assert all(secret not in log_text for secret in secrets)
+    assert all(secret not in text for secret in secrets for text in (log_text, security_text))
     database = server.settings.database_path
     raw = b"".join(p.read_bytes() for p in database.parent.glob(database.name + "*"))
     assert all(secret.encode() not in raw for secret in secrets)

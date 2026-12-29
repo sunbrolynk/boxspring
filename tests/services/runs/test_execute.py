@@ -1,5 +1,6 @@
 # Standard library
 import logging
+import re
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
@@ -116,7 +117,9 @@ def scripted(**answers: Outcome | BaseException) -> Callable[[int], Outcome]:
 def end_lines(caplog: pytest.LogCaptureFixture, kind: str) -> tuple[list[str], list[str]]:
     messages = [r.getMessage() for r in caplog.records if r.name == "app.services.runs.execute"]
     starts = [m for m in messages if m == f"{kind} run start"]
-    dones = [m for m in messages if m.startswith(f"{kind} run done")]
+    dones = [
+        re.sub(r" duration_ms=\d+ ", " ", m) for m in messages if m.startswith(f"{kind} run done")
+    ]
     return starts, dones
 
 
@@ -132,7 +135,7 @@ def test_every_gallery_outcome_is_recorded_on_its_item_and_counted_on_the_run(
         ["download run start"],
         [
             "download run done ids=4 truncated=False "
-            "{'saved': 1, 'skipped': 1, 'not found': 1, 'failed': 1} outcome=failed"
+            "saved=1 skipped=1 not_found=1 failed=1 outcome=failed"
         ],
     )
 

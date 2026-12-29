@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 # Internal
-from app.core.logging import current_run
+from app.core.logging import current_actor, current_op, current_request, current_run
 from app.services.runs import store, worker
 from app.services.runs.logs import read_run_log
 from app.services.runs.worker import Worker
@@ -469,3 +469,46 @@ def test_a_run_log_that_fails_to_close_adds_no_second_start_or_done(
     assert starts == ["metadata run start"] and len(dones) == 1
     assert f"run log not closed run_id={run_id}" in caplog.text
     assert status(server, run_id) == "succeeded"
+
+
+class RunContext(logging.Handler):
+    """Records the actor, op id and request of each line from a run's start to its done line;
+    the history prune that follows is the server's own operation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[tuple[str | None, str | None, str | None]] = []
+        self.inside = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        self.inside = self.inside or message.endswith(" run start")
+        if self.inside:
+            op = current_op.get()
+            self.seen.append(
+                (current_actor.get(), None if op is None else op.id, current_request.get())
+            )
+        self.inside = self.inside and " run done " not in message
+
+
+def test_every_line_of_a_run_carries_the_worker_and_one_op_id_of_its_own(
+    server: Server,
+) -> None:
+    first, second = queue(server, [300000]), queue(server, [300001])
+    context = RunContext()
+    logging.getLogger().addHandler(context)
+    try:
+        assert server.runtime.worker.run_next() is True
+        one = list(context.seen)
+        assert server.runtime.worker.run_next() is True
+        two = context.seen[len(one) :]
+    finally:
+        logging.getLogger().removeHandler(context)
+    assert status(server, first) == status(server, second) == "succeeded"
+    for lines in (one, two):
+        assert len(lines) >= 2
+        assert {actor for actor, _op, _req in lines} == {"worker"}
+        assert len({op for _actor, op, _req in lines}) == 1
+        assert {req for _actor, _op, req in lines} == {None}
+    assert one[0][1] != two[0][1] and one[0][1] is not None
+    assert current_actor.get() is None and current_op.get() is None

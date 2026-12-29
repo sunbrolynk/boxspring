@@ -1,8 +1,10 @@
 # Standard library
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 # Third party
 import pytest
@@ -10,9 +12,11 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 
+from app.core.logging import set_zone
+
 # Internal
 from app.db.adopt import BASELINE_REVISION, _alembic_config, prepare_database
-from app.db.app_models import AppBase
+from app.db.app_models import AppBase, as_text, utc_now
 from app.db.models import Base
 from app.db.rust_schema import TABLE_NAMES
 from app.db.session import make_engine
@@ -272,3 +276,11 @@ def test_two_tokens_with_the_same_secret_hash_cannot_both_exist(tmp_path: Path) 
     with closing(sqlite3.connect(path)) as conn:
         with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"), conn:
             conn.execute(insert, ("a" * 64,))
+
+
+def test_stored_times_stay_utc_whatever_zone_the_log_lines_use() -> None:
+    set_zone(ZoneInfo("America/New_York"))
+    assert utc_now().endswith("+00:00")
+    moment = datetime(2026, 1, 15, 7, tzinfo=ZoneInfo("America/New_York"))
+    assert as_text(moment) == "2026-01-15T12:00:00+00:00"
+    assert datetime.fromisoformat(utc_now()).tzinfo == UTC

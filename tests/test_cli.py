@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 # Internal
 from app.cli import main as cli
 from app.core.config import IGNORED_KEYS, SecretStr
+from app.core.logging import current_actor, current_op, current_request
 from app.services.library.archive import Outcome
 from app.services.library.pages import Pause
 from app.services.nhentai import gallery as gallery_module
@@ -781,3 +782,43 @@ def test_a_symlink_loop_fails_its_gallery_and_the_run_goes_on(
     assert "goes through a symlink loop" in err
     assert [p.name for p in (library / "500000~500099").iterdir()] == [RUST_NAMES[500000]]
     assert split.is_symlink()
+
+
+@pytest.mark.parametrize(
+    ("argv", "name"),
+    [
+        (["metadata", "--ids", "300000"], "metadata"),
+        (["download", "--tags", "english"], "download"),
+        (["token", "list"], "token list"),
+        (["user", "reset-password"], "user reset-password"),
+    ],
+)
+def test_each_command_runs_as_cli_under_one_op_named_for_it_and_leaves_nothing_behind(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], name: str
+) -> None:
+    seen: list[tuple[str | None, str | None, str | None]] = []
+
+    def command(*_args: object) -> int:
+        op = current_op.get()
+        seen.append((current_actor.get(), None if op is None else op.name, current_request.get()))
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(cli, "_command", command)
+    with pytest.raises(OSError):
+        cli.main(argv)
+    assert seen == [("cli", name, None)]
+    assert current_actor.get() is None and current_op.get() is None
+
+
+def test_serve_runs_with_no_actor_or_op_for_its_requests_to_inherit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[object, object]] = []
+
+    def command(*_args: object) -> int:
+        seen.append((current_actor.get(), current_op.get()))
+        return 0
+
+    monkeypatch.setattr(cli, "_command", command)
+    assert cli.main(["serve"]) == 0
+    assert seen == [(None, None)]

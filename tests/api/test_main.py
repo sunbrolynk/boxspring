@@ -157,7 +157,9 @@ def test_the_access_log_when_on_has_no_query_string_and_skips_health(
 
 def test_system_shows_version_log_folder_uptime_and_key_state_only(server: Server) -> None:
     server.clock.now += 42
-    assert server.http.get("/api/system").json() == {
+    body = server.http.get("/api/system").json()
+    assert set(body.pop("timezone")) == {"name", "source", "utc_offset"}
+    assert body == {
         "version": __version__,
         "log_dir": str(server.settings.log_path),
         "uptime_seconds": 42,

@@ -8,6 +8,7 @@ any Host name is accepted or TRUSTED_PROXIES is set and ALLOWED_HOSTS is empty.
 import argparse
 import logging
 import socket
+import time
 
 # Third party
 import uvicorn
@@ -82,6 +83,7 @@ def _log_exposure(loaded: Settings, hosts: list[str]) -> None:
 def serve(loaded: Settings) -> int:
     """Run the API server until it is stopped, holding the instance lock throughout."""
     _log_server_start()
+    started = time.monotonic()
 
     def body() -> BaseException | None:
         """None once the server ran and stopped, else the reason its app did not start."""
@@ -121,5 +123,5 @@ def serve(loaded: Settings) -> int:
     if stopped is not None:
         # The lifespan's traceback is already in the log through uvicorn.
         return server_failed(stopped, RunOutcome.CRASHED)
-    log.info("server stop")
+    log.info("server stop duration_ms=%d", (time.monotonic() - started) * 1000)
     return 0

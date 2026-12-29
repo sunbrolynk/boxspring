@@ -45,7 +45,7 @@ from collections.abc import Sequence
 # Internal
 from app.cli import accounts, runs, serve
 from app.core.config import ConfigError, load_settings
-from app.core.logging import configure_logging
+from app.core.logging import Op, configure_logging, current_actor, current_op
 from app.services.runs.execute import RunOutcome
 from app.services.runs.spec import RunSpec
 
@@ -81,6 +81,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as error:
             # The message names the rule, never the value given.
             parser.error(f"argument {'--tags' if args.tags else '--ids'}: {error}")
+    # Every line of the command carries actor=cli and one op id; the command's own start and
+    # end lines (run or account command) are the operation's pair. Not serve: every request
+    # would inherit them, and requests carry their own.
+    if args.command == "serve":
+        return _command(args, spec)
+    name = " ".join(filter(None, (args.command, getattr(args, "action", None))))
+    actor, op = current_actor.set("cli"), current_op.set(Op(name))
+    try:
+        return _command(args, spec)
+    finally:
+        current_op.reset(op)
+        current_actor.reset(actor)
+
+
+def _command(args: argparse.Namespace, spec: RunSpec | None) -> int:
     configure_logging()
     try:
         loaded = load_settings()

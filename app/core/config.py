@@ -1,9 +1,10 @@
 """Settings from environment variables, then the old TOML file ./config/.env.
 
 Rust's keys and defaults carry over; DATABASE_PATH, NHENTAI_API_KEY, LOG_PATH, HOST, PORT,
-ALLOWED_HOSTS, TRUSTED_PROXIES, ACCESS_LOG, FOLLOW_FOLDER_SYMLINKS and the HISTORY_KEEP_* keys are
-new, and LIBRARY_PATH, required in Rust, defaults to ./hentai/. An unset NHENTAI_TAGS is an empty
-list. This module also decides which Host names the server answers to.
+ALLOWED_HOSTS, TRUSTED_PROXIES, ACCESS_LOG, FOLLOW_FOLDER_SYMLINKS, the HISTORY_KEEP_* keys,
+TIMEZONE and the log retention keys are new, and LIBRARY_PATH, required in Rust, defaults to
+./hentai/. An unset NHENTAI_TAGS is an empty list. TZ sets TIMEZONE when TIMEZONE itself is
+unset. This module also decides which Host names the server answers to.
 """
 
 # Standard library
@@ -13,8 +14,10 @@ import math
 import os
 import re
 import tomllib
+import zoneinfo
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +33,11 @@ TITLE_TYPES: tuple[TitleType, ...] = ("English", "Japanese", "Pretty")
 # Keys the Rust version used to get past Cloudflare; the v2 API needs none of them.
 IGNORED_KEYS = ("USER_AGENT", "COOKIE", "CF_CLEARANCE", "CSRFTOKEN")
 MAX_WORKERS = 16
+MIN_SECURITY_LOG_DAYS, MAX_SECURITY_LOG_DAYS = 7, 3650
+MAX_ZONE_NAME = 64
+_ZONE_NAME = re.compile(r"[A-Za-z0-9_+\-/]+")
+# Zone files that name no place: whatever the machine says, a template, or a dummy.
+_NOT_ZONES = ("localtime", "posixrules", "Factory")
 # Needed before the database is open, so they come from the environment or the file only.
 BOOTSTRAP_KEYS = (
     "DATABASE_PATH",
@@ -102,6 +110,11 @@ class Settings:
     allowed_hosts: tuple[str, ...]
     trusted_proxies: tuple[str, ...]
     access_log: bool
+    timezone: str
+    server_log_mb: int
+    server_log_files: int
+    security_log_days: int
+    log_max_mb: int
 
 
 def _as_bool(key: str, value: object) -> bool:
@@ -236,6 +249,43 @@ def _as_api_key(key: str, value: object) -> SecretStr | None:
     return SecretStr(value)
 
 
+def _as_range(low: int, high: int) -> Callable[[str, object], int]:
+    def parse(key: str, value: object) -> int:
+        if is_int_in(value, low, high):
+            return value
+        raise ConfigError(f"{key} must be a whole number from {low} to {high}")
+
+    return parse
+
+
+def _as_security_days(key: str, value: object) -> int:
+    if is_int_in(value, 0, 0) or is_int_in(value, MIN_SECURITY_LOG_DAYS, MAX_SECURITY_LOG_DAYS):
+        return value
+    raise ConfigError(
+        f"{key} must be 0 (keep every day) or a whole number from {MIN_SECURITY_LOG_DAYS} to "
+        f"{MAX_SECURITY_LOG_DAYS}"
+    )
+
+
+@cache
+def _zone_names() -> frozenset[str]:
+    return frozenset(zoneinfo.available_timezones() - set(_NOT_ZONES))
+
+
+def _as_timezone(key: str, value: object) -> str:
+    """An IANA zone name exactly as the zone database spells it, or "" for the system zone."""
+    if not isinstance(value, str):
+        raise ConfigError(f"{key} must be a time zone name such as America/New_York")
+    if value and not (
+        len(value) <= MAX_ZONE_NAME and _ZONE_NAME.fullmatch(value) and value in _zone_names()
+    ):
+        raise ConfigError(
+            f"{key} must be a time zone name such as America/New_York or Europe/London, "
+            "spelled as in the zone database, or empty for the system's own zone"
+        )
+    return value
+
+
 _PARSERS: dict[str, Callable[[str, object], Any]] = {
     "CIRCUMVENT_LOAD_BALANCER": _as_bool,
     "CLEANUP_TEMPORARY_FILES": _as_bool,
@@ -259,6 +309,11 @@ _PARSERS: dict[str, Callable[[str, object], Any]] = {
     "ALLOWED_HOSTS": _as_allowed_hosts,
     "TRUSTED_PROXIES": _as_proxies,
     "ACCESS_LOG": _as_bool,
+    "TIMEZONE": _as_timezone,
+    "SERVER_LOG_MB": _as_range(1, 100),
+    "SERVER_LOG_FILES": _as_range(1, 20),
+    "SECURITY_LOG_DAYS": _as_security_days,
+    "LOG_MAX_MB": _as_count,
 }
 SETTING_KEYS = tuple(_PARSERS)
 
@@ -285,6 +340,11 @@ _DEFAULTS: dict[str, object] = {
     "ALLOWED_HOSTS": "",
     "TRUSTED_PROXIES": "",
     "ACCESS_LOG": False,
+    "TIMEZONE": "",
+    "SERVER_LOG_MB": 10,
+    "SERVER_LOG_FILES": 5,
+    "SECURITY_LOG_DAYS": 30,
+    "LOG_MAX_MB": 1024,
 }
 
 
@@ -303,7 +363,7 @@ def parse_setting(key: str, value: object) -> Any:
 
 def _env_value(key: str, raw: str) -> object:
     """Read an env var as TOML when it is valid, so `true`, `5` and `["a"]` keep their types."""
-    if key in ("NHENTAI_API_KEY", "FILENAME_TITLE_TYPE") or _PARSERS[key] is _as_path:
+    if key in ("NHENTAI_API_KEY", "FILENAME_TITLE_TYPE", "TIMEZONE") or _PARSERS[key] is _as_path:
         return raw
     try:
         return tomllib.loads(f"value = {raw}")["value"]
@@ -356,6 +416,8 @@ def load_settings(
         else:
             raw = file_values.get(key, _DEFAULTS[key])
         values[key.lower()] = parse_setting(key, raw)
+    if "TIMEZONE" not in env and "TZ" in env:
+        values["timezone"] = _as_timezone("TZ", env["TZ"].removeprefix(":"))
     return Settings(**values)
 
 

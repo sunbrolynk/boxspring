@@ -347,7 +347,6 @@ def test_the_proxy_warning_carries_no_header_values(
 
 
 REFUSED = "refused host="
-FURTHER = "further refused host names are not logged"
 
 
 def through_host_check(check: middleware.HostCheck, host: bytes | None) -> int:
@@ -384,7 +383,7 @@ def refused_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         r.getMessage()
         for r in caplog.records
-        if r.levelno == logging.WARNING and (REFUSED in r.getMessage() or FURTHER in r.getMessage())
+        if r.levelno == logging.WARNING and REFUSED in r.getMessage()
     ]
 
 
@@ -422,17 +421,26 @@ def test_a_refused_host_is_shown_escaped_and_cut(caplog: pytest.LogCaptureFixtur
     ]
 
 
-def test_refused_hosts_stop_being_logged_after_the_tenth_name(
+def test_refused_hosts_share_one_budget_of_ten_lines(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1"])
-    names = [f"evil{n}.example".encode() for n in range(middleware.MAX_REFUSED_NAMES + 3)]
+    names = [f"evil{n}.example".encode() for n in range(13)]
     for host in [*names, names[0]]:
         assert through_host_check(check, host) == 400
     lines = refused_lines(caplog)
-    assert len(lines) == middleware.MAX_REFUSED_NAMES + 1
-    assert all(REFUSED in line for line in lines[:-1]) and lines[-1] == FURTHER
-    assert f"host=evil{middleware.MAX_REFUSED_NAMES - 1}.example" in lines[-2]
+    assert len(lines) == 10
+    assert "host=evil9.example" in lines[-1]
+
+
+def test_a_refused_host_past_the_remembered_names_is_logged_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    check = middleware.HostCheck(no_content, allowed_hosts=["127.0.0.1"])
+    check.refused = {f"seen{n}.example" for n in range(32)}
+    for _ in range(2):
+        assert through_host_check(check, b"late.example") == 400
+    assert len(refused_lines(caplog)) == 2
 
 
 def test_the_app_logs_the_host_it_refuses(server: Server, caplog: pytest.LogCaptureFixture) -> None:

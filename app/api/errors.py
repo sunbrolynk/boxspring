@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Internal
 from app.core.config import ConfigError
-from app.core.logging import log_failure
+from app.core.logging import current_op, log_failure
 from app.services.auth.errors import (
     AccountExistsError,
     AuthError,
@@ -48,7 +48,15 @@ STATUSES: dict[type[Exception], int] = {
 }
 
 
+def _refuse_operation(reason: str) -> None:
+    op = current_op.get()
+    if op is not None:
+        op.refused(reason)
+
+
 def _validation_error(_request: Request, error: Exception) -> JSONResponse:
+    # The reason names no field: an unexpected field's name is whatever was sent.
+    _refuse_operation("invalid request")
     # FastAPI's default answer repeats the input, which could be an API key.
     items = error.errors() if isinstance(error, RequestValidationError) else []
     detail = [
@@ -60,6 +68,8 @@ def _validation_error(_request: Request, error: Exception) -> JSONResponse:
 
 def _domain_error(_request: Request, error: Exception) -> JSONResponse:
     status = next(code for kind, code in STATUSES.items() if isinstance(error, kind))
+    if status < 500:
+        _refuse_operation(str(error))
     headers: dict[str, str] | None = getattr(error, "headers", None)
     body = {"detail": str(error)}
     # A machine-readable word beside the message, such as CODE_REQUIRED for a sign-in form.

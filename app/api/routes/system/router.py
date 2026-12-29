@@ -1,5 +1,5 @@
-"""GET /system: version, log folder, uptime and the API key's state, never the key; and the
-OpenAPI schema, which needs a credential like every other route.
+"""GET /system: version, log folder, uptime, time zone and the API key's state, never the key;
+and the OpenAPI schema, which needs a credential like every other route.
 """
 
 # Standard library

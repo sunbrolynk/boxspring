@@ -11,8 +11,8 @@ from typing import Any
 import pytest
 
 # Internal
-from app.core import logging as app_logging
-from app.core.logging import configure_logging, log_failure, run_logging
+from app.core.logging import configure_logging, log_failure, run_logging, set_rotation
+from app.core.logging.handlers import SERVER_LOG_BACKUPS, SERVER_LOG_BYTES
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +28,7 @@ def restore_logging() -> Iterator[None]:
     root.handlers[:] = saved[1]
     for name, level in libraries.items():
         logging.getLogger(name).setLevel(level)
+    set_rotation(SERVER_LOG_BYTES, SERVER_LOG_BACKUPS)
 
 
 @pytest.mark.parametrize(("debug", "level"), [(False, logging.INFO), (True, logging.DEBUG)])
@@ -139,14 +140,13 @@ def test_only_the_given_values_reach_the_log_and_never_a_traceback(
 def test_the_server_log_rolls_over_and_keeps_its_backup_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(app_logging, "SERVER_LOG_BYTES", 300)
-    monkeypatch.setattr(app_logging, "SERVER_LOG_BACKUPS", 2)
+    set_rotation(300, 2)
     configure_logging(False, tmp_path / "log")
     for n in range(40):
         logging.getLogger("t").info("line %02d %s", n, "x" * 40)
-    names = sorted(p.name for p in (tmp_path / "log").iterdir())
+    names = sorted(p.name for p in (tmp_path / "log").glob("server.log*"))
     assert names == ["server.log", "server.log.1", "server.log.2"]
-    assert all(p.stat().st_size <= 300 for p in (tmp_path / "log").iterdir())
+    assert all(p.stat().st_size <= 300 for p in (tmp_path / "log").glob("server.log*"))
     assert "line 39" in (tmp_path / "log" / "server.log").read_text(encoding="utf-8")
 
 
@@ -164,11 +164,11 @@ def test_without_a_console_only_the_file_handler_is_added(
     monkeypatch.setattr(sys, "stderr", None)
     configure_logging(False, tmp_path / "log")
     kinds = [type(h).__name__ for h in logging.getLogger().handlers]
-    assert kinds == ["RotatingFileHandler"]
+    assert kinds == ["RotatingFileHandler", "DailyFileHandler"]
     monkeypatch.undo()
     configure_logging(False, tmp_path / "log")
     kinds = [type(h).__name__ for h in logging.getLogger().handlers]
-    assert kinds == ["RotatingFileHandler", "StreamHandler"]
+    assert kinds == ["RotatingFileHandler", "DailyFileHandler", "StreamHandler"]
 
 
 def server_lines(tmp_path: Path) -> list[str]:
@@ -181,7 +181,7 @@ def test_lines_carry_the_local_offset_and_escape_line_breaks_in_values(tmp_path:
     logging.getLogger("app.t").info("gallery title=%s", title)
     [line] = server_lines(tmp_path)
     assert re.fullmatch(
-        r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}\] INFO    app\.t: gallery title=.*", line
+        r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\] INFO    app\.t: gallery title=.*", line
     )
     assert line.endswith(
         "title=first\\nforged] INFO app: second\\u2028third\\rfourth\\x1bfifth\ttab"
@@ -221,4 +221,4 @@ def test_a_run_file_holds_only_its_own_runs_lines(tmp_path: Path) -> None:
             "INFO    app.t: after 2",
         ]
     )
-    assert len(logging.getLogger().handlers) == 2  # both run handlers removed
+    assert len(logging.getLogger().handlers) == 3  # both run handlers removed

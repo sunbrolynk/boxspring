@@ -8,9 +8,11 @@ line and one done line and never raises: every ending is a RunOutcome with its e
 import enum
 import logging
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app.core.cancel import RunCancelledError, raise_if_stopped
 from app.core.config import Settings
-from app.core.logging import log_failure
+from app.core.logging import SLOW_GALLERY_SECONDS, log_failure
 from app.services.library import LibraryError
 from app.services.library.archive import Outcome, archive_gallery
 from app.services.library.pages import Pause
@@ -44,6 +46,7 @@ log = logging.getLogger(__name__)
 
 # These fail every later request the same way, so the run stops instead of spending calls.
 RUN_STOPPING_ERRORS = (ApiKeyError, BlockedError, RateLimitedError)
+_run_started: ContextVar[float | None] = ContextVar("run_started", default=None)
 
 
 class RunOutcome(enum.Enum):
@@ -205,6 +208,7 @@ def _loop(
         for position, gallery_id in enumerate(result.ids):
             raise_if_stopped(stop, "stop requested; the remaining galleries were not tried")
             _item(engine, run_id, gallery_id, "started")
+            started = time.monotonic()
             try:
                 outcome = process(gallery_id)
             except RUN_STOPPING_ERRORS as error:
@@ -224,6 +228,10 @@ def _loop(
             else:
                 result.counts[outcome] += 1
                 _item(engine, run_id, gallery_id, store.ITEM_STATUS[outcome])
+            finally:
+                seconds = time.monotonic() - started
+                if seconds > SLOW_GALLERY_SECONDS:
+                    log.warning("gallery slow id=%d duration_ms=%d", gallery_id, seconds * 1000)
     result.completed = True
     if result.counts["failed"] or result.truncated:
         result.outcome = RunOutcome.FAILED
@@ -289,17 +297,22 @@ def end_run(
 
 
 def log_run_start(kind: str) -> None:
+    _run_started.set(time.monotonic())
     log.info("%s run start", kind)
 
 
 def log_run_done(kind: str, result: RunResult) -> None:
-    """The run's one end line, whichever way it ended."""
+    """The run's one end line, whichever way it ended; the duration runs from its start line."""
+    started = _run_started.get()
     log.info(
-        "%s run done ids=%d truncated=%s %s outcome=%s",
+        "%s run done ids=%d truncated=%s"
+        + "".join(f" {name}=%d" for name in store.COUNTED)
+        + " duration_ms=%d outcome=%s",
         kind,
         len(result.ids),
         result.truncated,
-        dict(result.counts),
+        *(result.counts[word] for word in (*store.ITEM_STATUS, "failed")),
+        0 if started is None else (time.monotonic() - started) * 1000,
         result.outcome.word,
     )
 
