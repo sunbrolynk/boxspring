@@ -44,11 +44,6 @@ def resolves_inside(path: Path, folder: Path) -> bool:
         return path.resolve().is_relative_to(folder.resolve())
     except RuntimeError:
         raise LinkLoopError(f"{path} goes through a symlink loop") from None
-    except OSError as error:
-        # Python 3.13 reports a loop as ELOOP where 3.12 raises RuntimeError.
-        if error.errno == errno.ELOOP:
-            raise LinkLoopError(f"{path} goes through a symlink loop") from None
-        raise
 
 
 def regular_or_absent(path: Path) -> bool:

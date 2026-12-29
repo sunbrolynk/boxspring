@@ -16,7 +16,7 @@ from typing import Any
 # Internal
 from app.cli.shared import EXIT_SETUP, SETUP_ERRORS, open_store
 from app.core.config import Settings
-from app.core.logging import LEVELS, SERVER_LOG, Op, log_failure, operation
+from app.core.logging import LEVELS, SERVER_LOG, UNSAFE_CONTROLS, Op, log_failure, operation
 from app.core.validation import parse_decimal
 from app.services.logs import bundle, reader
 from app.services.logs.bundle import BundleRefusedError
@@ -33,9 +33,6 @@ MAX_LINE = sys.maxsize
 FOLLOW_TAIL_BYTES = 4096
 POLL_SECONDS = 1.0
 REFUSALS = (LogNotFoundError, NoSuchLineError, BundleRefusedError)
-# Lines the app writes are escaped already; this keeps a file it did not write from sending
-# terminal control sequences.
-_UNSAFE = {code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0)) if code != 0x09}
 
 
 def _whole(low: int, high: int, what: str) -> Callable[[str], int]:
@@ -107,7 +104,7 @@ def usage_error(args: argparse.Namespace) -> str | None:
 
 def _print(lines: list[dict[str, Any]], numbers: bool, marked: int | None = None) -> None:
     for line in lines:
-        text = line["raw"].decode("utf-8", "replace").removesuffix("\r").translate(_UNSAFE)
+        text = line["raw"].decode("utf-8", "replace").removesuffix("\r").translate(UNSAFE_CONTROLS)
         if numbers:
             mark = "" if marked is None else ">" if line["n"] == marked else " "
             text = f"{mark}{line['n']:>6} | {text}"

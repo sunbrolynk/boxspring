@@ -15,9 +15,13 @@ LINE_PATTERN = re.compile(rf"^\[([^\]]+)\] ({'|'.join(LEVELS)}) +(\S+)((?: \w+=\
 REDACTED = "***"
 MIN_REDACTED_LENGTH = 8
 
+# Control characters a terminal could act on, C1 included (0x9B alone starts a sequence).
+UNSAFE_CONTROLS = {
+    code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0)) if code != 0x09
+}
 # A gallery title or server message with a line break would otherwise forge a log line, and a
 # backslash would make an escaped one ambiguous.
-_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F, 0x85) if code != 0x09}
+_ESCAPES = dict(UNSAFE_CONTROLS)
 _ESCAPES |= {0x0A: "\\n", 0x0D: "\\r", 0x5C: "\\\\", 0x2028: "\\u2028", 0x2029: "\\u2029"}
 # Lone surrogates, as os.scandir gives for a file name that is not UTF-8, cannot be written.
 _ESCAPES |= {code: f"\\u{code:04x}" for code in range(0xD800, 0xE000)}
