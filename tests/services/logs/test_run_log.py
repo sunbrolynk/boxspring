@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 
 # Internal
-from app.services.runs.logs import read_run_log, remove_run_log, run_log_files
+from app.services.logs.names import run_names
+from app.services.logs.reader import read_run_log
+from app.services.logs.retention import remove_run_log
 
 # Written out, not imported: a changed cap must fail these tests.
 CAP = 1024 * 1024
@@ -62,7 +64,7 @@ def test_a_log_under_the_cap_comes_back_whole(tmp_path: Path) -> None:
 
 def test_no_file_is_none_and_the_files_are_named_by_the_id_only(tmp_path: Path) -> None:
     assert read_run_log(tmp_path, 4, 0) is None
-    assert run_log_files(tmp_path, 4) == [
+    assert [name.path(tmp_path) for name in run_names(4)] == [
         tmp_path / "runs" / "4.log.1",
         tmp_path / "runs" / "4.log",
     ]

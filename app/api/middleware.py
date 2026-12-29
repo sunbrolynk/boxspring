@@ -7,6 +7,7 @@ valid credential, and one operation around every write a route answers.
 import ipaddress
 import logging
 import time
+from urllib.parse import parse_qs
 
 # Third party
 from fastapi import HTTPException
@@ -41,6 +42,7 @@ MAX_BODY_BYTES = 1024 * 1024
 # A longer Content-Length counts as too large without being read: int() refuses over 4300 digits.
 LENGTH_DIGITS = 19
 HEALTH_PATH = "/api/health"
+LOG_FILE_PATH = "/api/logs/file"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 FORWARDED_HEADERS = frozenset({b"x-forwarded-for", b"x-forwarded-proto"})
 HOST_PASSED = "app.host_passed"
@@ -126,7 +128,7 @@ class Guard:
                 await self.app(scope, receive_capped, send_guarded)
         finally:
             # The path only: a query string could carry something private.
-            if self.access_log and scope["path"] != HEALTH_PATH:
+            if self.access_log and not (200 <= status < 300 and _quiet(scope)):
                 log.info(
                     "request method=%s path=%s status=%d ms=%d",
                     scope["method"],
@@ -227,6 +229,14 @@ def _ignored_peer(
     if any(entry == host or entry.startswith((f"{host}:", f"[{host}]")) for entry in forwarded):
         return None
     return host
+
+
+def _quiet(scope: Scope) -> bool:
+    """True for a live log view's poll, which would otherwise fill the log it shows with its own
+    lines. Only an answered poll stays out of the log: a refused one is logged like any request.
+    """
+    query = parse_qs(scope["query_string"].decode("latin-1"))
+    return scope["method"] == "GET" and scope["path"] == LOG_FILE_PATH and "after" in query
 
 
 def _cross_site(scope: Scope) -> bool:

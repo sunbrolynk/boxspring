@@ -25,12 +25,13 @@ from app.services.auth.credentials import prune_sessions
 from app.services.auth.errors import SetupClosedError
 from app.services.auth.throttle import Throttle
 from app.services.library.pages import Pause
+from app.services.logs.reader import read_run_log
+from app.services.logs.retention import apply_retention
 from app.services.nhentai.client import ImageClient, KeyState, NhentaiClient, Pacer
 from app.services.runs import store
-from app.services.runs.logs import read_run_log
 from app.services.runs.spec import RunKind, RunSpec, TooManyIdsError
 from app.services.runs.worker import Worker
-from app.services.settings import SettingsService
+from app.services.settings import MB, SettingsService
 
 log = logging.getLogger(__name__)
 
@@ -129,15 +130,22 @@ class Runtime:
         return secret
 
     def housekeeping(self) -> None:
-        """After each run: close API clients a key change replaced, prune the run history."""
+        """After each run: close API clients a key change replaced, prune the run history and
+        the log folder."""
         with self._client_lock:
             retired, self._retired = self._retired, []
         for client in retired:
             client.close()
         self.prune()
 
+    def active_runs(self) -> set[int]:
+        """The runs whose log files a handler may still be writing."""
+        current = self.worker.current
+        return store.unfinished_ids(self.engine) | ({current} if current is not None else set())
+
     def prune(self) -> None:
-        """Drop old run history and ended sessions; a database failure is logged, not raised."""
+        """Drop old run history, ended sessions and the log files retention lets go; a
+        database failure is logged, not raised."""
         with operation("prune", "server", logger=log) as op:
             try:
                 with write(self.engine) as connection:
@@ -157,6 +165,19 @@ class Runtime:
             except SQLAlchemyError as error:
                 log_failure(log, "run history prune failed", error)
                 op.failed("run history prune failed")
+            try:
+                active = self.active_runs()
+            except SQLAlchemyError as error:
+                log_failure(log, "log retention skipped: running runs unknown", error)
+                op.failed("log retention skipped")
+                return
+        apply_retention(
+            settings.log_path,
+            server_files=settings.server_log_files,
+            security_days=settings.security_log_days,
+            max_bytes=settings.log_max_mb * MB,
+            active_runs=active,
+        )
 
     def close(self) -> None:
         self.worker.stop(WORKER_STOP_SECONDS)

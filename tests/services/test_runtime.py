@@ -143,3 +143,59 @@ def test_a_prune_whose_database_fails_still_ends_once_and_failed(
     assert start == "prune start"
     assert "outcome=failed" in end and 'reason="session prune failed"' in end
     assert "runs=0" in end
+
+
+def test_a_prune_applies_log_retention_with_the_settings_and_spares_running_runs(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    server.runtime.settings.update({"SERVER_LOG_FILES": 2, "LOG_MAX_MB": 1})
+    running, queued = server.add_run("running"), server.add_run("queued")
+    ended = server.add_run("succeeded", finished_at="2026-12-27T00:00:00+00:00")
+    folder = server.settings.log_path
+    (folder / "runs").mkdir(parents=True)
+    for name in ("server.log", "server.log.2", "server.log.3", "2025-01-01.log"):
+        (folder / name).write_bytes(b"x")
+    for run_id in (running, queued, ended):
+        (folder / "runs" / f"{run_id}.log").write_bytes(b"x" * 1024 * 1024)
+    caplog.clear()
+    server.runtime.prune()
+    assert sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.log*")) == [
+        "2025-01-01.log",
+        f"runs/{running}.log",
+        f"runs/{queued}.log",
+        "server.log",
+        "server.log.2",
+    ]
+    ends = [m for m in prune_lines(caplog) if "end" in m]
+    assert ends and all("outcome=success" in m for m in ends)
+    assert any(
+        r.getMessage().startswith("log retention end") and " deleted=2 " in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_the_run_being_worked_on_counts_as_running_even_once_its_row_has_ended(
+    server: Server,
+) -> None:
+    ended = server.add_run("succeeded", finished_at="2026-12-27T00:00:00+00:00")
+    assert server.runtime.active_runs() == set()
+    server.runtime.worker._current = ended
+    assert server.runtime.active_runs() == {ended}
+
+
+def test_a_prune_that_cannot_tell_which_runs_are_running_keeps_every_log(
+    server: Server, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: Any) -> set[int]:
+        raise OperationalError("SELECT", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(store, "unfinished_ids", broken)
+    folder = server.settings.log_path
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "server.log.9").write_bytes(b"x")
+    caplog.clear()
+    server.runtime.prune()
+    [_start, end] = prune_lines(caplog)
+    assert "outcome=failed" in end and 'reason="log retention skipped"' in end
+    assert (folder / "server.log.9").exists()
+    assert not any(r.getMessage() == "log retention start" for r in caplog.records)

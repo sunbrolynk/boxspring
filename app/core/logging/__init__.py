@@ -14,7 +14,9 @@ from app.core.logging.context import (
     new_id,
 )
 from app.core.logging.format import (
+    LEVELS,
     LINE_PATTERN,
+    LevelName,
     local_time,
     redact,
     set_redacted_values,
@@ -28,6 +30,7 @@ from app.core.logging.handlers import (
     configure_logging,
     prepared,
     run_logging,
+    server_log_lock,
     set_rotation,
 )
 from app.core.logging.operation import (
@@ -41,6 +44,7 @@ from app.core.logging.operation import (
 )
 
 __all__ = [
+    "LEVELS",
     "LINE_PATTERN",
     "SECURITY_LOG",
     "SECURITY_LOGGER",
@@ -48,6 +52,7 @@ __all__ = [
     "SLOW_DB_WRITE_SECONDS",
     "SLOW_GALLERY_SECONDS",
     "SLOW_HTTP_WRITE_SECONDS",
+    "LevelName",
     "Op",
     "bound",
     "budgeted",
@@ -65,6 +70,7 @@ __all__ = [
     "prepared",
     "redact",
     "run_logging",
+    "server_log_lock",
     "set_redacted_values",
     "set_rotation",
     "set_zone",

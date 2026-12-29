@@ -89,6 +89,12 @@ class Worker:
         log.info("run cancel requested run_id=%d", run_id)
         return True
 
+    @property
+    def current(self) -> int | None:
+        """The run being worked on, None between runs."""
+        with self._lock:
+            return self._current
+
     def stop(self, timeout: float) -> None:
         """Take no new run and stop the current one before its next page or gallery.
 
