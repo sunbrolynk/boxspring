@@ -109,8 +109,7 @@ def create_app(
 
     setup_digest is the SHA-256 of the setup code written for this start, None once an
     account exists. The Host names it answers to and the proxies it trusts come from the
-    settings' ALLOWED_HOSTS, HOST and TRUSTED_PROXIES. The web interface is served from
-    web_root, when it has been built there.
+    settings' ALLOWED_HOSTS, HOST and TRUSTED_PROXIES.
     """
 
     def start(stack: ExitStack) -> Runtime:

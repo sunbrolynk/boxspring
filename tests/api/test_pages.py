@@ -1,5 +1,7 @@
 # Standard library
+import errno
 import logging
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -8,7 +10,7 @@ import pytest
 
 # Internal
 from tests.conftest import FakeClock
-from tests.support import Server, restored_logging, serve
+from tests.support import Server, TestClient, restored_logging, serve
 
 SHELL = b"<!doctype html><title>shell</title><script type=module src=/assets/app.abc123.js>"
 SCRIPT = b"console.log(1)\n"
@@ -45,6 +47,14 @@ def fresh(tmp_path: Path, clock: FakeClock, caplog: pytest.LogCaptureFixture) ->
     caplog.set_level(logging.INFO)
     with restored_logging(), serve(tmp_path, clock, auth=False) as running:
         yield running
+
+
+def link_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "app.core.files" and r.levelno == logging.WARNING
+    ]
 
 
 def as_token(server: Server) -> dict[str, str]:
@@ -156,20 +166,94 @@ def test_the_favicon_is_public_and_revalidated(built: Server) -> None:
         "/assets/" + "a" * 5000,
     ],
 )
-def test_an_asset_that_is_not_a_file_in_the_folder_is_a_404(built: Server, path: str) -> None:
+def test_an_asset_that_is_not_a_file_in_the_folder_is_a_404(
+    built: Server, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
     response = built.http.get(path, follow_redirects=False)
     assert response.status_code == 404
     assert response.text == "Not found.\n"
     assert response.headers.get_list("cache-control") == ["no-store"]
+    # A name the client made up spends no warning a real link out of the folder would need.
+    assert link_warnings(caplog) == []
 
 
-def test_a_link_inside_the_folder_is_served_and_one_leading_out_is_not(built: Server) -> None:
+def test_a_link_inside_the_folder_is_served_and_one_leading_out_is_not(
+    built: Server, caplog: pytest.LogCaptureFixture
+) -> None:
     web = built.root / "web"
     (web / "assets" / "alias.js").symlink_to(web / "assets" / "app.abc123.js")
     (web / "assets" / "leak.js").symlink_to(built.root / "secret.txt")
     assert built.http.get("/assets/alias.js").content == SCRIPT
+    assert link_warnings(caplog) == []
     leaked = built.http.get("/assets/leak.js")
     assert leaked.status_code == 404 and LEAKED not in leaked.content
+    [warning] = link_warnings(caplog)
+    assert "leak.js is a link leading out of" in warning
+
+
+def test_an_index_leading_out_of_the_folder_is_refused_with_a_warning(
+    built: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    index = built.root / "web" / "index.html"
+    index.unlink()
+    index.symlink_to(built.root / "secret.txt")
+    response = built.http.get("/login")
+    assert response.status_code == 404 and LEAKED not in response.content
+    [warning] = link_warnings(caplog)
+    assert "index.html is a link leading out of" in warning
+
+
+def test_an_index_in_a_link_loop_is_refused_with_a_warning(
+    built: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    index = built.root / "web" / "index.html"
+    index.unlink()
+    index.symlink_to(index)
+    assert built.http.get("/login").status_code == 404
+    [warning] = link_warnings(caplog)
+    assert "index.html goes through a link loop" in warning
+
+
+@pytest.mark.parametrize(
+    ("code", "status"), [(errno.ENAMETOOLONG, 404), (errno.EINVAL, 404), (errno.EIO, 500)]
+)
+def test_only_a_name_that_cannot_be_a_file_counts_as_absent(
+    built: Server,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    status: int,
+) -> None:
+    def failing(_path: Path) -> bool:
+        raise OSError(code, os.strerror(code))
+
+    http = TestClient(built.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
+    monkeypatch.setattr(Path, "is_file", failing)
+    response = http.get("/assets/app.abc123.js")
+    assert response.status_code == status
+    failures = [r for r in caplog.records if "could not look for a file to serve" in r.getMessage()]
+    assert len(failures) == (status == 500)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
+@pytest.mark.parametrize("path", ["/login", "/assets/app.abc123.js"])
+def test_an_unreadable_web_folder_is_a_logged_500_never_not_built(
+    built: Server, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    web = built.root / "web"
+    # Its own client, so the 500 is answered instead of raised into the test.
+    http = TestClient(built.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
+    web.chmod(0)
+    try:
+        response = http.get(path, follow_redirects=False)
+    finally:
+        web.chmod(0o755)
+    assert response.status_code == 500
+    assert response.text != NOT_BUILT and str(web) not in response.text
+    [line] = [r for r in caplog.records if r.name == "app.core.files"]
+    assert line.levelno == logging.ERROR
+    assert "could not look for a file to serve" in line.getMessage()
+    assert "PermissionError" in line.getMessage()
 
 
 def test_a_linked_assets_folder_leading_out_serves_nothing(built: Server) -> None:

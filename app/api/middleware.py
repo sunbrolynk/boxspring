@@ -77,7 +77,7 @@ CROSS_SITE = _json({"detail": "cross-site request refused", "code": "CROSS_SITE"
 BODY_TOO_LARGE = _json({"detail": TOO_LARGE, "code": "TOO_LARGE"})
 NOT_SIGNED_IN = _json({"detail": UNAUTHENTICATED, "code": "UNAUTHENTICATED"})
 BUSY = _json(DATABASE_BUSY)
-# Every request not listed here needs a valid session or API token before any route sees it.
+# With GET under ASSETS, the only requests that reach a route without a session or API token.
 PUBLIC = frozenset(
     {
         ("GET", HEALTH_PATH),

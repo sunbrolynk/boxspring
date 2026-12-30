@@ -132,7 +132,6 @@ PRIVATE_ROUTES = [
 UNKNOWN_API = ["/api/nope", "/api/runs/1/nope", "/api/v2/runs", "/api/", "/api/health/"]
 PAGES = ["/", "/runs/5", "/index.html", "/api", "/login/", "/assets", "/favicon.ico/x"]
 PUBLIC_PAGES = ["/login", "/setup", "/favicon.ico", "/assets/app.js"]
-# Every page off the public list, by any method, and the public pages by any method but GET.
 REDIRECTED = [(method, path) for method in ("GET", "POST", "HEAD") for path in PAGES] + [
     (method, path) for method in ("POST", "HEAD") for path in PUBLIC_PAGES
 ]
