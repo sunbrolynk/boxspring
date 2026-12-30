@@ -119,14 +119,15 @@ def _entry(arcname: str) -> zipfile.ZipInfo:
 
 
 def _copy_redacted(handle: BinaryIO, size: int, entry: IO[bytes]) -> None:
-    """The first size bytes of handle into entry, each line redacted; bytes that are not
-    UTF-8 go through unchanged."""
+    """The whole lines in the first size bytes of handle into entry, each line redacted; bytes
+    that are not UTF-8 go through unchanged."""
     remaining = size
     for raw in handle:
-        if remaining <= 0:
-            break
         raw = raw[:remaining]
         remaining -= len(raw)
+        if not raw.endswith(b"\n"):
+            # A cut line can end inside a secret, where no redaction pattern matches any more.
+            break
         text = redact(raw.decode("utf-8", "surrogateescape"))
         entry.write(text.encode("utf-8", "surrogateescape"))
 

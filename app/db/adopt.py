@@ -10,7 +10,7 @@ import logging
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +21,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine
 
 # Internal
+from app.core.instance import InstanceLockedError, instance_lock
 from app.core.logging import log_failure
 from app.db.rust_schema import (
     SQLX_CHECKSUM,
@@ -35,7 +36,7 @@ log = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 BASELINE_REVISION = "0001"
-DbState = Literal["fresh", "alembic", "rust"]
+DbState = Literal["fresh", "alembic", "current", "rust"]
 Pragma = Literal["table_info", "foreign_key_list"]
 _PRAGMA_QUERIES: dict[Pragma, str] = {
     "table_info": "SELECT * FROM pragma_table_info(?)",
@@ -54,10 +55,10 @@ def _alembic_config(connection: Connection) -> Config:
     return config
 
 
-def _known_revisions() -> set[str]:
+def _scripts() -> ScriptDirectory:
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS_DIR))
-    return {script.revision for script in ScriptDirectory.from_config(config).walk_revisions()}
+    return ScriptDirectory.from_config(config)
 
 
 def _pragma(conn: sqlite3.Connection, pragma: Pragma, table: str) -> list[tuple[object, ...]]:
@@ -86,6 +87,8 @@ def _rust_mismatch(conn: sqlite3.Connection, tables: set[str]) -> str | None:
 def inspect_database(path: Path) -> DbState:
     """Classify the file at path without writing to it; raise if it cannot be adopted.
 
+    "current" is an Alembic database already at this build's head; "alembic" is one behind it.
+
     A revision this build does not know is refused too: an older build would open a newer
     database without the logins the newer one added.
 
@@ -103,9 +106,10 @@ def inspect_database(path: Path) -> DbState:
                 stamped = {
                     row for (row,) in conn.execute("SELECT version_num FROM alembic_version")
                 }
-                unknown = stamped - _known_revisions()
+                scripts = _scripts()
+                unknown = stamped - {script.revision for script in scripts.walk_revisions()}
                 if not unknown:
-                    return "alembic"
+                    return "current" if stamped == {scripts.get_current_head()} else "alembic"
                 problem: str | None = (
                     f"it was upgraded by a newer version of this app (revision "
                     f"{', '.join(sorted(map(str, unknown)))}); use that version or newer"
@@ -149,6 +153,32 @@ def prepare_database(path: Path) -> Engine:
     log.info("database prepare done path=%s state=%s", path, state)
     protect_database(path)
     return engine
+
+
+def prepare_unlocked(path: Path, *, change: bool) -> Engine:
+    """prepare_database for a process without the instance lock, which may share the database
+    with a running server.
+
+    A database already at this build's head opens as it is. Any other is created or upgraded only
+    when change is true and the instance lock is free, held for the change; otherwise it is
+    refused with DatabaseError and left untouched.
+    """
+    if inspect_database(path) == "current":
+        return prepare_database(path)
+    if not change:
+        raise DatabaseError(
+            f"{path} is missing or not at this version's schema; it was left as it is"
+        )
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(instance_lock(path))
+        except InstanceLockedError:
+            raise DatabaseError(
+                f"{path} needs its schema created or upgraded, and another Boxspring is using "
+                "it, likely a different version; stop it, or run this command with the version "
+                "it runs"
+            ) from None
+        return prepare_database(path)
 
 
 def protect_database(path: Path) -> None:

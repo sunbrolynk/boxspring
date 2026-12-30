@@ -167,7 +167,7 @@ def _follow(args: argparse.Namespace, settings: Settings, op: Op) -> None:
 class Stored:
     """The settings to read the logs with, and the facts the bundle summary needs.
 
-    read is False when the database could not be read; the settings are then the
+    read is False when the database was not read; the settings are then the
     environment's and config file's only, and accounts is None.
     """
 
@@ -177,7 +177,7 @@ class Stored:
         self.zone = {"name": loaded.timezone or "system", "source": "unknown, database not read"}
         self.accounts: tuple[int, int] | None = None
         try:
-            with open_store(loaded, lock=False) as (engine, service):
+            with open_store(loaded, lock=False, change=False) as (engine, service):
                 found = service.current, service.timezone(), bundle.account_counts(engine)
             self.settings, self.zone, self.accounts = found
             self.read = True
@@ -200,7 +200,7 @@ def _bundle(args: argparse.Namespace, stored: Stored, op: Op) -> None:
     print(f"wrote {out}: {len(names)} log files and summary.txt, redacted")
     if not stored.read:
         print(
-            "the database could not be read, so an API key stored there was not hidden; "
+            "the database was not read, so an API key stored there was not hidden; "
             "check the zip before sharing it"
         )
 

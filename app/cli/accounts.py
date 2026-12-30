@@ -136,7 +136,8 @@ def _audit(event: str, **fields: object) -> None:
 
 
 def account_command(args: argparse.Namespace, loaded: Settings) -> int:
-    """A user or token command; it writes beside a running server, so it takes no lock."""
+    """A user or token command; it writes beside a running server, so it takes the lock only
+    to create or upgrade the database."""
     name = f"{args.command} {args.action}"
     _audit("cli command start", command=name)
 

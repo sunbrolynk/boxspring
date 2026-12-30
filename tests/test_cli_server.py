@@ -126,6 +126,7 @@ def test_a_metadata_run_goes_ahead_beside_a_lock_holder_and_records_no_run(
     api: Nhentai, tmp_path: Path
 ) -> None:
     database = tmp_path / "db" / "db.sqlite"
+    prepare_database(database).dispose()
     with held_elsewhere(database):
         assert cli.main(["metadata", "--ids", "300000"]) == 0
     assert rows(database, "SELECT id FROM Hentai") == [(300000,)]
@@ -474,6 +475,7 @@ def raising(error: BaseException) -> Setup:
             raise error
 
         monkeypatch.setattr("app.cli.shared.prepare_database", prepare)
+        monkeypatch.setattr("app.db.adopt.prepare_database", prepare)
 
     return setup
 

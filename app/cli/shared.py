@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 # Internal
 from app.core.config import ConfigError, Settings
 from app.core.instance import InstanceLockedError, instance_lock
-from app.db.adopt import DatabaseError, prepare_database
+from app.db.adopt import DatabaseError, prepare_database, prepare_unlocked
 from app.services.runs.execute import RunOutcome
 from app.services.settings import SettingsService
 
@@ -21,15 +21,20 @@ SETUP_ERRORS = (InstanceLockedError, DatabaseError, ConfigError, SQLAlchemyError
 
 
 @contextmanager
-def open_store(loaded: Settings, *, lock: bool) -> Iterator[tuple[Engine, SettingsService]]:
-    """The instance lock when asked, the prepared database and its stored settings.
+def open_store(
+    loaded: Settings, *, lock: bool, change: bool = True
+) -> Iterator[tuple[Engine, SettingsService]]:
+    """The instance lock when asked, the prepared database and its stored settings; without the
+    lock, change=False never creates or upgrades the database.
 
     Raises one of SETUP_ERRORS; the engine is disposed and the lock released on the way out.
     """
     with ExitStack() as stack:
         if lock:
             stack.enter_context(instance_lock(loaded.database_path))
-        engine = prepare_database(loaded.database_path)
+            engine = prepare_database(loaded.database_path)
+        else:
+            engine = prepare_unlocked(loaded.database_path, change=change)
         stack.callback(engine.dispose)
         service = SettingsService(engine)
         service.load(loaded)

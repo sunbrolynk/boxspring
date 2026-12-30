@@ -18,7 +18,8 @@ from app.core.validation import MAX_SQLITE_INTEGER
 from app.db.adopt import prepare_database
 from app.services.auth.passwords import Check, check_password
 from app.services.auth.scopes import SCOPE_WORDS
-from tests.conftest import SENTINEL_SEED, FakeClock, rows
+from tests.conftest import BEHIND_KINDS, SENTINEL_SEED, FakeClock, build_db_behind, rows
+from tests.core.test_instance import held_elsewhere
 from tests.services.auth.conftest import turn_on
 from tests.support import cheap_owner_hash, cookie, log_in, restored_logging, serve, session_of
 
@@ -278,10 +279,11 @@ def test_the_cli_offers_exactly_the_scope_words_in_their_order() -> None:
 def test_a_token_id_past_sqlites_largest_integer_exits_2_before_the_database_opens(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    def never(_path: Path) -> None:
+    def never(_path: Path, **_options: object) -> None:
         raise AssertionError("the database was opened")
 
     monkeypatch.setattr("app.cli.shared.prepare_database", never)
+    monkeypatch.setattr("app.cli.shared.prepare_unlocked", never)
     with pytest.raises(SystemExit) as stopped:
         cli.main(["token", "revoke", str(MAX_SQLITE_INTEGER + 1)])
     assert stopped.value.code == 2
@@ -350,3 +352,47 @@ def test_a_command_writes_its_very_first_line_in_the_configured_zone(
     security = (tmp_path / "log" / "security.log").read_text(encoding="utf-8").splitlines()
     assert security and all(re.match(r"^\[[^\]]+\+09:00\] ", line) for line in security)
     assert "cli command start" in security[0]
+
+
+def database(root: Path) -> Path:
+    return root / "db" / "db.sqlite"
+
+
+def test_user_and_token_work_beside_a_lock_holder_on_a_current_database(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepare_database(database(tmp_path)).dispose()
+    with held_elsewhere(database(tmp_path)):
+        assert create(monkeypatch) == 0
+        assert cli.main(["token", "list"]) == 0
+    assert users(tmp_path) == [("owner",)]
+
+
+@pytest.mark.parametrize("kind", [*BEHIND_KINDS, "fresh"])
+@pytest.mark.parametrize("argv", [["user", "create", "owner"], ["token", "list"]])
+def test_a_database_to_change_is_refused_beside_a_lock_holder_and_left_as_it_is(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, argv: list[str]
+) -> None:
+    path = database(tmp_path)
+    if kind != "fresh":
+        build_db_behind(path, kind)
+    before = path.read_bytes() if kind != "fresh" else None
+    piped(monkeypatch, PASSWORD + "\n")
+    with held_elsewhere(path):
+        assert cli.main([*argv, "--password-stdin"] if argv[0] == "user" else argv) == 2
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert "needs its schema created or upgraded" in server_log(tmp_path)
+
+
+@pytest.mark.parametrize("kind", [*BEHIND_KINDS, "fresh"])
+def test_a_database_to_change_is_upgraded_when_the_lock_is_free_and_the_lock_freed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    path = database(tmp_path)
+    if kind != "fresh":
+        build_db_behind(path, kind)
+    assert create(monkeypatch) == 0
+    assert users(tmp_path) == [("owner",)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0004",)]
+    with held_elsewhere(path):
+        assert cli.main(["token", "list"]) == 0
