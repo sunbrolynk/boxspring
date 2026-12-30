@@ -115,3 +115,21 @@ def test_the_command_needs_its_action() -> None:
     with pytest.raises(SystemExit) as stopped:
         cli.main(["library"])
     assert stopped.value.code == 2
+
+
+def test_an_empty_library_with_indexed_galleries_exits_2_and_forgets_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "library").mkdir()
+    cbz = tmp_path / "library" / "300000 a.cbz"
+    cbz.write_bytes(b"x")
+    assert scan() == 0
+    cbz.unlink()
+    capsys.readouterr()
+    assert scan() == 2
+    assert capsys.readouterr().out == ""
+    log = server_log(tmp_path)
+    assert "found no galleries in the library but 1 are indexed; is the drive mounted?" in log
+    assert "error_type=ScanRefusedError" in log
+    assert "found=0" in log.split("library scan end outcome=failed")[-1]
+    assert rows(tmp_path / DB, "SELECT gallery_id FROM app_library_item") == [(300000,)]

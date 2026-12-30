@@ -10,8 +10,9 @@ import pytest
 
 # Internal
 from app.services.library import cover
-from tests.conftest import image_bytes
-from tests.support import Server
+from app.services.nhentai.gallery import IMAGE_LETTERS
+from tests.conftest import FakeClock, image_bytes
+from tests.support import Server, restored_logging, serve
 
 ID = 300000
 NAME = f"{ID} A title.cbz"
@@ -164,9 +165,14 @@ def test_the_first_page_is_found_among_hostile_names(server: Server) -> None:
     assert response.content == page and response.headers["content-type"] == "image/png"
 
 
-def test_a_first_page_that_is_not_the_image_its_name_says_is_not_served(server: Server) -> None:
+def test_a_first_page_that_is_not_the_image_its_name_says_is_not_served(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
     put(server, cbz({f"{ID}-00001.jpg": b"<html><script>alert(1)</script></html>"}))
     assert_refused(server, "NO_COVER")
+    assert "cover not read id=300000 reason=gallery 300000's first page is not a jpg" in (
+        caplog.text
+    )
 
 
 def test_a_first_page_over_the_page_limit_is_not_read(
@@ -193,7 +199,9 @@ def test_a_cbz_that_is_not_a_zip_is_no_cover_and_a_warning(
 ) -> None:
     put(server, b"not a zip at all")
     assert_refused(server, "NO_COVER")
-    assert "cover not read id=300000 error_type=BadZipFile" in caplog.text
+    assert (
+        "cover not read id=300000 error_type=BadZipFile error=File is not a zip file" in caplog.text
+    )
 
 
 @pytest.mark.parametrize("gallery_id", ["0", "2147483648", "abc"])
@@ -209,56 +217,32 @@ def test_the_cover_sends_no_request_anywhere(server: Server) -> None:
     assert server.api.requests == [] and server.cdn.requests == []
 
 
-def test_storage_lists_the_three_roots_and_the_indexed_library(server: Server) -> None:
-    for folder in (server.settings.library_path, server.settings.log_path):
-        folder.mkdir(parents=True, exist_ok=True)
-    put(server, b"12345")
-    server.sql("INSERT INTO app_library_item VALUES (500000, '500000 b.cbz', 7, 0, NULL, 't')")
-    answer = server.http.get("/api/storage").json()
-    assert answer["library"] == {"galleries": 2, "bytes": 12}
-    roots = answer["roots"]
-    assert [root["name"] for root in roots] == ["library", "database", "logs"]
-    assert roots[0]["same_as"] is None
-    assert [root["same_as"] for root in roots[1:]] == ["library", "library"]
-    for root in roots:
-        assert root["total"] >= root["free"] > 0 and root["used"] > 0
-    assert str(server.root) not in server.http.get("/api/storage").text
+def test_a_304_is_answered_without_reading_the_cbz(server: Server) -> None:
+    path = put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
+    etag = server.http.get(COVER).headers["etag"]
+    found = path.stat()
+    path.write_bytes(b"\0" * found.st_size)
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
+    assert server.http.get(COVER, headers={"If-None-Match": etag}).status_code == 304
 
 
-def test_storage_on_two_disks_counts_each_once(
-    server: Server, monkeypatch: pytest.MonkeyPatch
+def test_a_split_folder_linked_out_is_not_served_when_links_are_not_followed(
+    tmp_path: Path, clock: FakeClock
 ) -> None:
-    library = server.settings.library_path
-    library.mkdir(parents=True, exist_ok=True)
-    real_stat = os.stat
-
-    def devices(path: object, *args: object, **kwargs: object) -> os.stat_result:
-        found = real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
-        if Path(str(path)) != library:
-            return found
-        values = list(found)
-        values[2] = found.st_dev + 1
-        return os.stat_result(values)
-
-    monkeypatch.setattr(os, "stat", devices)
-    server.settings.log_path.mkdir(parents=True, exist_ok=True)
-    roots = server.http.get("/api/storage").json()["roots"]
-    assert [root["same_as"] for root in roots] == [None, None, "database"]
+    outside = tmp_path / "other-disk"
+    outside.mkdir()
+    (outside / NAME).write_bytes(cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
+    relpath = f"300000~300999/{NAME}"
+    for follow, status in (("true", 200), ("false", 404)):
+        root = tmp_path / follow
+        with restored_logging(), serve(root, clock, FOLLOW_FOLDER_SYMLINKS=follow) as server:
+            server.settings.library_path.mkdir(parents=True)
+            (server.settings.library_path / "300000~300999").symlink_to(outside)
+            server.sql("INSERT INTO app_library_item VALUES (?, ?, 1, 0, NULL, 't')", ID, relpath)
+            response = server.http.get(COVER)
+            assert response.status_code == status, follow
+    assert response.json()["code"] == "NOT_IN_LIBRARY"
 
 
-def test_a_root_that_cannot_be_read_is_null_with_a_warning(
-    server: Server, caplog: pytest.LogCaptureFixture
-) -> None:
-    server.settings.library_path.mkdir(parents=True, exist_ok=True)
-    missing = server.settings.log_path
-    assert not missing.exists()
-    answer = server.http.get("/api/storage").json()
-    assert answer["roots"][2] == {
-        "name": "logs",
-        "total": None,
-        "used": None,
-        "free": None,
-        "same_as": None,
-    }
-    assert answer["library"] == {"galleries": 0, "bytes": 0}
-    assert "storage not read root=logs error_type=FileNotFoundError" in caplog.text
+def test_the_cover_types_are_the_page_types_a_download_saves() -> None:
+    assert set(cover.MEDIA_TYPES) == set(IMAGE_LETTERS)

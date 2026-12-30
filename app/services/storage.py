@@ -36,7 +36,15 @@ def storage(engine: Engine, settings: Settings) -> dict[str, Any]:
             usage = shutil.disk_usage(folder)
             device = os.stat(folder).st_dev
         except OSError as error:
-            budgeted(log, UNREAD, "%s root=%s error_type=%s", UNREAD, name, type(error).__name__)
+            budgeted(
+                log,
+                UNREAD,
+                "%s root=%s error_type=%s error=%s",
+                UNREAD,
+                name,
+                type(error).__name__,
+                error.strerror,
+            )
             roots.append({"name": name, "total": None, "used": None, "free": None, "same_as": None})
             continue
         first = devices.setdefault(device, name)

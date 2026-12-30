@@ -18,6 +18,7 @@ from app.db.adopt import prepare_database
 from app.services.library import index
 from app.services.library.index import (
     LibraryItem,
+    ScanRefusedError,
     library_file,
     library_items,
     record_file,
@@ -111,13 +112,34 @@ def test_a_scan_finds_every_layout_whatever_the_split_is_now(library: Library) -
         "300000 t.zip",
         "300000t.cbz",
         "0300000 t.cbz",
-        "300000~300999/300000 a:b.cbz",
     ],
 )
 def test_a_scan_leaves_out_a_cbz_no_layout_puts_there(library: Library, relpath: str) -> None:
     library.put(relpath)
     assert library.scan() == counts()
     assert library.rows() == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["300000 a:b.cbz", "300000 a\\b.cbz", os.fsdecode(b"300000 caf\xe9.cbz")],
+    ids=["colon", "backslash", "not utf-8"],
+)
+@pytest.mark.parametrize("folder", ["", "300000~300999/"])
+def test_a_cbz_whose_name_the_index_refuses_is_skipped_with_a_warning(
+    library: Library, name: str, folder: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    (library.path / folder).mkdir(exist_ok=True)
+    (library.path / folder / name).write_bytes(b"x")
+    assert library.scan() == counts(skipped=1)
+    assert library.rows() == []
+    assert f"library file refused name={folder + name!r}" in caplog.text
+
+
+def test_plain_files_named_like_split_folders_are_passed_over(library: Library) -> None:
+    library.put("300000")
+    library.put("0~999")
+    assert library.scan() == counts()
 
 
 def test_a_rescan_counts_unchanged_files_and_refreshes_a_changed_one(library: Library) -> None:
@@ -161,14 +183,17 @@ def test_a_scan_never_touches_a_file(library: Library, tmp_path: Path) -> None:
     assert tree(library.path) == before
 
 
+@pytest.mark.parametrize(
+    "relpath", [f"../{ID} outside.cbz", f"{ID} a\x00b.cbz"], ids=["leads out", "nul"]
+)
 def test_a_crafted_row_is_removed_without_its_path_being_followed(
-    library: Library, tmp_path: Path
+    library: Library, tmp_path: Path, relpath: str
 ) -> None:
+    library.put("1 kept.cbz")
+    library.scan()
     (tmp_path / f"{ID} outside.cbz").write_bytes(b"x")
-    library.sql(
-        "INSERT INTO app_library_item VALUES (?, ?, 1, 1, NULL, 't')", ID, f"../{ID} outside.cbz"
-    )
-    assert library.scan() == counts(removed=1)
+    library.sql("INSERT INTO app_library_item VALUES (?, ?, 1, 1, NULL, 't')", ID, relpath)
+    assert library.scan() == counts(found=1, unchanged=1, removed=1)
     assert (tmp_path / f"{ID} outside.cbz").exists()
 
 
@@ -208,12 +233,13 @@ def test_a_row_whose_folder_now_leads_out_is_forgotten_when_links_are_not_follow
     library: Library, tmp_path: Path
 ) -> None:
     library.put(LAYOUTS[1000])
+    library.put("1 kept.cbz")
     library.scan()
     real = library.path / "300000~300999"
     real.rename(tmp_path / "moved")
     real.symlink_to(tmp_path / "moved")
     library.values["FOLLOW_FOLDER_SYMLINKS"] = "false"
-    assert library.scan() == counts(skipped=1, removed=1)
+    assert library.scan() == counts(found=1, unchanged=1, skipped=1, removed=1)
 
 
 def test_a_second_copy_in_the_current_split_folder_wins(library: Library) -> None:
@@ -251,6 +277,61 @@ def test_of_two_copies_outside_the_split_folder_the_indexed_one_stays(
     assert [row[1] for row in library.rows()] == [LAYOUTS[1]]
 
 
+def test_an_empty_library_with_indexed_rows_is_refused_and_nothing_is_forgotten(
+    library: Library,
+) -> None:
+    library.put(LAYOUTS[0])
+    library.scan()
+    (library.path / LAYOUTS[0]).unlink()
+    with pytest.raises(ScanRefusedError, match="found no galleries in the library but 1 are"):
+        library.scan()
+    assert len(library.rows()) == 1
+
+
+def test_an_empty_library_with_no_rows_is_a_plain_empty_scan(library: Library) -> None:
+    assert library.scan() == counts()
+
+
+@pytest.mark.parametrize("follow", ["true", "false"])
+def test_a_split_folder_linking_nowhere_is_refused_before_any_row_is_removed(
+    library: Library, follow: str
+) -> None:
+    library.put("1 kept.cbz")
+    library.put("2 gone.cbz")
+    disk = library.put(f"disk/{ID} t.cbz").parent
+    (library.path / "300000~300999").symlink_to(disk)
+    library.scan()
+    (library.path / "2 gone.cbz").unlink()
+    (disk / f"{ID} t.cbz").unlink()
+    disk.rmdir()
+    library.values["FOLLOW_FOLDER_SYMLINKS"] = follow
+    with pytest.raises(ScanRefusedError, match="'300000~300999' is a link leading nowhere"):
+        library.scan()
+    assert [row[0] for row in library.rows()] == [1, 2, ID]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_a_split_folder_that_cannot_be_read_is_refused(library: Library) -> None:
+    library.put(LAYOUTS[1000])
+    library.scan()
+    folder = library.path / "300000~300999"
+    folder.chmod(0)
+    try:
+        with pytest.raises(ScanRefusedError, match="'300000~300999' cannot be read"):
+            library.scan()
+    finally:
+        folder.chmod(0o755)
+    assert len(library.rows()) == 1
+
+
+def test_a_work_folder_removed_while_the_scan_walks_is_nothing_there(library: Library) -> None:
+    (library.path / "300000").mkdir()
+    with os.scandir(library.path) as listing:
+        [entry] = list(listing)
+    (library.path / "300000").rmdir()
+    assert index._folder(library.path, entry) == []
+
+
 def test_a_library_that_cannot_be_read_fails_before_any_row_is_removed(library: Library) -> None:
     library.put(LAYOUTS[0])
     library.scan()
@@ -273,18 +354,35 @@ def test_a_scan_works_in_batches_and_reaches_every_file(
     assert [row[0] for row in library.rows()] == [2, 4]
 
 
-def test_a_row_indexed_again_while_the_scan_looks_keeps_its_new_path(
-    library: Library, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("relpath", f"{ID} saved meanwhile.cbz"), ("bytes", 99), ("mtime_ns", 99)],
+)
+def test_a_row_indexed_again_while_the_scan_looks_is_kept(
+    library: Library, monkeypatch: pytest.MonkeyPatch, column: str, value: object
 ) -> None:
+    library.put("1 kept.cbz")
+    library.scan()
     library.sql("INSERT INTO app_library_item VALUES (?, ?, 1, 1, NULL, 't')", ID, LAYOUTS[0])
+    real = index.library_file
 
-    def downloaded_meanwhile(*_args: object, **_kwargs: object) -> None:
-        library.sql("UPDATE app_library_item SET relpath = ?", f"{ID} saved meanwhile.cbz")
+    def downloaded_meanwhile(library_path: Path, item: LibraryItem, **kwargs: bool) -> None:
+        if item.gallery_id != ID:
+            return real(library_path, item, **kwargs)
+        library.sql(f"UPDATE app_library_item SET {column} = ? WHERE gallery_id = ?", value, ID)
         return None
 
     monkeypatch.setattr(index, "library_file", downloaded_meanwhile)
     assert library.scan()["removed"] == 0
-    assert [row[1] for row in library.rows()] == [f"{ID} saved meanwhile.cbz"]
+    assert len(library.rows()) == 2
+
+
+def test_a_malformed_row_is_pruned(library: Library) -> None:
+    library.put("1 kept.cbz")
+    library.scan()
+    library.sql("INSERT INTO app_library_item VALUES (?, ?, 'big', 1, NULL, 't')", ID, LAYOUTS[0])
+    assert library.scan()["removed"] == 1
+    assert [row[0] for row in library.rows()] == [1]
 
 
 def item(relpath: str, gallery_id: int = ID) -> LibraryItem:
@@ -320,6 +418,15 @@ def test_library_file_refuses_a_stored_path_no_layout_makes_even_when_a_file_is_
     target.write_bytes(b"x")
     assert library_file(library.path, item(relpath), follow_symlinks=True) is None
     assert "library file refused" in caplog.text
+
+
+def test_library_file_is_none_for_a_nul_in_the_stored_path(library: Library) -> None:
+    assert library_file(library.path, item(f"{ID} a\x00b.cbz"), follow_symlinks=True) is None
+
+
+def test_library_file_is_none_when_its_folder_became_a_file(library: Library) -> None:
+    library.put("300000")
+    assert library_file(library.path, item(LAYOUTS[1]), follow_symlinks=True) is None
 
 
 def test_library_file_is_none_for_a_file_gone_or_a_link(library: Library, tmp_path: Path) -> None:
@@ -396,3 +503,18 @@ def test_a_linked_cbz_is_not_indexed_and_not_warned_about(
     assert library.rows() == []
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert "the cbz is not a regular file" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "name", ["300000 a:b.cbz", os.fsdecode(b"300000 caf\xe9.cbz")], ids=["colon", "not utf-8"]
+)
+def test_a_cbz_name_the_index_refuses_is_not_written_and_never_raises(
+    library: Library, name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    path = library.path / name
+    path.write_bytes(b"x")
+    record_file(library.engine, library.path, path, ID, 1, saved=False)
+    assert library.rows() == []
+    assert "the cbz name is not one the library indexes id=300000" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

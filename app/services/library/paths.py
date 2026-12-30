@@ -19,6 +19,7 @@ from pathlib import Path
 from app.core.files import LinkLoopError, resolves_inside
 from app.core.logging import fields_text
 from app.services.library import LibraryError
+from app.services.nhentai.validation import MAX_DIGITS, is_gallery_id
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ RUST_FORBIDDEN = frozenset('\\/:*?"<>|\t\n')
 # Also removed: other control characters and the bidi overrides that can disguise a name.
 EXTRA_FORBIDDEN = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 ZWJ = "\u200d"
+CBZ_NAME = re.compile(rf"([1-9][0-9]{{0,{MAX_DIGITS - 1}}}) .*\.cbz", re.DOTALL)
 
 
 def _extends_cluster(char: str) -> bool:
@@ -154,6 +156,24 @@ def existing_cbz(folder: Path, gallery_id: int) -> Path | None:
     except FileNotFoundError:
         return None
     return None
+
+
+def indexable_cbz_id(name: str) -> int | None:
+    """The gallery id of a `{id} {title}.cbz` name the library index may store: UTF-8, with no
+    character Rust removed and no NUL, so it can never change the path it is joined to.
+
+    Stricter than existing_cbz on purpose: a download still skips a hand-named `{id} a:b.cbz`,
+    as Rust did, but it is not indexed.
+    """
+    match = CBZ_NAME.fullmatch(name)
+    if match is None or "\x00" in name or any(char in RUST_FORBIDDEN for char in name):
+        return None
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    gallery_id = int(match[1])
+    return gallery_id if is_gallery_id(gallery_id) else None
 
 
 def warn_rust_files_beside(library: Path) -> None:

@@ -8,6 +8,7 @@ size declared and fails the CRC check on a member that holds more.
 # Standard library
 import errno
 import logging
+import lzma
 import os
 import stat
 import zipfile
@@ -29,8 +30,14 @@ log = logging.getLogger(__name__)
 # The types a page can be, from its extension; never guessed from the bytes or the platform.
 MEDIA_TYPES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
 UNREADABLE = "cover not read"
-# O_NOFOLLOW where the platform has it: a cbz swapped for a link after the check is refused.
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+# Where the platform has them: O_NOFOLLOW refuses a cbz swapped for a link after the check,
+# O_NONBLOCK keeps one swapped for a FIFO from holding a worker thread.
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
 
 
 class NotInLibraryError(Exception):
@@ -110,9 +117,13 @@ def read_cover(
         try:
             with zipfile.ZipFile(file) as archive:
                 media_type, data = _first_page(archive, gallery_id)
+        except NoCoverError as error:
+            budgeted(log, UNREADABLE, "%s id=%d reason=%s", UNREADABLE, gallery_id, error)
+            raise
         except (
             zipfile.BadZipFile,
             zlib.error,
+            lzma.LZMAError,
             EOFError,
             NotImplementedError,
             RuntimeError,
@@ -120,10 +131,11 @@ def read_cover(
             budgeted(
                 log,
                 UNREADABLE,
-                "%s id=%d error_type=%s",
+                "%s id=%d error_type=%s error=%s",
                 UNREADABLE,
                 gallery_id,
                 type(error).__name__,
+                error,
             )
             raise NoCoverError(f"gallery {gallery_id}'s cbz could not be read") from None
     return Cover(etag, media_type, data)

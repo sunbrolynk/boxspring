@@ -20,7 +20,7 @@ class Root(Answer):
 
 
 class LibraryTotals(Answer):
-    """What the library index holds: galleries with a cbz and their bytes."""
+    """What the library index holds: the indexed galleries and the sizes recorded for them."""
 
     galleries: int
     bytes: int

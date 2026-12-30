@@ -146,7 +146,7 @@
       },
       "LibraryTotals": {
         "additionalProperties": false,
-        "description": "What the library index holds: galleries with a cbz and their bytes.",
+        "description": "What the library index holds: the indexed galleries and the sizes recorded for them.",
         "properties": {
           "bytes": {
             "title": "Bytes",

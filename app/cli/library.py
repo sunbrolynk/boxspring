@@ -3,12 +3,13 @@
 # Standard library
 import argparse
 import logging
+from collections import Counter
 
 # Internal
 from app.cli.shared import EXIT_SETUP, SETUP_ERRORS, open_store
 from app.core.config import Settings
 from app.core.logging import log_failure, operation
-from app.services.library.index import scan_library
+from app.services.library.index import ScanRefusedError, scan_library
 from app.services.runs.execute import RunOutcome
 
 log = logging.getLogger("app.cli")
@@ -25,13 +26,16 @@ def add_parser(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") 
 
 
 def library_command(args: argparse.Namespace, loaded: Settings) -> int:
-    """The scan as one operation whose end line carries its counts; Ctrl+C exits 130."""
+    """The scan as one operation whose end line carries its counts, also when it stopped part
+    way; Ctrl+C exits 130.
+    """
+    counts: Counter[str] = Counter()
     try:
         with operation(f"library {args.action}", "cli", logger=log) as op:
             try:
                 with open_store(loaded, lock=False) as (engine, service):
-                    counts = scan_library(engine, service.current)
-            except SETUP_ERRORS as error:
+                    scan_library(engine, service.current, counts)
+            except (*SETUP_ERRORS, ScanRefusedError) as error:
                 op.set(error_type=type(error).__name__)
                 op.failed(str(error))
                 return EXIT_SETUP
@@ -39,16 +43,9 @@ def library_command(args: argparse.Namespace, loaded: Settings) -> int:
                 log_failure(log, f"library {args.action} failed", error, exc_info=True)
                 op.failed("unexpected error")
                 return RunOutcome.CRASHED.exit_code
-            op.set(**counts)
+            finally:
+                op.set(**counts)
     except KeyboardInterrupt:
         return RunOutcome.CANCELLED.exit_code
-    print(", ".join(f"{name.replace('_', ' ')} {count}" for name, count in counts.items()))
+    print(", ".join(f"{name} {count}" for name, count in counts.items()))
     return 0
-
-
-def library_setup_failed(args: argparse.Namespace, error: BaseException) -> int:
-    """A failure before the command could start: its start and end lines are logged here."""
-    with operation(f"library {args.action}", "cli", logger=log) as op:
-        op.set(error_type=type(error).__name__)
-        op.failed(str(error))
-    return EXIT_SETUP

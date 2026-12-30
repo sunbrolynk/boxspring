@@ -1,8 +1,6 @@
-"""The library index: app_library_item says which galleries have a cbz in the library and where.
-
-A row is written when a download saves or skips a gallery, and `library scan` reconciles the
-rows with the files. The file is always the truth: every read checks it again, and a row
-whose file is gone or no longer a plain file inside the library is treated as absent.
+"""The library index: app_library_item says which galleries have a cbz in the library and
+where, written by downloads and reconciled by `library scan`. The file is the truth, so check a
+row with library_file before using its path.
 """
 
 # Standard library
@@ -17,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 # Third party
-from sqlalchemy import Connection, Engine, bindparam, delete, select
+from sqlalchemy import Connection, Engine, bindparam, delete, func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -28,7 +26,12 @@ from app.core.logging import budgeted, log_failure
 from app.db.app_models import AppLibraryItem, as_text, utc_now
 from app.db.session import write
 from app.services.library import LibraryError
-from app.services.library.paths import RUST_FORBIDDEN, check_contained, split_folder
+from app.services.library.paths import (
+    CBZ_NAME,
+    check_contained,
+    indexable_cbz_id,
+    split_folder,
+)
 from app.services.nhentai.validation import MAX_DIGITS, is_gallery_id
 
 log = logging.getLogger(__name__)
@@ -36,8 +39,11 @@ log = logging.getLogger(__name__)
 BATCH = 500
 REFUSED = "library file refused"
 _COLUMNS = AppLibraryItem.__table__.c
-_CBZ = re.compile(rf"([1-9][0-9]{{0,{MAX_DIGITS - 1}}}) .*\.cbz", re.DOTALL)
 _FOLDER = re.compile(rf"(0|[1-9][0-9]{{0,{MAX_DIGITS - 1}}})(?:~([1-9][0-9]{{0,{MAX_DIGITS}}}))?")
+
+
+class ScanRefusedError(Exception):
+    """The scan stopped before forgetting anything."""
 
 
 @dataclass(frozen=True)
@@ -60,15 +66,6 @@ class _Found:
     mtime_ns: int
 
 
-def _cbz_id(name: str) -> int | None:
-    """The id of a `{id} {title}.cbz` name with nothing in it that could change the path."""
-    match = _CBZ.fullmatch(name)
-    if match is None or "\x00" in name or any(char in RUST_FORBIDDEN for char in name):
-        return None
-    gallery_id = int(match[1])
-    return gallery_id if is_gallery_id(gallery_id) else None
-
-
 def _folder_ids(name: str) -> range | None:
     """The ids a LIBRARY_SPLIT folder holds: `{id}` holds one, `{lo}~{hi}` holds lo to hi."""
     match = _FOLDER.fullmatch(name)
@@ -82,7 +79,7 @@ def _folder_ids(name: str) -> range | None:
 def _shape_ok(gallery_id: int, relpath: str) -> bool:
     """True when relpath is where some LIBRARY_SPLIT layout puts gallery_id's cbz."""
     *folders, name = relpath.split("/")
-    if _cbz_id(name) != gallery_id or len(folders) > 1:
+    if indexable_cbz_id(name) != gallery_id or len(folders) > 1:
         return False
     return not folders or gallery_id in (_folder_ids(folders[0]) or ())
 
@@ -186,14 +183,20 @@ def record_file(
     *,
     saved: bool,
 ) -> None:
-    """Index the cbz a download just saved or skipped. Never raises for the file system or
-    the database: the gallery's outcome stands, and the failure is a warning.
+    """Index the cbz a download just saved or skipped. Never raises for the file system, the
+    database or a file name: the gallery's outcome stands, and a failure is a warning.
     """
     try:
+        relpath = path.relative_to(library).as_posix()
+        if not _shape_ok(gallery_id, relpath):
+            log.info(
+                "library row not written, the cbz name is not one the library indexes id=%d",
+                gallery_id,
+            )
+            return
         stat = plain_stat(path)
         if stat is None:
             raise FileNotFoundError(errno.ENOENT, "the cbz is gone", str(path))
-        relpath = path.relative_to(library).as_posix()
         with write(engine) as connection:
             _upsert(
                 connection,
@@ -204,7 +207,7 @@ def record_file(
     except FileExistsError:
         # A linked cbz is skipped, as Rust skipped it, but never served from the index.
         log.info("library row not written, the cbz is not a regular file id=%d", gallery_id)
-    except (OSError, SQLAlchemyError) as error:
+    except (OSError, SQLAlchemyError, UnicodeError) as error:
         log_failure(log, "library row not written", error, level=logging.WARNING, id=gallery_id)
 
 
@@ -216,42 +219,70 @@ def _preferred(gallery_id: int, relpath: str, split: int) -> bool:
     return PurePosixPath(relpath).parent == PurePosixPath(folder)
 
 
-def _file(
-    entry: os.DirEntry[str], gallery_id: int, relpath: str, counts: Counter[str]
-) -> Iterator[_Found]:
-    if not entry.is_file(follow_symlinks=False):
+def _file(entry: os.DirEntry[str], relpath: str, counts: Counter[str]) -> _Found | None:
+    """A file named like a cbz, as found; None when the index cannot take it (a link, not a
+    regular file, a name the index refuses), counted as skipped with a warning, and None
+    uncounted when it vanished meanwhile.
+    """
+    gallery_id = indexable_cbz_id(entry.name)
+    if gallery_id is None or not entry.is_file(follow_symlinks=False):
         counts["skipped"] += 1
-        return
-    stat = entry.stat(follow_symlinks=False)
-    yield _Found(gallery_id, relpath, stat.st_size, stat.st_mtime_ns)
+        budgeted(log, REFUSED, "%s name=%r reason=not an indexable cbz", REFUSED, relpath)
+        return None
+    try:
+        stat = entry.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _Found(gallery_id, relpath, stat.st_size, stat.st_mtime_ns)
+
+
+def _folder(library: Path, entry: os.DirEntry[str]) -> list[os.DirEntry[str]]:
+    """The entries of a split folder; ScanRefusedError when it cannot be read, or is a link
+    leading nowhere, as an unmounted disk behind it would be, so its rows are never pruned.
+    """
+    linked = entry.is_symlink()
+    try:
+        with os.scandir(library / entry.name) as inside:
+            return list(inside)
+    except (FileNotFoundError, NotADirectoryError):
+        if not linked:
+            return []
+        problem = "is a link leading nowhere"
+    except OSError as error:
+        problem = f"cannot be read: {error.strerror}"
+    raise ScanRefusedError(
+        f"the library folder {entry.name!r} {problem}; is its disk mounted? Nothing was forgotten"
+    )
 
 
 def _walk(library: Path, follow_symlinks: bool, counts: Counter[str]) -> Iterator[_Found]:
     """Every regular `{id} *.cbz` where some LIBRARY_SPLIT layout puts it: in the library, in
-    `{id}` or in a `{lo}~{hi}` holding its id. Folders follow the download code's link rule;
-    a cbz that is a link, or a folder leading out of the library, is skipped.
+    `{id}` or in a `{lo}~{hi}` holding its id. A cbz that is a link, or a folder the download
+    code would refuse, is skipped.
     """
     with os.scandir(library) as top:
         for entry in top:
-            gallery_id = _cbz_id(entry.name)
-            if gallery_id is not None:
-                yield from _file(entry, gallery_id, entry.name, counts)
+            if CBZ_NAME.fullmatch(entry.name):
+                found = _file(entry, entry.name, counts)
+                if found is not None:
+                    yield found
                 continue
             ids = _folder_ids(entry.name)
-            if ids is None or not entry.is_dir():
+            if ids is None:
                 continue
-            folder = library / entry.name
             try:
-                check_contained(library, folder, follow_symlinks=follow_symlinks)
+                check_contained(library, library / entry.name, follow_symlinks=follow_symlinks)
             except LibraryError as error:
                 counts["skipped"] += 1
-                budgeted(log, REFUSED, "%s folder=%s reason=%s", REFUSED, entry.name, error)
+                budgeted(log, REFUSED, "%s folder=%r reason=%s", REFUSED, entry.name, error)
                 continue
-            with os.scandir(folder) as inside:
-                for file in inside:
-                    gallery_id = _cbz_id(file.name)
-                    if gallery_id is not None and gallery_id in ids:
-                        yield from _file(file, gallery_id, f"{entry.name}/{file.name}", counts)
+            for file in _folder(library, entry):
+                match = CBZ_NAME.fullmatch(file.name)
+                if match is None or int(match[1]) not in ids:
+                    continue
+                found = _file(file, f"{entry.name}/{file.name}", counts)
+                if found is not None:
+                    yield found
 
 
 def _index(engine: Engine, settings: Settings, batch: list[_Found], counts: Counter[str]) -> None:
@@ -309,7 +340,7 @@ def _index(engine: Engine, settings: Settings, batch: list[_Found], counts: Coun
 
 def _prune(engine: Engine, settings: Settings, counts: Counter[str]) -> None:
     """Delete the rows whose file is gone, a batch at a time in gallery id order. A row is
-    deleted only if it still names the path found gone, so a download that indexed the
+    deleted only if it is still exactly the row found gone, so a download that indexed the
     gallery again meanwhile keeps its row.
     """
     library, follow = settings.library_path, settings.follow_folder_symlinks
@@ -333,13 +364,22 @@ def _prune(engine: Engine, settings: Settings, counts: Counter[str]) -> None:
         for row in rows:
             item = _item(dict(row))
             if item is None or library_file(library, item, follow_symlinks=follow) is None:
-                gone.append({"id": row["gallery_id"], "path": row["relpath"]})
+                gone.append(
+                    {
+                        "id": row["gallery_id"],
+                        "path": row["relpath"],
+                        "size": row["bytes"],
+                        "mtime": row["mtime_ns"],
+                    }
+                )
         if gone:
             with write(engine) as connection:
                 removed = connection.execute(
                     delete(AppLibraryItem).where(
                         _COLUMNS.gallery_id == bindparam("id"),
                         _COLUMNS.relpath == bindparam("path"),
+                        _COLUMNS.bytes == bindparam("size"),
+                        _COLUMNS.mtime_ns == bindparam("mtime"),
                     ),
                     gone,
                 )
@@ -349,14 +389,24 @@ def _prune(engine: Engine, settings: Settings, counts: Counter[str]) -> None:
 SCAN_COUNTS = ("found", "added", "updated", "unchanged", "removed", "duplicates", "skipped")
 
 
-def scan_library(engine: Engine, settings: Settings) -> Counter[str]:
+def _indexed(engine: Engine) -> int:
+    with engine.connect() as connection:
+        return connection.execute(select(func.count()).select_from(AppLibraryItem)).scalar_one()
+
+
+def scan_library(
+    engine: Engine, settings: Settings, counts: Counter[str] | None = None
+) -> Counter[str]:
     """Reconcile app_library_item with the cbz files in the library, without touching a file.
 
-    Found files are added or refreshed first, then rows whose file is gone are deleted, so a
-    library folder that cannot be read fails before any row is removed. Memory stays at one
-    batch of rows; each batch is committed on its own, so a stopped scan keeps what it did.
+    Found files are added or refreshed first, then rows whose file is gone are deleted. A
+    library that cannot be read, a split folder that cannot be read or links nowhere, and a
+    library with no cbz while rows exist all raise before any row is removed: an unmounted
+    disk looks exactly like that. Memory stays at one batch of rows; each batch is committed
+    on its own, so a stopped scan keeps what it did, and counts, when given, show it.
     """
-    counts: Counter[str] = Counter({name: 0 for name in SCAN_COUNTS})
+    counts = Counter() if counts is None else counts
+    counts.update({name: 0 for name in SCAN_COUNTS})
     batch: list[_Found] = []
     for found in _walk(settings.library_path, settings.follow_folder_symlinks, counts):
         batch.append(found)
@@ -365,5 +415,10 @@ def scan_library(engine: Engine, settings: Settings) -> Counter[str]:
             batch = []
     if batch:
         _index(engine, settings, batch, counts)
+    if counts["found"] == 0 and (indexed := _indexed(engine)):
+        raise ScanRefusedError(
+            f"found no galleries in the library but {indexed} are indexed; is the drive "
+            "mounted? Nothing was forgotten"
+        )
     _prune(engine, settings, counts)
     return counts
