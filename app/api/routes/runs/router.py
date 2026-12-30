@@ -10,18 +10,24 @@ from fastapi.responses import PlainTextResponse, Response
 # Internal
 from app.api.deps import ReadCaller, RunCaller, RuntimeDep
 from app.api.routes.runs.schemas import (
+    AfterPosition,
     BeforeId,
+    ItemStatusFilter,
     KindFilter,
     LogOffset,
-    PageLimit,
     Run,
     RunCreate,
+    RunGalleryPage,
     RunPage,
     StatusFilter,
 )
-from app.api.schemas import RowId
+from app.api.schemas import PageLimit, RowId
 
 router = APIRouter(prefix="/runs")
+
+
+def _words(listed: str | None) -> list[str] | None:
+    return None if listed is None else listed.split(",")
 
 
 @router.post("", status_code=201, response_model=Run)
@@ -38,12 +44,24 @@ def list_runs(
     status: StatusFilter = None,
     kind: KindFilter = None,
 ) -> dict[str, Any]:
-    return runtime.runs(limit, before, None if status is None else status.split(","), kind)
+    return runtime.runs(limit, before, _words(status), kind)
 
 
 @router.get("/{run_id}", response_model=Run)
 def read_run(runtime: RuntimeDep, _caller: ReadCaller, run_id: RowId) -> dict[str, Any]:
     return runtime.run(run_id)
+
+
+@router.get("/{run_id}/galleries", response_model=RunGalleryPage)
+def list_run_galleries(
+    runtime: RuntimeDep,
+    _caller: ReadCaller,
+    run_id: RowId,
+    status: ItemStatusFilter = None,
+    limit: PageLimit = 50,
+    after_position: AfterPosition = None,
+) -> dict[str, Any]:
+    return runtime.run_galleries(run_id, _words(status), limit, after_position)
 
 
 @router.post("/{run_id}/cancel", response_model=Run)

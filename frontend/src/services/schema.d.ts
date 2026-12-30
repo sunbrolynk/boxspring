@@ -90,6 +90,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/galleries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Galleries */
+        get: operations["list_galleries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries/{gallery_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Gallery */
+        get: operations["read_gallery"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/galleries/{gallery_id}/cover": {
         parameters: {
             query?: never;
@@ -222,6 +256,23 @@ export interface paths {
         put?: never;
         /** Cancel Run */
         post: operations["cancel_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/galleries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Run Galleries */
+        get: operations["list_run_galleries"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -388,6 +439,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Tags */
+        get: operations["list_tags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tokens": {
         parameters: {
             query?: never;
@@ -475,6 +543,90 @@ export interface components {
             code?: string;
             /** Detail */
             detail: string;
+        };
+        /**
+         * GalleryDetail
+         * @description A stored gallery in full: tags are names by tag type, runs the newest that took it.
+         *
+         *     A title, number or date stored as the wrong type is null, as is a media_id the Rust
+         *     version stored as 0; upload_date is RFC 3339 in UTC.
+         */
+        GalleryDetail: {
+            /** Id */
+            id: number;
+            /** Media Id */
+            media_id: number | null;
+            /** Num Favorites */
+            num_favorites: number | null;
+            /** Pages */
+            pages: number | null;
+            /** Runs */
+            runs: components["schemas"]["GalleryRun"][];
+            /** Scanlator */
+            scanlator: string | null;
+            /** Tags */
+            tags: {
+                [key: string]: string[];
+            };
+            /** Title English */
+            title_english: string | null;
+            /** Title Japanese */
+            title_japanese: string | null;
+            /** Title Pretty */
+            title_pretty: string | null;
+            /** Upload Date */
+            upload_date: string | null;
+        };
+        /**
+         * GalleryPage
+         * @description next_cursor is the cursor for the next page with the same filters, sort and order, null
+         *     on the last one.
+         */
+        GalleryPage: {
+            /** Items */
+            items: components["schemas"]["GallerySummary"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /**
+         * GalleryRun
+         * @description A run that took the gallery, with how the gallery went in it.
+         */
+        GalleryRun: {
+            /** Finished At */
+            finished_at: string | null;
+            /** Run Id */
+            run_id: number;
+            /** Status */
+            status: string;
+        };
+        /**
+         * GallerySummary
+         * @description A stored gallery, small enough for a grid: its titles, size, date and key tags.
+         *
+         *     A title, number or date stored as the wrong type is null; upload_date is RFC 3339 in UTC.
+         */
+        GallerySummary: {
+            /** Artists */
+            artists: string[];
+            /** Groups */
+            groups: string[];
+            /** Id */
+            id: number;
+            /** Languages */
+            languages: string[];
+            /** Pages */
+            pages: number | null;
+            /** Parodies */
+            parodies: string[];
+            /** Title English */
+            title_english: string | null;
+            /** Title Japanese */
+            title_japanese: string | null;
+            /** Title Pretty */
+            title_pretty: string | null;
+            /** Upload Date */
+            upload_date: string | null;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -715,6 +867,34 @@ export interface components {
             tags?: string[] | null;
         };
         /**
+         * RunGallery
+         * @description One gallery of a run and how it went; gallery is null while its metadata is not in the
+         *     database.
+         */
+        RunGallery: {
+            /** Error */
+            error: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            gallery: components["schemas"]["GallerySummary"] | null;
+            /** Gallery Id */
+            gallery_id: number;
+            /** Position */
+            position: number;
+            /** Status */
+            status: string;
+        };
+        /**
+         * RunGalleryPage
+         * @description In run order; next_after is the after_position for the next page, null on the last one.
+         */
+        RunGalleryPage: {
+            /** Items */
+            items: components["schemas"]["RunGallery"][];
+            /** Next After */
+            next_after: number | null;
+        };
+        /**
          * RunPage
          * @description Newest first; next_before is the before= for the next page, null on the last one.
          */
@@ -801,6 +981,23 @@ export interface components {
             uptime_seconds: number;
             /** Version */
             version: string;
+        };
+        /** TagCount */
+        TagCount: {
+            /** Galleries */
+            galleries: number;
+            /** Name */
+            name: string;
+            /** Type */
+            type: string;
+        };
+        /**
+         * TagList
+         * @description Most used first; a tag no stored gallery carries is not listed.
+         */
+        TagList: {
+            /** Items */
+            items: components["schemas"]["TagCount"][];
         };
         /**
          * TimeZone
@@ -1121,6 +1318,93 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_galleries: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                /** @description type:name, repeated; a gallery has every one. */
+                tag?: string[] | null;
+                language?: string | null;
+                sort?: "id" | "upload_date" | "pages" | "title";
+                order?: "asc" | "desc";
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GalleryPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    read_gallery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                gallery_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GalleryDetail"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -1527,6 +1811,51 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_run_galleries: {
+        parameters: {
+            query?: {
+                /** @description One or more of pending, started, saved, skipped, not_found, failed, interrupted, comma separated. */
+                status?: string | null;
+                limit?: number;
+                after_position?: number | null;
+            };
+            header?: never;
+            path: {
+                run_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunGalleryPage"];
                 };
             };
             /** @description Validation Error */
@@ -2068,6 +2397,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemInfo"];
+                };
+            };
+            /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_tags: {
+        parameters: {
+            query?: {
+                type?: ("tag" | "artist" | "parody" | "character" | "group" | "language" | "category") | null;
+                q?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["ErrorBody"];
                 };
             };
             /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */

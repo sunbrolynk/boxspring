@@ -23,6 +23,7 @@ from app.services.nhentai.gallery import (
     StoreError,
     fetch_gallery,
     parse_gallery,
+    read_upload_date,
     store_gallery,
 )
 from tests.conftest import ClientFactory, build_rust_db, json_response, load_json, rows
@@ -436,3 +437,30 @@ def test_live_gallery_fetch_stores_a_valid_row(tmp_path: Path) -> None:
     (row,) = rows(tmp_path / "db.sqlite", "SELECT id, media_id, num_pages, page_types FROM Hentai")
     assert row[:3] == (300000, 1563073, 8)
     assert row[3] == "j" * 8
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        ("2020-02-02T05:30:21+00:00", "2020-02-02T05:30:21+00:00"),
+        ("2020-02-02T05:30:21Z", "2020-02-02T05:30:21+00:00"),
+        ("2020-02-02T05:30:21", "2020-02-02T05:30:21+00:00"),
+        ("2020-02-02 05:30:21", "2020-02-02T05:30:21+00:00"),
+        ("2020-02-02T14:30:21+09:00", "2020-02-02T05:30:21+00:00"),
+        ("2020-02-01T20:30:21-09:00", "2020-02-02T05:30:21+00:00"),
+        ("2020-02-02T05:30:21.250+00:00", "2020-02-02T05:30:21.250000+00:00"),
+        ("2020-02-02", "2020-02-02T00:00:00+00:00"),
+        ("yesterday", None),
+        ("", None),
+        ("0001-01-01T00:00:00+01:00", None),
+        (1580621421, None),
+        (20200202, None),
+        (b"2020-02-02", None),
+        (None, None),
+    ],
+)
+def test_a_stored_upload_date_is_read_in_utc_and_none_when_it_is_not_a_date(
+    tokyo_time: None, stored: object, shown: str | None
+) -> None:
+    moment = read_upload_date(stored)
+    assert (None if moment is None else moment.isoformat()) == shown

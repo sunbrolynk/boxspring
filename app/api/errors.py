@@ -28,6 +28,7 @@ from app.services.auth.errors import (
     ThrottledError,
     TwoFactorStateError,
 )
+from app.services.galleries.catalog import CursorError, GalleryNotFoundError
 from app.services.library.cover import NoCoverError, NotInLibraryError
 from app.services.logs.names import LogNotFoundError
 from app.services.logs.retention import LogAccessError, LogInUseError
@@ -71,6 +72,8 @@ STATUSES: dict[type[Exception], int] = {
     LogAccessError: 500,
     NotInLibraryError: 404,
     NoCoverError: 404,
+    GalleryNotFoundError: 404,
+    CursorError: 422,
 }
 
 

@@ -23,6 +23,7 @@ from app.core.files import remove_regular
 from app.core.logging import log_failure, operation
 from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
 from app.db.session import write
+from app.services.galleries.catalog import summaries_of
 from app.services.library.paths import split_folder
 from app.services.logs.names import LogNotFoundError
 from app.services.logs.retention import remove_run_log
@@ -37,6 +38,7 @@ ITEM_STATUS = {"saved": "saved", "skipped": "skipped", "not found": "not_found"}
 COUNTED = ("saved", "skipped", "not_found", "failed")
 FINISHED = ("succeeded", "failed", "cancelled", "interrupted")
 STATUSES = ("queued", "running", *FINISHED)
+ITEM_STATUSES = ("pending", "started", "saved", "skipped", "not_found", "failed", "interrupted")
 
 
 def _options(spec: RunSpec, effective: Settings) -> str:
@@ -262,6 +264,53 @@ def list_runs(
         rows = connection.execute(query).all()
         runs = [_public(connection, row) for row in rows[:limit]]
     return {"runs": runs, "next_before": rows[limit - 1].id if len(rows) > limit else None}
+
+
+def list_items(
+    engine: Engine,
+    run_id: int,
+    statuses: Collection[str] | None,
+    limit: int,
+    after: int | None,
+) -> dict[str, Any] | None:
+    """A page of the run's galleries in run order, or None when there is no such run; gallery
+    is None for a gallery whose metadata is not in the database.
+    """
+    query = (
+        select(
+            AppRunItem.position,
+            AppRunItem.gallery_id,
+            AppRunItem.status,
+            AppRunItem.error,
+            AppRunItem.finished_at,
+        )
+        .where(AppRunItem.run_id == run_id)
+        .order_by(AppRunItem.position)
+        .limit(limit + 1)
+    )
+    if statuses is not None:
+        query = query.where(AppRunItem.status.in_(statuses))
+    if after is not None:
+        query = query.where(AppRunItem.position > after)
+    with engine.connect() as connection:
+        if connection.execute(select(AppRun.id).where(AppRun.id == run_id)).first() is None:
+            return None
+        rows = connection.execute(query).all()
+        stored = summaries_of(connection, [row.gallery_id for row in rows[:limit]])
+    return {
+        "items": [
+            {
+                "gallery_id": row.gallery_id,
+                "position": row.position,
+                "status": row.status,
+                "error": row.error,
+                "finished_at": row.finished_at,
+                "gallery": stored.get(row.gallery_id),
+            }
+            for row in rows[:limit]
+        ],
+        "next_after": rows[limit - 1].position if len(rows) > limit else None,
+    }
 
 
 def requeue_unstarted(engine: Engine, run_id: int) -> None:

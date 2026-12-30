@@ -43,7 +43,13 @@ ClientFactory = Callable[[SecretStr | None, Pacer], NhentaiClient]
 
 
 class NotFoundError(Exception):
-    """No such run, or its log is gone."""
+    """No such run, session or token, or a run's log is gone; code, when set, names which for a
+    client that tests it.
+    """
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class QueueFullError(Exception):
@@ -52,6 +58,10 @@ class QueueFullError(Exception):
 
 class RunStateError(Exception):
     """The run is no longer in a state the request applies to."""
+
+
+def _unknown_run(run_id: int) -> NotFoundError:
+    return NotFoundError(f"run {run_id} not found", "RUN_NOT_FOUND")
 
 
 def default_client(key: SecretStr | None, pacer: Pacer) -> NhentaiClient:
@@ -253,7 +263,15 @@ class Runtime:
     def run(self, run_id: int) -> dict[str, Any]:
         found = store.get_run(self.engine, run_id)
         if found is None:
-            raise NotFoundError(f"run {run_id} not found")
+            raise _unknown_run(run_id)
+        return found
+
+    def run_galleries(
+        self, run_id: int, statuses: Collection[str] | None, limit: int, after: int | None
+    ) -> dict[str, Any]:
+        found = store.list_items(self.engine, run_id, statuses, limit, after)
+        if found is None:
+            raise _unknown_run(run_id)
         return found
 
     def cancel(self, run_id: int) -> dict[str, Any]:
@@ -271,5 +289,5 @@ class Runtime:
         self.run(run_id)
         found = read_run_log(self.settings.current.log_path, run_id, offset)
         if found is None:
-            raise NotFoundError(f"run {run_id} has no log")
+            raise NotFoundError(f"run {run_id} has no log", "RUN_LOG_NOT_FOUND")
         return found

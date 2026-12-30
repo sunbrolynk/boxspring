@@ -8,7 +8,7 @@ image types are stored as single letters, upload_date is RFC 3339 UTC text.
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal, get_args
 
 # Third party
 from sqlalchemy import Engine, delete, insert
@@ -27,7 +27,8 @@ from app.services.nhentai.validation import is_gallery_id, parse_gallery_id
 log = logging.getLogger(__name__)
 
 IMAGE_LETTERS = {"gif": "g", "jpg": "j", "png": "p", "webp": "w"}
-TAG_TYPES = frozenset({"tag", "artist", "parody", "character", "group", "language", "category"})
+TagType = Literal["tag", "artist", "parody", "character", "group", "language", "category"]
+TAG_TYPES = frozenset(get_args(TagType))
 MAX_PAGES = 10_000
 MAX_TEXT = 1024
 MAX_TIMESTAMP = 253_402_300_799  # 9999-12-31T23:59:59Z, the last second datetime can hold
@@ -144,6 +145,22 @@ def parse_gallery(gallery_id: int, data: object) -> GalleryRecord:
         "upload_date": datetime.fromtimestamp(upload_date, UTC).isoformat(),
     }
     return GalleryRecord(hentai=hentai, tags=list(tags.values()))
+
+
+def read_upload_date(value: object) -> datetime | None:
+    """A stored upload_date as an aware UTC datetime, None when it is not text holding a date.
+
+    sqlx read a date without an offset as UTC, so this does too; local time would shift it.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return moment.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
 
 
 def store_gallery(engine: Engine, record: GalleryRecord) -> None:

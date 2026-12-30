@@ -16,7 +16,6 @@ from app.services.logs.reader import MAX_READ_BYTES
 LogPath = Annotated[str, Query(min_length=1, max_length=40)]
 TailBytes = Annotated[int, Query(ge=1, le=MAX_READ_BYTES)]
 Level = Annotated[LevelName | None, Query()]
-Search = Annotated[str | None, Query(min_length=1, max_length=200)]
 Cursor = Annotated[str | None, Query(pattern=r"^[0-9]{1,20}:[0-9]{1,20}$")]
 
 

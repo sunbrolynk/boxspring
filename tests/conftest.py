@@ -5,6 +5,7 @@ import functools
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
@@ -34,6 +35,16 @@ MAGIC = {
     "gif": b"GIF89a\x01\x00\x01\x00",
     "webp": b"RIFF\x24\x00\x00\x00WEBPVP8 ",
 }
+
+
+@pytest.fixture
+def tokyo_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Local time 9 hours ahead of UTC, where reading a naive date as local shifts the day."""
+    monkeypatch.setenv("TZ", "JST-9")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 @pytest.fixture(autouse=True)

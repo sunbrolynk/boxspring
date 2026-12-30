@@ -13,9 +13,11 @@ from pydantic import TypeAdapter, ValidationError
 from app.api.routes.health.schemas import Healthy, Unhealthy
 from app.api.schemas import Answer
 from app.main import build_api
+from app.services.runs import store
 from tests.api.routes.test_account import TOTP, post
 from tests.api.routes.test_logs import SERVER_LINES, make
 from tests.conftest import code
+from tests.galleries import add_gallery
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
 # The untyped serialisation of a returned dict, which a response model must leave unchanged.
@@ -103,6 +105,28 @@ def runs(check: Check) -> None:
     assert last["next_before"] is None
 
 
+def galleries(check: Check) -> None:
+    server, http = check.server, check.server.http
+    token = as_token(server)
+    database = server.settings.database_path
+    add_gallery(database, 1, english=None, upload_date="nonsense", tags=[("artist", "a")])
+    add_gallery(database, 2, japanese="日本語", tags=[("tag", "x"), ("language", "english")])
+    run_id = server.add_run("running")
+    store.add_items(server.engine, run_id, [2, 3], False)
+    store.set_item(server.engine, run_id, 3, "failed", "it broke")
+    listed = check("list_galleries", http.get("/api/galleries?limit=1", headers=token))
+    assert listed["next_cursor"] is not None
+    last = check(
+        "list_galleries", http.get(f"/api/galleries?cursor={listed['next_cursor']}", headers=token)
+    )
+    assert (last["items"][0]["title_english"], last["items"][0]["upload_date"]) == (None, None)
+    detail = check("read_gallery", http.get("/api/galleries/2", headers=token))
+    assert detail["runs"] == [{"run_id": run_id, "status": "pending", "finished_at": None}]
+    page = check("list_run_galleries", http.get(f"/api/runs/{run_id}/galleries", headers=token))
+    assert [item["gallery"] is None for item in page["items"]] == [False, True]
+    check("list_tags", http.get("/api/tags", headers=token))
+
+
 def logs(check: Check) -> None:
     server, http = check.server, check.server.http
     token = as_token(server)
@@ -184,7 +208,7 @@ def tokens(check: Check) -> None:
 
 
 # Accounts last: once two-factor is on, signing in needs a code.
-SCENARIOS = (runs, logs, settings, system, storage, setup, tokens, accounts)
+SCENARIOS = (runs, galleries, logs, settings, system, storage, setup, tokens, accounts)
 
 
 def typed_routes() -> set[str]:

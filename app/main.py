@@ -26,6 +26,7 @@ from app.api import errors
 from app.api.middleware import AuthGate, Guard, HostCheck, WriteOperation
 from app.api.routes.account.router import router as account_router
 from app.api.routes.covers.router import router as covers_router
+from app.api.routes.galleries.router import router as galleries_router
 from app.api.routes.health.router import router as health_router
 from app.api.routes.logs.router import router as logs_router
 from app.api.routes.pages.router import router as pages_router
@@ -35,6 +36,7 @@ from app.api.routes.settings.router import router as settings_router
 from app.api.routes.setup.router import router as setup_router
 from app.api.routes.storage.router import router as storage_router
 from app.api.routes.system.router import router as system_router
+from app.api.routes.tags.router import router as tags_router
 from app.api.routes.tokens.router import router as tokens_router
 from app.core.config import allowed_hosts
 from app.services.auth.passwords import dummy_hash
@@ -59,6 +61,8 @@ ROUTERS = (
     tokens_router,
     covers_router,
     storage_router,
+    galleries_router,
+    tags_router,
 )
 
 
