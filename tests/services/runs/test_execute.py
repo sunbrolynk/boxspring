@@ -4,7 +4,7 @@ import re
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,6 +38,7 @@ class Bench:
     images: ImageClient
     db: Path
     api: Nhentai
+    archived: list[dict[str, Any]] = field(default_factory=list)
 
     def run(
         self,
@@ -51,7 +52,8 @@ class Bench:
         spec = RunSpec(kind, ids=ids)  # type: ignore[arg-type]
         run_id = store.create_run(self.engine, spec, self.settings, "api") if record else None
 
-        def archive_tool(gallery_id: int, **_kwargs: Any) -> Outcome:
+        def archive_tool(gallery_id: int, **kwargs: Any) -> Outcome:
+            self.archived.append(kwargs)
             return archive(gallery_id)
 
         def fetch_tool(_client: object, _engine: object, gallery_id: int) -> bool:
@@ -104,6 +106,13 @@ def bench(tmp_path: Path, clock: FakeClock) -> Iterator[Bench]:
     with client, images:
         yield Bench(engine, settings, client, images, settings.database_path, api)
     engine.dispose()
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_each_gallery_is_archived_under_the_run_it_belongs_to(bench: Bench, record: bool) -> None:
+    _result, run_id = bench.run((1, 2), lambda _gallery_id: Outcome.SAVED, record=record)
+    assert [kwargs["run_id"] for kwargs in bench.archived] == [run_id, run_id]
+    assert (run_id is None) is not record
 
 
 def scripted(**answers: Outcome | BaseException) -> Callable[[int], Outcome]:

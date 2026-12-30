@@ -36,7 +36,7 @@ def prepare(path: Path) -> None:
     prepare_database(path).dispose()
 
 
-HEAD_REVISION = "0004"
+HEAD_REVISION = "0005"
 
 
 def rust_part(entries: list[tuple[object, ...]]) -> list[tuple[object, ...]]:

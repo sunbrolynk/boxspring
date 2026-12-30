@@ -30,6 +30,8 @@ EXPECTED: dict[tuple[str, str], tuple[Scope, bool] | None] = {
     ("GET", "/api/logs"): READ,
     ("GET", "/api/logs/file"): READ,
     ("GET", "/api/logs/download"): READ,
+    ("GET", "/api/galleries/{gallery_id}/cover"): READ,
+    ("GET", "/api/storage"): READ,
     ("DELETE", "/api/logs/file"): SESSION_ADMIN,
     ("GET", "/api/session"): READ,
     ("POST", "/api/runs"): RUN,

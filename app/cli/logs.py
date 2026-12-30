@@ -232,11 +232,3 @@ def logs_command(args: argparse.Namespace, loaded: Settings) -> int:
     except KeyboardInterrupt:
         return RunOutcome.CANCELLED.exit_code
     return 0
-
-
-def logs_setup_failed(args: argparse.Namespace, error: BaseException) -> int:
-    """A failure before the command could start: its start and end lines are logged here."""
-    with operation(f"logs {args.action}", "cli", logger=log) as op:
-        op.set(error_type=type(error).__name__)
-        op.failed(str(error))
-    return EXIT_SETUP

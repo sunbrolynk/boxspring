@@ -76,7 +76,9 @@ class Env:
             {"LIBRARY_PATH": str(library), "DATABASE_PATH": str(db)}, db.parent / "absent.toml"
         )
 
-    def archive(self, gallery_id: int = 300000, **settings: Any) -> Outcome:
+    def archive(
+        self, gallery_id: int = 300000, run_id: int | None = None, **settings: Any
+    ) -> Outcome:
         return archive_gallery(
             gallery_id,
             client=self.client,
@@ -85,7 +87,14 @@ class Env:
             engine=self.engine,
             settings=dataclasses.replace(self.settings, **settings),
             pause=self.pause,
+            run_id=run_id,
         )
+
+    def indexed(self) -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(self.db)) as connection:
+            return connection.execute(
+                "SELECT gallery_id, relpath, bytes, saved_run_id FROM app_library_item"
+            ).fetchall()
 
     def sql(self, statement: str) -> None:
         with closing(sqlite3.connect(self.db)) as connection, connection:
@@ -154,6 +163,39 @@ def test_any_cbz_with_the_id_prefix_is_skipped_with_no_downloads(
     assert env.archive(library_split=0) is Outcome.SAVED
 
 
+def test_a_saved_gallery_is_indexed_under_its_run_and_a_skip_keeps_that_run(env: Env) -> None:
+    assert env.archive(run_id=7) is Outcome.SAVED
+    size = (env.library / RUST_NAME_300000).stat().st_size
+    assert env.indexed() == [(300000, RUST_NAME_300000, size, 7)]
+    assert env.archive(run_id=8) is Outcome.SKIPPED
+    assert env.indexed() == [(300000, RUST_NAME_300000, size, 7)]
+
+
+def test_a_skipped_gallery_without_a_row_gets_one_with_its_folder(env: Env) -> None:
+    split = env.library / "300000~300099"
+    split.mkdir()
+    (split / "300000 an older title.cbz").write_bytes(b"old")
+    assert env.archive(run_id=3, library_split=100) is Outcome.SKIPPED
+    assert env.indexed() == [(300000, "300000~300099/300000 an older title.cbz", 3, None)]
+
+
+def test_an_index_that_cannot_be_written_leaves_the_gallery_saved_with_a_warning(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    def failing(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EIO, "disk on fire")
+
+    monkeypatch.setattr("app.services.library.index.plain_stat", failing)
+    assert env.archive(run_id=7) is Outcome.SAVED
+    assert (env.library / RUST_NAME_300000).is_file()
+    assert env.indexed() == []
+    [warning] = [r for r in caplog.records if "library row not written" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+    assert "gallery download done id=300000 outcome=saved" in caplog.text
+
+
 def test_a_gallery_nhentai_does_not_have_is_not_found_and_nothing_is_written(
     env: Env, api: Api, cdn: FakeCdn
 ) -> None:
@@ -161,6 +203,7 @@ def test_a_gallery_nhentai_does_not_have_is_not_found_and_nothing_is_written(
     assert api.calls == [123]
     assert cdn.requests == []
     assert list(env.library.iterdir()) == []
+    assert env.indexed() == []
 
 
 def test_a_metadata_failure_is_raised_as_the_api_error(env: Env, api: Api, cdn: FakeCdn) -> None:

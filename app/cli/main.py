@@ -14,6 +14,7 @@
     python -m app.cli logs follow [PATH]
     python -m app.cli logs bundle [--out FILE] [--include PATH ...] [--include-security]
     python -m app.cli openapi [--out FILE]
+    python -m app.cli library scan
 
 metadata fills the database with gallery metadata; download also builds each gallery's
 cbz in the library, fetching metadata first when it is not in the database. Both print
@@ -30,6 +31,9 @@ Ctrl+C, and bundle writes a redacted zip for a bug report, owner-only and never 
 existing file. A download that logged a warning or error ends with where the last one is,
 for example `see runs/12.log:340`. openapi prints the web API's OpenAPI document, or writes
 it to FILE, built from the code alone without settings, a database or the network.
+library scan indexes the cbz files already in the library: it adds the ones found, refreshes
+changed ones and forgets ones gone, never touching a file, works while the server runs, and
+forgets nothing when it finds no cbz at all. A download indexes what it saves on its own.
 Exit codes:
 
     0  no gallery failed (a gallery nhentai does not have is not a failure),
@@ -42,13 +46,15 @@ Exit codes:
        a download while another download or the server uses the same database,
        for serve a HOST or PORT it cannot listen on or something other than a regular
        file where the setup code goes, or for user no terminal to ask
-       the password on without --password-stdin, or for openapi a FILE it cannot write
+       the password on without --password-stdin, for openapi a FILE it cannot write,
+       or for library scan a library or split folder that cannot be read, or a library with
+       no cbz while galleries are indexed
     3  an unexpected error, including a server whose app failed to start
     130  stopped with Ctrl+C before it was done; queued page downloads are dropped;
        also how logs follow is stopped
 
-serve exits 0 when it is stopped, Ctrl+C included. user, token, logs and openapi exit 0 when
-done.
+serve exits 0 when it is stopped, Ctrl+C included. user, token, logs, openapi and library
+exit 0 when done.
 """
 
 # Standard library
@@ -56,7 +62,8 @@ import argparse
 from collections.abc import Sequence
 
 # Internal
-from app.cli import accounts, logs, openapi, runs, serve
+from app.cli import accounts, library, logs, openapi, runs, serve
+from app.cli.shared import setup_failed
 from app.core.config import ConfigError, load_settings
 from app.core.logging import Op, bound, configure_logging
 from app.services.runs.execute import RunOutcome
@@ -72,6 +79,7 @@ def _parser() -> argparse.ArgumentParser:
     accounts.add_parsers(commands)
     logs.add_parser(commands)
     openapi.add_parser(commands)
+    library.add_parser(commands)
     return parser
 
 
@@ -81,8 +89,8 @@ def _early_failure(
     """A failure before the command could log its start: both lines are logged here."""
     if args.command in accounts.COMMANDS:
         return accounts.account_setup_failed(args, error)
-    if args.command in logs.COMMANDS:
-        return logs.logs_setup_failed(args, error)
+    if args.command in (*logs.COMMANDS, *library.COMMANDS):
+        return setup_failed(args, error)
     if spec is None:
         return serve.server_failed(error, RunOutcome.SETUP_FAILED, announced=False)
     return runs.run_failed(spec, event, error, RunOutcome.SETUP_FAILED)
@@ -128,6 +136,8 @@ def _command(args: argparse.Namespace, spec: RunSpec | None) -> int:
         return accounts.account_command(args, loaded)
     if args.command in logs.COMMANDS:
         return logs.logs_command(args, loaded)
+    if args.command in library.COMMANDS:
+        return library.library_command(args, loaded)
     if spec is None:
         return serve.serve(loaded)
     return runs.run_command(spec, loaded)

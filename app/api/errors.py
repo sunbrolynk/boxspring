@@ -28,6 +28,7 @@ from app.services.auth.errors import (
     ThrottledError,
     TwoFactorStateError,
 )
+from app.services.library.cover import NoCoverError, NotInLibraryError
 from app.services.logs.names import LogNotFoundError
 from app.services.logs.retention import LogAccessError, LogInUseError
 from app.services.runs.spec import TooManyIdsError
@@ -68,6 +69,8 @@ STATUSES: dict[type[Exception], int] = {
     LogNotFoundError: 404,
     LogInUseError: 409,
     LogAccessError: 500,
+    NotInLibraryError: 404,
+    NoCoverError: 404,
 }
 
 
