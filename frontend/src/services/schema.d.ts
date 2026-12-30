@@ -90,6 +90,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/galleries/{gallery_id}/cover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Cover */
+        get: operations["read_cover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/health": {
         parameters: {
             query?: never;
@@ -337,6 +354,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Storage */
+        get: operations["read_storage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system": {
         parameters: {
             query?: never;
@@ -463,6 +497,16 @@ export interface components {
          * @enum {string}
          */
         KeyState: "none" | "unverified" | "valid" | "rejected";
+        /**
+         * LibraryTotals
+         * @description What the library index holds: the indexed galleries and the sizes recorded for them.
+         */
+        LibraryTotals: {
+            /** Bytes */
+            bytes: number;
+            /** Galleries */
+            galleries: number;
+        };
         /**
          * LogFile
          * @description A file in the log folder; run_id is set for a run's log only.
@@ -594,6 +638,25 @@ export interface components {
             recovery_codes: string[];
         };
         /**
+         * Root
+         * @description One folder's disk; the sizes are null when it could not be read.
+         */
+        Root: {
+            /** Free */
+            free: number | null;
+            /**
+             * Name
+             * @enum {string}
+             */
+            name: "library" | "database" | "logs";
+            /** Same As */
+            same_as: ("library" | "database" | "logs") | null;
+            /** Total */
+            total: number | null;
+            /** Used */
+            used: number | null;
+        };
+        /**
          * Run
          * @description A run with its counts so far; source and options are its stored JSON, null when that
          *     is unreadable.
@@ -721,6 +784,12 @@ export interface components {
         SetupState: {
             /** Needed */
             needed: boolean;
+        };
+        /** Storage */
+        Storage: {
+            library: components["schemas"]["LibraryTotals"];
+            /** Roots */
+            roots: components["schemas"]["Root"][];
         };
         /** SystemInfo */
         SystemInfo: {
@@ -1048,6 +1117,58 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    read_cover: {
+        parameters: {
+            query?: never;
+            header?: {
+                "if-none-match"?: string | null;
+            };
+            path: {
+                gallery_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The first page of the gallery's cbz. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/gif": string;
+                    "image/jpeg": string;
+                    "image/png": string;
+                    "image/webp": string;
+                };
+            };
+            /** @description The If-None-Match header already names this cover. */
+            304: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1889,6 +2010,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    read_storage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Storage"];
                 };
             };
             /** @description Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead. */
