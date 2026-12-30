@@ -84,7 +84,7 @@ def _matches(if_none_match: str | None, etag: str) -> bool:
     return "*" in tags or etag in tags
 
 
-def _first_page(archive: zipfile.ZipFile, gallery_id: int) -> tuple[str, bytes]:
+def _first_page(archive: zipfile.ZipFile, gallery_id: int, size: int) -> tuple[str, bytes]:
     for ext, media_type in MEDIA_TYPES.items():
         try:
             info = archive.getinfo(page_name(gallery_id, 1, ext))
@@ -92,6 +92,8 @@ def _first_page(archive: zipfile.ZipFile, gallery_id: int) -> tuple[str, bytes]:
             continue
         if info.compress_type not in UNPACKED:
             raise NoCoverError(f"gallery {gallery_id}'s first page uses an unknown compression")
+        if not 0 <= info.header_offset < size:
+            raise NoCoverError(f"gallery {gallery_id}'s first page lies outside the cbz")
         if info.file_size > MAX_IMAGE_BYTES:
             raise NoCoverError(f"gallery {gallery_id}'s first page is over {MAX_IMAGE_BYTES} bytes")
         with archive.open(info) as member:
@@ -134,14 +136,16 @@ def read_cover(
             return Cover(etag, "", None)
         try:
             with zipfile.ZipFile(file) as archive:
-                media_type, data = _first_page(archive, gallery_id)
+                media_type, data = _first_page(archive, gallery_id, found.st_size)
         except NoCoverError as error:
             budgeted(log, UNREADABLE, "%s id=%d reason=%s", UNREADABLE, gallery_id, error)
             raise
         except UNREADABLE_ERRORS as error:
-            # A decoder's OSError has no errno; one from the disk has, and stays a logged 500.
-            if isinstance(error, OSError) and error.errno is not None:
-                log_failure(log, "cover read failed", error, id=gallery_id)
+            # zipfile hides a disk error behind BadZipFile, a decoder's OSError has no errno, and
+            # EINVAL is a seek the archive asked for; only the disk's own errors stay a 500.
+            cause = error if isinstance(error, OSError) else error.__context__
+            if isinstance(cause, OSError) and cause.errno not in (None, errno.EINVAL):
+                log_failure(log, "cover read failed", cause, id=gallery_id)
                 raise
             budgeted(
                 log,

@@ -284,12 +284,31 @@ def broken(kind: str) -> bytes:
         start = member_start(data) + 4
         data[start : start + 16] = bytes(byte ^ 0x5A for byte in data[start : start + 16])
     elif kind == "name":
-        # Flag bit 11 still says UTF-8, but the name's bytes no longer are.
+        # Flag bit 11 says UTF-8, but the name's bytes are not.
         data[:] = data.replace("\u00e9".encode(), b"\xff\xfe")
     elif kind == "encrypted":
         for offset in (6, central + 8):
             struct.pack_into("<H", data, offset, 1)
+    elif kind == "moved":
+        # The end record puts the central directory 1000 bytes on, so the page starts before byte 0.
+        end = data.rfind(b"PK\x05\x06")
+        struct.pack_into("<I", data, end + 16, central + 1000)
+    elif kind in ("zip64", "at end"):
+        data[:] = zip64_offset(data, central, 2**62 if kind == "zip64" else None)
     return bytes(data)
+
+
+def zip64_offset(data: bytearray, central: int, offset: int | None) -> bytearray:
+    """data with the page's offset moved into a zip64 extra field; None puts it at the end."""
+    name_length = struct.unpack_from("<H", data, central + 28)[0]
+    struct.pack_into("<I", data, central + 42, 0xFFFFFFFF)
+    field = central + 46 + name_length
+    data[field:field] = struct.pack("<HHQ", 1, 8, 0)
+    struct.pack_into("<H", data, central + 30, 12)
+    end = data.rfind(b"PK\x05\x06")
+    struct.pack_into("<I", data, end + 12, struct.unpack_from("<I", data, end + 12)[0] + 12)
+    struct.pack_into("<Q", data, field + 4, len(data) if offset is None else offset)
+    return data
 
 
 @pytest.mark.parametrize(
@@ -302,6 +321,9 @@ def broken(kind: str) -> bytes:
         ("name", "error_type=UnicodeDecodeError "),
         ("unsupported", "reason=gallery 300000's first page uses an unknown compression"),
         ("encrypted", "error_type=RuntimeError "),
+        ("moved", "reason=gallery 300000's first page lies outside the cbz"),
+        ("zip64", "reason=gallery 300000's first page lies outside the cbz"),
+        ("at end", "reason=gallery 300000's first page lies outside the cbz"),
     ],
 )
 def test_a_first_page_that_cannot_be_unpacked_is_no_cover_and_a_warning(
@@ -325,15 +347,39 @@ def test_a_cbz_cut_short_while_it_is_read_is_no_cover(
     assert "cover not read id=300000 error_type=EOFError" in caplog.text
 
 
-def test_a_disk_error_while_reading_a_cover_is_a_logged_500(
+def failing(code: int) -> object:
+    def read(*_args: object) -> bytes:
+        raise OSError(code, os.strerror(code))
+
+    return read
+
+
+class FailingDisk(io.BufferedReader):
+    def read(self, *_args: object) -> bytes:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+def test_a_seek_the_archive_asked_for_is_no_cover(
     server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", failing(errno.EINVAL))
+    assert_refused(server, "NO_COVER")
+    assert "cover not read id=300000 error_type=OSError" in caplog.text
 
-    def failing(*_args: object) -> bytes:
-        raise OSError(errno.EIO, "Input/output error")
 
-    monkeypatch.setattr(zipfile.ZipExtFile, "read", failing)
+@pytest.mark.parametrize("where", ["opening", "reading"])
+def test_a_disk_error_while_reading_a_cover_is_a_logged_500(
+    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, where: str
+) -> None:
+    put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
+    if where == "opening":
+        # zipfile answers this one with BadZipFile, the disk's error behind it.
+        monkeypatch.setattr(
+            os, "fdopen", lambda descriptor, _mode: FailingDisk(io.FileIO(descriptor, "rb"))
+        )
+    else:
+        monkeypatch.setattr(zipfile.ZipExtFile, "read", failing(errno.EIO))
     # Its own client, so the 500 is answered instead of raised into the test.
     http = TestClient(server.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
     response = http.get(COVER, headers={"Authorization": f"Bearer {server.token}"})
