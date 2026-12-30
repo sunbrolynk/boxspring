@@ -5,7 +5,6 @@ import logging
 import shutil
 import sqlite3
 import tempfile
-import time
 import zipfile
 from collections.abc import Iterator
 from contextlib import closing
@@ -225,6 +224,7 @@ def test_a_metadata_failure_is_raised_as_the_api_error(env: Env, api: Api, cdn: 
         "page_types = 'jjjjjjjjj'",
         "num_pages = 0, page_types = ''",
         "upload_date = 'yesterday'",
+        "upload_date = '0001-01-01T00:00:00+01:00'",
         "title_pretty = x'41'",
         "scanlator = x'41'",
     ],
@@ -261,16 +261,6 @@ def test_a_row_still_unusable_after_the_fresh_fetch_fails_the_gallery(
         env.archive()
     assert fetched == [300000]
     assert cdn.requests == []
-
-
-@pytest.fixture
-def tokyo_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Local time 9 hours ahead of UTC, where reading a naive date as local shifts the day."""
-    monkeypatch.setenv("TZ", "JST-9")
-    time.tzset()
-    yield
-    monkeypatch.undo()
-    time.tzset()
 
 
 @pytest.mark.parametrize(

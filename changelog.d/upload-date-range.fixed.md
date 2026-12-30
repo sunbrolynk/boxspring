@@ -1,0 +1,1 @@
+- **A stored upload date at the very edge of the calendar no longer crashes a download run.** A date such as `0001-01-01T00:00:00+01:00`, which falls before year 1 once moved to UTC, ended the whole run as a crash and the galleries after it were not tried. It is now treated like any other unreadable date: that gallery's metadata is fetched again once.

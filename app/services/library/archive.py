@@ -6,7 +6,7 @@ import logging
 import threading
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 # Third party
@@ -33,7 +33,13 @@ from app.services.library.paths import (
     work_folder,
 )
 from app.services.nhentai.client import ImageClient, NhentaiClient
-from app.services.nhentai.gallery import IMAGE_LETTERS, MAX_PAGES, StoreError, fetch_gallery
+from app.services.nhentai.gallery import (
+    IMAGE_LETTERS,
+    MAX_PAGES,
+    StoreError,
+    fetch_gallery,
+    read_upload_date,
+)
 from app.services.nhentai.validation import is_gallery_id
 
 log = logging.getLogger(__name__)
@@ -90,14 +96,9 @@ def _checked(gallery_id: int, row: dict[str, object], tags: list[tuple[str, str]
     titles = [row[key] for key in ("title_english", "title_japanese", "title_pretty", "scanlator")]
     if not all(t is None or (isinstance(t, str) and encodes_as_utf8(t)) for t in titles):
         raise BadRowError("a title or the scanlator is not valid text")
-    try:
-        upload_date = datetime.fromisoformat(str(row["upload_date"]))
-    except ValueError:
-        raise BadRowError("invalid upload_date") from None
-    # sqlx read a date without an offset as UTC; local time would shift Year/Month/Day.
-    if upload_date.tzinfo is None:
-        upload_date = upload_date.replace(tzinfo=UTC)
-    upload_date = upload_date.astimezone(UTC)
+    upload_date = read_upload_date(str(row["upload_date"]))
+    if upload_date is None:
+        raise BadRowError("invalid upload_date")
     english, japanese, pretty, scanlator = (t if isinstance(t, str) else None for t in titles)
     return StoredGallery(
         gallery_id=gallery_id,

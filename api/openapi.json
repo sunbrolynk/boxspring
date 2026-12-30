@@ -100,6 +100,305 @@
         "title": "ErrorBody",
         "type": "object"
       },
+      "GalleryDetail": {
+        "additionalProperties": false,
+        "description": "A stored gallery in full: tags are names by tag type, runs the newest that took it.\n\nA value the database holds in a form that cannot be read is null, as is a media_id the\nRust version stored as 0; upload_date is RFC 3339 in UTC.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "media_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Id"
+          },
+          "num_favorites": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Num Favorites"
+          },
+          "pages": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/GalleryRun"
+            },
+            "title": "Runs",
+            "type": "array"
+          },
+          "scanlator": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scanlator"
+          },
+          "tags": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Tags",
+            "type": "object"
+          },
+          "title_english": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title English"
+          },
+          "title_japanese": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Japanese"
+          },
+          "title_pretty": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Pretty"
+          },
+          "upload_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upload Date"
+          }
+        },
+        "required": [
+          "id",
+          "title_english",
+          "title_japanese",
+          "title_pretty",
+          "scanlator",
+          "pages",
+          "upload_date",
+          "num_favorites",
+          "media_id",
+          "tags",
+          "runs"
+        ],
+        "title": "GalleryDetail",
+        "type": "object"
+      },
+      "GalleryPage": {
+        "additionalProperties": false,
+        "description": "next_cursor is the cursor for the next page with the same filters, sort and order, null\non the last one.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/GallerySummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "GalleryPage",
+        "type": "object"
+      },
+      "GalleryRun": {
+        "additionalProperties": false,
+        "description": "A run that took the gallery, with how the gallery went in it.",
+        "properties": {
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "status",
+          "finished_at"
+        ],
+        "title": "GalleryRun",
+        "type": "object"
+      },
+      "GallerySummary": {
+        "additionalProperties": false,
+        "description": "A stored gallery, small enough for a grid: its titles, size, date and key tags.\n\nA value the database holds in a form that cannot be read is null; upload_date is RFC 3339\nin UTC.",
+        "properties": {
+          "artists": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Artists",
+            "type": "array"
+          },
+          "groups": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "languages": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Languages",
+            "type": "array"
+          },
+          "pages": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages"
+          },
+          "parodies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Parodies",
+            "type": "array"
+          },
+          "title_english": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title English"
+          },
+          "title_japanese": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Japanese"
+          },
+          "title_pretty": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Pretty"
+          },
+          "upload_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upload Date"
+          }
+        },
+        "required": [
+          "id",
+          "title_english",
+          "title_japanese",
+          "title_pretty",
+          "pages",
+          "upload_date",
+          "artists",
+          "groups",
+          "parodies",
+          "languages"
+        ],
+        "title": "GallerySummary",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -785,6 +1084,96 @@
         "title": "RunCreate",
         "type": "object"
       },
+      "RunGallery": {
+        "additionalProperties": false,
+        "description": "One gallery of a run and how it went; gallery is null while its metadata is not in the\ndatabase.",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "gallery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GallerySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gallery_id": {
+            "title": "Gallery Id",
+            "type": "integer"
+          },
+          "position": {
+            "title": "Position",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "gallery_id",
+          "position",
+          "status",
+          "error",
+          "finished_at",
+          "gallery"
+        ],
+        "title": "RunGallery",
+        "type": "object"
+      },
+      "RunGalleryPage": {
+        "additionalProperties": false,
+        "description": "In run order; next_after is the after_position for the next page, null on the last one.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunGallery"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_after": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After"
+          }
+        },
+        "required": [
+          "items",
+          "next_after"
+        ],
+        "title": "RunGalleryPage",
+        "type": "object"
+      },
       "RunPage": {
         "additionalProperties": false,
         "description": "Newest first; next_before is the before= for the next page, null on the last one.",
@@ -1039,6 +1428,48 @@
           "timezone"
         ],
         "title": "SystemInfo",
+        "type": "object"
+      },
+      "TagCount": {
+        "additionalProperties": false,
+        "properties": {
+          "galleries": {
+            "title": "Galleries",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "galleries"
+        ],
+        "title": "TagCount",
+        "type": "object"
+      },
+      "TagList": {
+        "additionalProperties": false,
+        "description": "Most used first; a tag no stored gallery carries is not listed.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TagCount"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "TagList",
         "type": "object"
       },
       "TimeZone": {
@@ -1685,6 +2116,248 @@
           }
         ],
         "summary": "Disable Two Factor"
+      }
+    },
+    "/api/galleries": {
+      "get": {
+        "operationId": "list_galleries",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "description": "type:name, repeated; a gallery has every one.",
+            "in": "query",
+            "name": "tag",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 1034,
+                    "pattern": "^(?:artist|category|character|group|language|parody|tag):.+$",
+                    "type": "string"
+                  },
+                  "maxItems": 20,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "type:name, repeated; a gallery has every one.",
+              "title": "Tag"
+            }
+          },
+          {
+            "in": "query",
+            "name": "language",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Language"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "id",
+              "enum": [
+                "id",
+                "upload_date",
+                "pages",
+                "title"
+              ],
+              "title": "Sort",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "desc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GalleryPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorBody"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "List Galleries"
+      }
+    },
+    "/api/galleries/{gallery_id}": {
+      "get": {
+        "operationId": "read_gallery",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gallery_id",
+            "required": true,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "Gallery Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GalleryDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorBody"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Read Gallery"
       }
     },
     "/api/galleries/{gallery_id}/cover": {
@@ -2441,6 +3114,121 @@
         "summary": "Cancel Run"
       }
     },
+    "/api/runs/{run_id}/galleries": {
+      "get": {
+        "operationId": "list_run_galleries",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "Run Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "One or more of pending, started, saved, skipped, not_found, failed, interrupted, comma separated.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^(?:pending|started|saved|skipped|not_found|failed|interrupted)(?:,(?:pending|started|saved|skipped|not_found|failed|interrupted))*$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "One or more of pending, started, saved, skipped, not_found, failed, interrupted, comma separated.",
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_position",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Position"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGalleryPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorBody"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "List Run Galleries"
+      }
+    },
     "/api/runs/{run_id}/log": {
       "get": {
         "operationId": "read_run_log",
@@ -3123,6 +3911,116 @@
           }
         ],
         "summary": "System"
+      }
+    },
+    "/api/tags": {
+      "get": {
+        "operationId": "list_tags",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "tag",
+                    "artist",
+                    "parody",
+                    "character",
+                    "group",
+                    "language",
+                    "category"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorBody"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "List Tags"
       }
     },
     "/api/tokens": {

@@ -8,22 +8,27 @@ from fastapi import Query
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
 # Internal
-from app.api.schemas import Answer
+from app.api.schemas import Answer, GallerySummary
 from app.core.validation import MAX_SQLITE_INTEGER
 from app.services.runs.spec import RunKind
-from app.services.runs.store import STATUSES
+from app.services.runs.store import ITEM_STATUSES, STATUSES
 
-PageLimit = Annotated[int, Query(ge=1, le=200)]
 BeforeId = Annotated[int | None, Query(ge=1, le=MAX_SQLITE_INTEGER)]
+AfterPosition = Annotated[int | None, Query(ge=0, le=MAX_SQLITE_INTEGER)]
 LogOffset = Annotated[int, Query(ge=0)]
-_STATUS = f"(?:{'|'.join(STATUSES)})"
-StatusFilter = Annotated[
-    str | None,
-    Query(
-        pattern=rf"^{_STATUS}(?:,{_STATUS})*$",
-        description=f"One or more of {', '.join(STATUSES)}, comma separated.",
-    ),
-]
+
+
+def _one_or_more(words: tuple[str, ...]) -> Any:
+    """A query value of one or more of words, comma separated."""
+    word = f"(?:{'|'.join(words)})"
+    return Query(
+        pattern=rf"^{word}(?:,{word})*$",
+        description=f"One or more of {', '.join(words)}, comma separated.",
+    )
+
+
+StatusFilter = Annotated[str | None, _one_or_more(STATUSES)]
+ItemStatusFilter = Annotated[str | None, _one_or_more(ITEM_STATUSES)]
 KindFilter = Annotated[RunKind | None, Query()]
 
 
@@ -64,3 +69,23 @@ class RunPage(Answer):
 
     runs: list[Run]
     next_before: int | None
+
+
+class RunGallery(Answer):
+    """One gallery of a run and how it went; gallery is null while its metadata is not in the
+    database.
+    """
+
+    gallery_id: int
+    position: int
+    status: str
+    error: str | None
+    finished_at: str | None
+    gallery: GallerySummary | None
+
+
+class RunGalleryPage(Answer):
+    """In run order; next_after is the after_position for the next page, null on the last one."""
+
+    items: list[RunGallery]
+    next_after: int | None

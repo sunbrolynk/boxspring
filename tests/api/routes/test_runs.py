@@ -175,12 +175,17 @@ def test_a_status_or_kind_the_runs_do_not_have_is_a_422_listing_the_problem(
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("GET", "/api/runs/9"), ("POST", "/api/runs/9/cancel"), ("GET", "/api/runs/9/log")],
+    [
+        ("GET", "/api/runs/9"),
+        ("POST", "/api/runs/9/cancel"),
+        ("GET", "/api/runs/9/log"),
+        ("GET", "/api/runs/9/galleries"),
+    ],
 )
 def test_an_unknown_run_is_a_404_and_a_bad_id_a_422(server: Server, method: str, path: str) -> None:
     response = server.http.request(method, path)
     assert response.status_code == 404
-    assert response.json() == {"detail": "run 9 not found"}
+    assert response.json() == {"detail": "run 9 not found", "code": "RUN_NOT_FOUND"}
     assert server.http.request(method, path.replace("/9", "/0")).status_code == 422
 
 
@@ -242,7 +247,7 @@ def test_a_run_whose_log_is_missing_or_pruned_answers_404(server: Server) -> Non
     run_id = server.add_run("succeeded")
     missing = server.http.get(f"/api/runs/{run_id}/log")
     assert missing.status_code == 404
-    assert missing.json() == {"detail": f"run {run_id} has no log"}
+    assert missing.json() == {"detail": f"run {run_id} has no log", "code": "RUN_LOG_NOT_FOUND"}
     write_log(server, 77, b"", b"orphan file\n")
     assert server.http.get("/api/runs/77/log").status_code == 404
 
@@ -318,6 +323,8 @@ BIG = 2**63
         ("GET", f"/api/runs?before={BIG}"),
         ("POST", f"/api/runs/{BIG}/cancel"),
         ("GET", f"/api/runs/{BIG}/log"),
+        ("GET", f"/api/runs/{BIG}/galleries"),
+        ("GET", f"/api/runs/1/galleries?after_position={BIG}"),
     ],
 )
 def test_a_run_id_past_sqlites_largest_integer_is_a_422(

@@ -18,9 +18,9 @@ from app.api.routes.logs.schemas import (
     LogLines,
     LogList,
     LogPath,
-    Search,
     TailBytes,
 )
+from app.api.schemas import Search
 from app.services.logs import reader, retention
 
 router = APIRouter(prefix="/logs")
