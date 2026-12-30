@@ -96,7 +96,7 @@ def _checked(gallery_id: int, row: dict[str, object], tags: list[tuple[str, str]
     titles = [row[key] for key in ("title_english", "title_japanese", "title_pretty", "scanlator")]
     if not all(t is None or (isinstance(t, str) and encodes_as_utf8(t)) for t in titles):
         raise BadRowError("a title or the scanlator is not valid text")
-    upload_date = read_upload_date(str(row["upload_date"]))
+    upload_date = read_upload_date(row["upload_date"])
     if upload_date is None:
         raise BadRowError("invalid upload_date")
     english, japanese, pretty, scanlator = (t if isinstance(t, str) else None for t in titles)

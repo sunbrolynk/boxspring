@@ -22,9 +22,8 @@ from app.core.config import ConfigError, Settings, parse_setting
 from app.core.files import remove_regular
 from app.core.logging import log_failure, operation
 from app.db.app_models import AppRun, AppRunItem, as_text, utc_now
-from app.db.models import Hentai
 from app.db.session import write
-from app.services.galleries.catalog import SUMMARY_COLUMNS, summaries
+from app.services.galleries.catalog import summaries_of
 from app.services.library.paths import split_folder
 from app.services.logs.names import LogNotFoundError
 from app.services.logs.retention import remove_run_log
@@ -274,11 +273,8 @@ def list_items(
     limit: int,
     after: int | None,
 ) -> dict[str, Any] | None:
-    """A page of the run's galleries in run order, each with its stored summary, or None when
-    there is no such run.
-
-    gallery is None for a gallery whose metadata is not in the database. after pages on from a
-    position; next_after is the after for the next page, None when this page is the last.
+    """A page of the run's galleries in run order, or None when there is no such run; gallery
+    is None for a gallery whose metadata is not in the database.
     """
     query = (
         select(
@@ -300,10 +296,7 @@ def list_items(
         if connection.execute(select(AppRun.id).where(AppRun.id == run_id)).first() is None:
             return None
         rows = connection.execute(query).all()
-        ids = [row.gallery_id for row in rows[:limit]]
-        stored = summaries(
-            connection, connection.execute(select(*SUMMARY_COLUMNS).where(Hentai.id.in_(ids))).all()
-        )
+        stored = summaries_of(connection, [row.gallery_id for row in rows[:limit]])
     return {
         "items": [
             {

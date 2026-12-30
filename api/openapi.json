@@ -102,7 +102,7 @@
       },
       "GalleryDetail": {
         "additionalProperties": false,
-        "description": "A stored gallery in full: tags are names by tag type, runs the newest that took it.\n\nA value the database holds in a form that cannot be read is null, as is a media_id the\nRust version stored as 0; upload_date is RFC 3339 in UTC.",
+        "description": "A stored gallery in full: tags are names by tag type, runs the newest that took it.\n\nA title, number or date stored as the wrong type is null, as is a media_id the Rust\nversion stored as 0; upload_date is RFC 3339 in UTC.",
         "properties": {
           "id": {
             "title": "Id",
@@ -219,9 +219,9 @@
           "title_english",
           "title_japanese",
           "title_pretty",
-          "scanlator",
           "pages",
           "upload_date",
+          "scanlator",
           "num_favorites",
           "media_id",
           "tags",
@@ -294,7 +294,7 @@
       },
       "GallerySummary": {
         "additionalProperties": false,
-        "description": "A stored gallery, small enough for a grid: its titles, size, date and key tags.\n\nA value the database holds in a form that cannot be read is null; upload_date is RFC 3339\nin UTC.",
+        "description": "A stored gallery, small enough for a grid: its titles, size, date and key tags.\n\nA title, number or date stored as the wrong type is null; upload_date is RFC 3339 in UTC.",
         "properties": {
           "artists": {
             "items": {
@@ -2231,7 +2231,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 2048,
+                  "maxLength": 128,
                   "minLength": 1,
                   "pattern": "^[A-Za-z0-9_-]+$",
                   "type": "string"

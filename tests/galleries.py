@@ -4,9 +4,13 @@ would, so a test can store values the app itself never writes.
 
 # Standard library
 import sqlite3
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
+
+# Third party
+from sqlalchemy import Engine, event
 
 TagPair = tuple[str, str]
 HENTAI_ROW = (
@@ -64,3 +68,19 @@ def add_gallery(
             "INSERT INTO Hentai_Tag (hentai_id, tag_id) VALUES (?, ?)",
             [(gallery_id, tag_id(connection, kind, name)) for kind, name in tags],
         )
+
+
+@contextmanager
+def statements(engine: Engine) -> Iterator[list[str]]:
+    """Every statement the engine sends meanwhile, BEGIN left out."""
+    seen: list[str] = []
+
+    def record(*args: Any) -> None:
+        if args[2] != "BEGIN":
+            seen.append(args[2])
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield seen
+    finally:
+        event.remove(engine, "before_cursor_execute", record)

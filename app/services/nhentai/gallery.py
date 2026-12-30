@@ -147,13 +147,15 @@ def parse_gallery(gallery_id: int, data: object) -> GalleryRecord:
     return GalleryRecord(hentai=hentai, tags=list(tags.values()))
 
 
-def read_upload_date(text: str) -> datetime | None:
-    """A stored upload_date as an aware UTC datetime, None when it is not a date.
+def read_upload_date(value: object) -> datetime | None:
+    """A stored upload_date as an aware UTC datetime, None when it is not text holding a date.
 
     sqlx read a date without an offset as UTC, so this does too; local time would shift it.
     """
+    if not isinstance(value, str):
+        return None
     try:
-        moment = datetime.fromisoformat(text)
+        moment = datetime.fromisoformat(value)
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
         return moment.astimezone(UTC)

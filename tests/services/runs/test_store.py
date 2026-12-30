@@ -21,6 +21,7 @@ from app.db.adopt import prepare_database
 from app.services.runs import store
 from app.services.runs.spec import RunKind, RunSpec
 from tests.conftest import rows
+from tests.galleries import add_gallery, statements
 from tests.support import RUN_ROW, settings_for
 
 SPLIT = 100
@@ -376,3 +377,24 @@ def test_the_store_filters_the_run_list_by_status_and_kind(
     assert ids(statuses=["queued", "failed"], kind="download") == [3, 2]
     assert ids(statuses=[]) == []
     assert ids(kind="metadata") == [1]
+
+
+@pytest.mark.parametrize("galleries", [1, 30])
+def test_a_page_of_run_galleries_is_four_queries_however_many_it_holds(
+    engine: Engine, settings: Settings, galleries: int
+) -> None:
+    for gallery_id in range(1, galleries + 1):
+        add_gallery(settings.database_path, gallery_id, tags=[("artist", "a")])
+    ids = list(range(1, galleries + 2))
+    run_id = store.create_run(engine, RunSpec("download", ids=tuple(ids)), settings, "api")
+    store.add_items(engine, run_id, ids, False)
+    with statements(engine) as seen:
+        answer = store.list_items(engine, run_id, None, 200, None)
+    assert answer is not None
+    assert [item["gallery"] is None for item in answer["items"]] == [False] * galleries + [True]
+    assert answer["items"][0]["gallery"]["artists"] == ["a"]
+    assert len(seen) == 4
+
+
+def test_run_galleries_of_an_unknown_run_are_none(engine: Engine) -> None:
+    assert store.list_items(engine, 9, None, 50, None) is None

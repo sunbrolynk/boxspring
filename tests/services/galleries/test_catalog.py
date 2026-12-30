@@ -1,19 +1,21 @@
 # Standard library
 import base64
 import json
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 # Third party
 import pytest
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine
 
 # Internal
 from app.db.adopt import prepare_database
 from app.services.galleries import catalog
 from app.services.galleries.catalog import CursorError, GalleryNotFoundError
-from tests.galleries import add_gallery
+from tests.galleries import add_gallery, statements
 
 RUN_ITEM = (
     "INSERT INTO app_run_item (run_id, gallery_id, position, status, error, finished_at) "
@@ -147,30 +149,25 @@ def test_values_stored_in_a_form_that_cannot_be_read_are_null(
     assert catalog.tag_counts(engine, kind=None, q=None, limit=50) == {"items": []}
 
 
-@pytest.mark.parametrize(
-    ("stored", "shown"),
-    [
-        ("2020-02-02T05:30:21+00:00", "2020-02-02T05:30:21+00:00"),
-        ("2020-02-02T05:30:21Z", "2020-02-02T05:30:21+00:00"),
-        ("2020-02-02T05:30:21", "2020-02-02T05:30:21+00:00"),
-        ("2020-02-02 05:30:21", "2020-02-02T05:30:21+00:00"),
-        ("2020-02-02T14:30:21+09:00", "2020-02-02T05:30:21+00:00"),
-        ("2020-02-01T20:30:21-09:00", "2020-02-02T05:30:21+00:00"),
-        ("2020-02-02T05:30:21.250+00:00", "2020-02-02T05:30:21.250000+00:00"),
-        ("2020-02-02", "2020-02-02T00:00:00+00:00"),
-        ("yesterday", None),
-        ("", None),
-        ("0001-01-01T00:00:00+01:00", None),
-        (1580621421, None),
-        (20200202, None),
-        (b"2020-02-02", None),
-        (None, None),
-    ],
-)
-def test_upload_date_is_rfc_3339_in_utc_and_null_when_it_is_not_a_date(
-    tokyo_time: None, stored: object, shown: str | None
+def test_a_tag_that_is_not_text_does_not_take_a_place_in_the_count_list(
+    engine: Engine, database: Path
 ) -> None:
-    assert catalog.upload_date(stored) == shown
+    add_gallery(database, 1, tags=[("tag", "kept")])
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO Tag (id, name, type, url) VALUES (50, x'41', 'tag', '')"
+        )
+        connection.exec_driver_sql("INSERT INTO Hentai_Tag VALUES (1, 50), (2, 50)")
+    assert catalog.tag_counts(engine, kind=None, q=None, limit=1)["items"] == [
+        {"type": "tag", "name": "kept", "galleries": 1}
+    ]
+
+
+def test_a_media_id_past_the_largest_gallery_id_is_null(engine: Engine, database: Path) -> None:
+    add_gallery(database, 1, media_id=2**31)
+    add_gallery(database, 2, media_id=2**31 - 1)
+    assert catalog.gallery(engine, 1)["media_id"] is None
+    assert catalog.gallery(engine, 2)["media_id"] == 2**31 - 1
 
 
 def test_the_stored_upload_date_forms_reach_the_answer(engine: Engine, database: Path) -> None:
@@ -189,6 +186,7 @@ def titled(engine: Engine, database: Path) -> Engine:
     add_gallery(database, 2, english="Packaging Girl", japanese=None, pretty="Konpou Shoujo")
     add_gallery(database, 3, english="100% Pure_Love", japanese="(C97) [○蜜柑]", pretty=None)
     add_gallery(database, 4, english="Ане", japanese=None, pretty=None)
+    add_gallery(database, 5, english="C:\\path/to", japanese=None, pretty=None)
     return engine
 
 
@@ -206,6 +204,12 @@ def titled(engine: Engine, database: Path) -> Engine:
         ("0% P", [3]),
         ("e_L", [3]),
         ("e%L", []),
+        ("\\", [5]),
+        ("C:\\p", [5]),
+        ("C:p", []),
+        ("/", [5]),
+        ("h/t", [5]),
+        ("h//t", []),
         ("nothing like it", []),
     ],
 )
@@ -309,9 +313,6 @@ def test_a_cursor_keeps_its_filters_place(engine: Engine, database: Path) -> Non
     assert walk(engine, tags=["tag:even"], limit=1) == [6, 4, 2]
 
 
-GOOD = ["pages", "desc", 10, 5]
-
-
 @pytest.mark.parametrize(
     "cursor",
     [
@@ -320,62 +321,70 @@ GOOD = ["pages", "desc", 10, 5]
         encoded("pages"),
         encoded({"sort": "pages"}),
         encoded([]),
-        encoded(["id", "desc", 10, 2]),
-        encoded(["pages", "asc", 10, 2]),
-        encoded(["pages", "desc", 2]),
-        encoded(["pages", "desc", 10, 2, 2]),
-        encoded(["pages", "desc", 10, 0]),
-        encoded(["pages", "desc", 10, -2]),
-        encoded(["pages", "desc", 10, "2"]),
-        encoded(["pages", "desc", 10, True]),
-        encoded(["pages", "desc", 10, 2.0]),
-        encoded(["pages", "desc", 10, 2**63]),
-        encoded(["pages", "desc", None, 2]),
-        encoded(["pages", "desc", True, 2]),
-        encoded(["pages", "desc", [10], 2]),
-        encoded(["pages", "desc", 2**64, 2]),
-        base64.urlsafe_b64encode(b'["pages","desc",NaN,2]').decode(),
-        base64.urlsafe_b64encode(b'["pages","desc",10,2]\xff').decode(),
+        encoded(["id", "desc", 2]),
+        encoded(["pages", "asc", 2]),
+        encoded(["pages", "desc"]),
+        encoded(["pages", "desc", 10, 2]),
+        encoded(["pages", "desc", 0]),
+        encoded(["pages", "desc", -2]),
+        encoded(["pages", "desc", "2"]),
+        encoded(["pages", "desc", True]),
+        encoded(["pages", "desc", 2.0]),
+        encoded(["pages", "desc", 2**63]),
+        encoded(["pages", "desc", None]),
+        encoded(["\ud800", "desc", 2]),
+        encoded(["pages", "\ud800", 2]),
+        base64.urlsafe_b64encode(b'["pages","desc",NaN]').decode(),
+        base64.urlsafe_b64encode(b'["pages","desc",2]\xff').decode(),
         base64.urlsafe_b64encode(b"[" * 100_000).decode(),
     ],
 )
-def test_a_cursor_this_listing_did_not_give_out_is_refused(sortable: Engine, cursor: str) -> None:
-    assert ids(sortable, sort="pages", cursor=encoded(GOOD)) == [2]
-    with pytest.raises(CursorError):
+def test_a_malformed_cursor_or_one_for_another_sort_or_order_is_refused(
+    sortable: Engine, cursor: str
+) -> None:
+    assert ids(sortable, sort="pages", cursor=encoded(["pages", "desc", 5])) == [2]
+    with pytest.raises(CursorError, match="malformed, or for another sort or order"):
         browse(sortable, sort="pages", cursor=cursor)
 
 
+def test_a_cursor_whose_gallery_is_gone_is_refused_not_an_empty_page(
+    sortable: Engine, database: Path
+) -> None:
+    cursor = browse(sortable, limit=2)["next_cursor"]
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("DELETE FROM Hentai WHERE id = 4")
+    with pytest.raises(CursorError, match="no longer in the database"):
+        browse(sortable, cursor=cursor)
+
+
 @pytest.mark.parametrize(
-    ("sort", "cursor", "found"),
+    ("sort", "after", "found"),
     [
-        ("pages", ["pages", "desc", 10.5, 9], [5, 2]),
-        ("upload_date", ["upload_date", "desc", "2022", 9], [1, 5]),
-        ("id", ["id", "desc", 3], [2, 1]),
-        ("pages", ["pages", "desc", 30, 2**63 - 1], [3, 1, 4, 5, 2]),
+        ("pages", 1, [4, 5, 2]),
+        ("upload_date", 3, [1, 5]),
+        ("id", 3, [2, 1]),
     ],
 )
-def test_a_well_formed_cursor_continues_after_its_keys(
-    sortable: Engine, sort: str, cursor: list[object], found: list[int]
+def test_a_cursor_continues_after_its_gallery_as_stored_now(
+    sortable: Engine, database: Path, sort: str, after: int, found: list[int]
 ) -> None:
-    assert ids(sortable, sort=sort, cursor=encoded(cursor)) == found
+    assert ids(sortable, sort=sort, cursor=encoded([sort, "desc", after])) == found
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("UPDATE Hentai SET num_pages = 1 WHERE id = 1")
+    assert ids(sortable, sort="pages", cursor=encoded(["pages", "desc", 1])) == []
 
 
-@pytest.fixture
-def statements(engine: Engine) -> Iterator[list[str]]:
-    seen: list[str] = []
-
-    def record(*args: Any) -> None:
-        if args[2] != "BEGIN":
-            seen.append(args[2])
-
-    event.listen(engine, "before_cursor_execute", record)
-    yield seen
-    event.remove(engine, "before_cursor_execute", record)
+def test_a_cursor_is_short_whatever_the_title(engine: Engine, database: Path) -> None:
+    add_gallery(database, 1, pretty="題" * 1024)
+    add_gallery(database, 2, pretty="題" * 1024 + "x")
+    cursor = browse(engine, sort="title", limit=1)["next_cursor"]
+    assert len(cursor) < 64
+    assert ids(engine, sort="title", cursor=cursor) == [1]
 
 
 @pytest.mark.parametrize("galleries", [1, 3, 40])
-def test_a_page_is_two_queries_however_many_galleries_and_tags_it_holds(
-    engine: Engine, database: Path, statements: list[str], galleries: int
+def test_a_page_is_two_queries_and_three_after_a_cursor_however_many_it_holds(
+    engine: Engine, database: Path, galleries: int
 ) -> None:
     for gallery_id in range(1, galleries + 1):
         add_gallery(
@@ -383,10 +392,18 @@ def test_a_page_is_two_queries_however_many_galleries_and_tags_it_holds(
             gallery_id,
             tags=[("artist", f"a{gallery_id}"), ("group", "g"), ("tag", "t"), ("language", "l")],
         )
-    page = browse(engine, tags=["tag:t"], language="l", q="title", sort="pages")
+    filters: dict[str, Any] = {"tags": ["tag:t"], "language": "l", "q": "title", "sort": "title"}
+    with statements(engine) as seen:
+        page = browse(engine, **filters)
     assert len(page["items"]) == galleries
     assert all(item["artists"] == [f"a{item['id']}"] for item in page["items"])
-    assert len(statements) == 2
+    assert len(seen) == 2
+    add_gallery(database, galleries + 1, tags=[("tag", "t"), ("language", "l")])
+    first = browse(engine, limit=1, **filters)
+    with statements(engine) as seen:
+        rest = browse(engine, cursor=first["next_cursor"], **filters)
+    assert len(rest["items"]) == galleries
+    assert len(seen) == 3
 
 
 def test_the_detail_has_every_tag_by_type_and_the_stored_numbers(
@@ -451,6 +468,7 @@ def counted(engine: Engine, database: Path) -> Engine:
         connection.exec_driver_sql(
             "INSERT INTO Tag (id, name, type, url) VALUES (900, 'unused', 'tag', '/tag/unused/')"
         )
+    add_gallery(database, 4, tags=[("tag", "100%"), ("tag", "a_b"), ("tag", "c\\d")])
     return engine
 
 
@@ -467,6 +485,9 @@ def test_tags_are_counted_most_used_first_and_unused_ones_are_left_out(counted: 
         ("tag", "big breasts", 3),
         ("artist", "big", 2),
         ("language", "english", 1),
+        ("tag", "100%", 1),
+        ("tag", "a_b", 1),
+        ("tag", "c\\d", 1),
         ("tag", "solo", 1),
     ]
     assert tag_counts(counted, limit=2) == [("tag", "big breasts", 3), ("artist", "big", 2)]
@@ -476,7 +497,13 @@ def test_tags_filter_by_type_and_by_a_name_substring(counted: Engine) -> None:
     assert tag_counts(counted, kind="artist") == [("artist", "big", 2)]
     assert tag_counts(counted, q="BIG") == [("tag", "big breasts", 3), ("artist", "big", 2)]
     assert tag_counts(counted, q="g b") == [("tag", "big breasts", 3)]
-    assert tag_counts(counted, q="%") == []
+    assert tag_counts(counted, q="%") == [("tag", "100%", 1)]
+    assert tag_counts(counted, q="_") == [("tag", "a_b", 1)]
+    assert tag_counts(counted, q="\\") == [("tag", "c\\d", 1)]
+    assert tag_counts(counted, q="0%") == [("tag", "100%", 1)]
+    assert tag_counts(counted, q="1%0") == []
+    assert tag_counts(counted, q="a_") == [("tag", "a_b", 1)]
+    assert tag_counts(counted, q="o_o") == []
     assert tag_counts(counted, kind="artist", q="breasts") == []
 
 
@@ -508,22 +535,16 @@ def test_title_sorts_pretty_then_english_then_japanese_ignoring_case_untitled_la
 
 
 @pytest.mark.parametrize(
-    ("order", "cursor", "found"),
+    ("order", "after", "found"),
     [
-        ("asc", [0, "bravo", 1], [5, 4, 7, 3, 6]),
-        ("asc", [1, "", 3], [6]),
-        ("desc", [0, "bravo", 5], [1, 2, 6, 3]),
-        ("desc", [1, "", 6], [3]),
+        ("asc", 1, [5, 4, 7, 3, 6]),
+        ("asc", 3, [6]),
+        ("desc", 5, [1, 2, 6, 3]),
+        ("desc", 2, [6, 3]),
+        ("desc", 6, [3]),
     ],
 )
 def test_a_title_cursor_continues_across_the_untitled_galleries(
-    titles: Engine, order: str, cursor: list[object], found: list[int]
+    titles: Engine, order: str, after: int, found: list[int]
 ) -> None:
-    assert (
-        ids(titles, sort="title", order=order, cursor=encoded(["title", order, *cursor])) == found
-    )
-
-
-def test_a_title_cursor_needs_its_three_keys(titles: Engine) -> None:
-    with pytest.raises(CursorError):
-        browse(titles, sort="title", cursor=encoded(["title", "desc", "bravo", 5]))
+    assert ids(titles, sort="title", order=order, cursor=encoded(["title", order, after])) == found

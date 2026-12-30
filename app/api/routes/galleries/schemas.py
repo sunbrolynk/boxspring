@@ -19,8 +19,8 @@ TagFilter = Annotated[
     Query(max_length=MAX_TAG_FILTERS, description="type:name, repeated; a gallery has every one."),
 ]
 Language = Annotated[str | None, Query(min_length=1, max_length=MAX_TEXT)]
-# A cursor is base64url text this listing handed out; it is checked in full when read.
-Cursor = Annotated[str | None, Query(min_length=1, max_length=2048, pattern=r"^[A-Za-z0-9_-]+$")]
+# Longer than any cursor the listing writes: base64url of its sort, its order and a gallery id.
+Cursor = Annotated[str | None, Query(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")]
 
 
 class GalleryPage(Answer):
@@ -43,17 +43,17 @@ class GalleryRun(Answer):
 class GalleryDetail(Answer):
     """A stored gallery in full: tags are names by tag type, runs the newest that took it.
 
-    A value the database holds in a form that cannot be read is null, as is a media_id the
-    Rust version stored as 0; upload_date is RFC 3339 in UTC.
+    A title, number or date stored as the wrong type is null, as is a media_id the Rust
+    version stored as 0; upload_date is RFC 3339 in UTC.
     """
 
     id: int
     title_english: str | None
     title_japanese: str | None
     title_pretty: str | None
-    scanlator: str | None
     pages: int | None
     upload_date: str | None
+    scanlator: str | None
     num_favorites: int | None
     media_id: int | None
     tags: dict[str, list[str]]

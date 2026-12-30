@@ -33,8 +33,7 @@ class Answer(BaseModel):
 class GallerySummary(Answer):
     """A stored gallery, small enough for a grid: its titles, size, date and key tags.
 
-    A value the database holds in a form that cannot be read is null; upload_date is RFC 3339
-    in UTC.
+    A title, number or date stored as the wrong type is null; upload_date is RFC 3339 in UTC.
     """
 
     id: int

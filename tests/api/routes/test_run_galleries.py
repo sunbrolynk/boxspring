@@ -3,7 +3,6 @@ from typing import Any
 
 # Third party
 import pytest
-from sqlalchemy import event
 
 # Internal
 from app.services.runs import store
@@ -101,26 +100,3 @@ def test_the_largest_page_is_200(server: Server) -> None:
     answer = page(server, run_id, "?limit=200")
     assert (len(answer["items"]), answer["next_after"]) == (200, 199)
     assert len(page(server, run_id)["items"]) == 50
-
-
-@pytest.mark.parametrize("galleries", [1, 30])
-def test_a_page_is_the_same_few_queries_however_many_galleries_it_holds(
-    server: Server, galleries: int
-) -> None:
-    for gallery_id in range(1, galleries + 1):
-        add_gallery(server.settings.database_path, gallery_id, tags=[("artist", "a")])
-    run_id = run_with(server, list(range(1, galleries + 2)))
-    seen: list[str] = []
-
-    def record(*args: Any) -> None:
-        if args[2] != "BEGIN":
-            seen.append(args[2])
-
-    event.listen(server.engine, "before_cursor_execute", record)
-    try:
-        answer = store.list_items(server.engine, run_id, None, 200, None)
-    finally:
-        event.remove(server.engine, "before_cursor_execute", record)
-    assert answer is not None
-    assert [item["gallery"] is None for item in answer["items"]] == [False] * galleries + [True]
-    assert len(seen) == 4

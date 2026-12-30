@@ -1,4 +1,5 @@
 # Standard library
+import base64
 from typing import Any
 
 # Third party
@@ -100,7 +101,7 @@ def test_a_tampered_cursor_is_a_422_with_a_code(server: Server) -> None:
     other_sort = server.http.get("/api/galleries", params={"cursor": cursor, "sort": "pages"})
     assert other_sort.status_code == 422
     assert other_sort.json() == {
-        "detail": "the cursor is not one this listing gave out for this sort and order",
+        "detail": "the cursor is malformed, or for another sort or order",
         "code": "INVALID_CURSOR",
     }
 
@@ -120,38 +121,6 @@ def test_a_gallery_reads_in_full_and_an_unknown_one_is_a_404_with_a_code(server:
     assert server.http.get(f"/api/galleries/{2**63 - 1}").status_code == 404
 
 
-def test_tags_are_listed_with_counts_by_type_and_name(server: Server) -> None:
-    database = server.settings.database_path
-    add_gallery(database, 1, tags=[("artist", "maru"), ("tag", "maru")])
-    add_gallery(database, 2, tags=[("artist", "maru")])
-    assert get(server, "/api/tags")["items"] == [
-        {"type": "artist", "name": "maru", "galleries": 2},
-        {"type": "tag", "name": "maru", "galleries": 1},
-    ]
-    assert get(server, "/api/tags", type="tag", q="MAR")["items"] == [
-        {"type": "tag", "name": "maru", "galleries": 1}
-    ]
-    assert len(get(server, "/api/tags", limit=1)["items"]) == 1
-
-
-@pytest.mark.parametrize(
-    ("params", "field"),
-    [
-        ({"type": "author"}, "type"),
-        ({"q": ""}, "q"),
-        ({"limit": 0}, "limit"),
-        ({"limit": 201}, "limit"),
-    ],
-)
-def test_a_bad_tag_query_value_is_a_422_naming_it(
-    server: Server, params: dict[str, Any], field: str
-) -> None:
-    response = server.http.get("/api/tags", params=params)
-    assert response.status_code == 422
-    [problem] = response.json()["detail"]
-    assert problem["loc"] == ["query", field]
-
-
 def test_title_is_a_sort(server: Server) -> None:
     database = server.settings.database_path
     add_gallery(database, 1, english="b")
@@ -160,3 +129,37 @@ def test_title_is_a_sort(server: Server) -> None:
     assert ids(get(server, "/api/galleries", sort="title", order="asc")) == [3, 1, 2]
     paged = get(server, "/api/galleries", sort="title", limit=1)
     assert ids(get(server, "/api/galleries", sort="title", cursor=paged["next_cursor"])) == [3, 2]
+
+
+def test_a_1024_character_title_pages_on_through_the_route(server: Server) -> None:
+    database = server.settings.database_path
+    for gallery_id in (1, 2, 3):
+        add_gallery(database, gallery_id, pretty="題名" * 512 + str(gallery_id))
+    seen: list[int] = []
+    cursor = None
+    for _ in range(4):
+        page = get(
+            server,
+            "/api/galleries",
+            sort="title",
+            limit=1,
+            **({"cursor": cursor} if cursor else {}),
+        )
+        seen += ids(page)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == [3, 2, 1]
+
+
+@pytest.mark.parametrize(
+    "body", [b'["\\ud800","desc",2]', b'["id","\\udfff",2]', b'["id","desc","\\ud800"]']
+)
+def test_a_cursor_holding_a_lone_surrogate_is_a_422_with_a_code(
+    server: Server, body: bytes
+) -> None:
+    add_gallery(server.settings.database_path, 2)
+    cursor = base64.urlsafe_b64encode(body).decode().rstrip("=")
+    response = server.http.get("/api/galleries", params={"cursor": cursor})
+    assert response.status_code == 422
+    assert response.json()["code"] == "INVALID_CURSOR"
