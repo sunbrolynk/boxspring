@@ -27,6 +27,23 @@ IMMUTABLE = "public, max-age=31536000, immutable"
 REVALIDATE = "no-cache"
 NOT_BUILT = "The web interface is not built. The API answers under /api/.\n"
 NOT_FOUND = "Not found.\n"
+# Fixed rather than from mimetypes, which reads the Windows registry: one mapping .js to
+# text/plain makes the browser refuse every script under nosniff.
+MEDIA_TYPES = {
+    ".html": "text/html",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".woff2": "font/woff2",
+    ".ico": "image/vnd.microsoft.icon",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+}
+UNKNOWN_MEDIA_TYPE = "application/octet-stream"
 
 
 router = APIRouter(include_in_schema=False)
@@ -36,7 +53,8 @@ def _send(found: Path | None, cache: str, missing: str) -> Response:
     headers = {"content-security-policy": CONTENT_SECURITY_POLICY}
     if found is None:
         return PlainTextResponse(missing, status_code=404, headers=headers)
-    return FileResponse(found, headers={**headers, "cache-control": cache})
+    media_type = MEDIA_TYPES.get(found.suffix.lower(), UNKNOWN_MEDIA_TYPE)
+    return FileResponse(found, media_type=media_type, headers={**headers, "cache-control": cache})
 
 
 def _root(request: Request) -> Path:

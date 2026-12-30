@@ -61,10 +61,6 @@ not_run() {
     echo; echo "== $1: NOT RUN ($2=1), $3 ==" >&2
     skipped+=("$2")
 }
-not_wired() {
-    echo "local-ci: $1 exists but the $2 checks are not part of this script, failing" >&2
-    exit 1
-}
 
 # ----------------------------------------------------------------- python ----
 if [[ -f pyproject.toml ]]; then
@@ -148,7 +144,31 @@ bash scripts/check-changelog.sh
 
 # --------------------------------------------------------------- frontend ----
 if [[ -f frontend/package.json ]]; then
-    not_wired frontend/package.json frontend
+    if ! command -v npm >/dev/null 2>&1; then
+        echo "local-ci: frontend/package.json exists but npm is not installed, failing" >&2
+        exit 1
+    fi
+    section "frontend: npm ci (the lockfile in step with package.json, every integrity hash checked)"
+    # --ignore-scripts: no dependency runs code of its own at install.
+    npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
+
+    section "frontend: tsc"
+    npm --prefix frontend run --silent typecheck
+
+    section "frontend: eslint (no warnings)"
+    npm --prefix frontend run --silent lint
+
+    section "frontend: vitest"
+    npm --prefix frontend run --silent test
+
+    section "frontend: api types in step with api/openapi.json"
+    npm --prefix frontend run --silent api:check
+
+    section "frontend: vite build (fails on an inline script or style)"
+    npm --prefix frontend run --silent build
+
+    section "frontend: npm audit (shipped dependencies, high and above)"
+    npm --prefix frontend audit --omit=dev --audit-level=high
 else
     not_applicable frontend "no frontend/package.json yet"
 fi

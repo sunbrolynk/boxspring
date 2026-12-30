@@ -7,6 +7,7 @@ from pathlib import Path
 
 # Third party
 import pytest
+from starlette import responses
 
 # Internal
 from tests.conftest import FakeClock
@@ -55,6 +56,11 @@ def link_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
         for r in caplog.records
         if r.name == "app.core.files" and r.levelno == logging.WARNING
     ]
+
+
+def registry_maps_everything_to_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What FileResponse guesses when a Windows registry maps .js and the rest to text/plain."""
+    monkeypatch.setattr(responses, "guess_type", lambda *_args, **_kwargs: ("text/plain", None))
 
 
 def as_token(server: Server) -> dict[str, str]:
@@ -146,6 +152,39 @@ def test_an_asset_is_public_and_cached_for_good(built: Server) -> None:
     assert "javascript" in response.headers["content-type"]
     assert response.headers.get_list("cache-control") == [IMMUTABLE]
     assert response.headers["content-security-policy"] == CSP
+
+
+@pytest.mark.parametrize(
+    ("name", "content_type"),
+    [
+        ("app.abc123.js", "text/javascript; charset=utf-8"),
+        ("chunk.abc123.MJS", "text/javascript; charset=utf-8"),
+        ("app.abc123.css", "text/css; charset=utf-8"),
+        ("logo.abc123.svg", "image/svg+xml"),
+        ("font.abc123.woff2", "font/woff2"),
+        ("app.abc123.js.map", "application/json"),
+        ("photo.abc123.avif", "image/avif"),
+        ("notes.abc123.txt", "application/octet-stream"),
+        ("no-extension", "application/octet-stream"),
+    ],
+)
+def test_an_asset_type_comes_from_a_fixed_map_never_the_system_registry(
+    built: Server, monkeypatch: pytest.MonkeyPatch, name: str, content_type: str
+) -> None:
+    registry_maps_everything_to_text(monkeypatch)
+    (built.root / "web" / "assets" / name).write_bytes(SCRIPT)
+    response = built.http.get(f"/assets/{name}")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == content_type
+
+
+def test_the_shell_and_favicon_types_come_from_the_fixed_map(
+    built: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry_maps_everything_to_text(monkeypatch)
+    assert built.http.get("/login").headers["content-type"] == "text/html; charset=utf-8"
+    favicon = built.http.get("/favicon.ico").headers["content-type"]
+    assert favicon == "image/vnd.microsoft.icon"
 
 
 def test_the_favicon_is_public_and_revalidated(built: Server) -> None:

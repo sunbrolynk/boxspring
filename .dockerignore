@@ -4,5 +4,8 @@
 !app/
 !migrations/
 !packaging/entrypoint.sh
+!frontend/
+frontend/node_modules
+frontend/dist
 **/__pycache__
 **/*.pyc
