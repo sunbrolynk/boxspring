@@ -13,12 +13,14 @@ from pathlib import Path
 import pytest
 
 # Internal
+from tests.dockerfile import volumes
 from tests.scripts.support import clean_env, write_executable
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the entrypoint is a POSIX sh script")
 
 ENTRYPOINT = Path(__file__).resolve().parents[2] / "packaging" / "entrypoint.sh"
-FOLDERS = ("/app/config", "/app/db", "/app/hentai", "/app/log")
+# The entrypoint must check every folder the image declares as a volume.
+FOLDERS = tuple(volumes())
 SERVE = ("python", "-m", "app.cli", "serve")
 SEP = "\036"
 BAD_ID = (
