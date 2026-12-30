@@ -1,1 +1,0 @@
-- **File names that are not UTF-8 no longer lose their log line.** A file or folder name that is not valid UTF-8 is written escaped (`bad\udce9name`) instead of the whole line being dropped.

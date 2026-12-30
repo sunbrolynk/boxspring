@@ -53,7 +53,7 @@ def add_parser(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") 
     actions = logs.add_subparsers(dest="action", required=True)
     actions.add_parser("list", help="list the log files")
     show = actions.add_parser(
-        "show", help="print a log file's lines, numbered as the web app numbers them"
+        "show", help="print a log file's lines, numbered as the API numbers them"
     )
     show.add_argument("path", help="server.log, runs/12.log, or runs/12.log:340 for --line 340")
     show.add_argument("--no-numbers", action="store_true", help="print the lines as they are")
