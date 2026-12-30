@@ -1,14 +1,12 @@
 """A downloaded gallery's cover: its first page, read from the cbz the library index points at.
 
-Only the names a first page can have are looked up, never a name taken from the archive, and
-a page declared larger than a download accepts is not read; zipfile reads no more than the
-size declared and fails the CRC check on a member that holds more.
+Only the names a first page can have are looked up, never a name taken from the archive. Only
+a stored or deflated first page is read, and no more than MAX_IMAGE_BYTES of it is unpacked.
 """
 
 # Standard library
 import errno
 import logging
-import lzma
 import os
 import stat
 import zipfile
@@ -30,22 +28,20 @@ log = logging.getLogger(__name__)
 # The types a page can be, from its extension; never guessed from the bytes or the platform.
 MEDIA_TYPES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
 UNREADABLE = "cover not read"
-# What zipfile and its decoders raise for a damaged archive. RuntimeError covers
+# What zipfile and its decoder raise for a damaged archive. RuntimeError covers
 # NotImplementedError and ValueError covers UnicodeDecodeError; EOFError comes from a cbz cut
 # short while it is read.
 UNREADABLE_ERRORS = (
     zipfile.BadZipFile,
     zlib.error,
-    lzma.LZMAError,
     RuntimeError,
     ValueError,
     EOFError,
     OSError,
 )
-# The methods zipfile has a decoder for; any other is refused before a decoder is asked.
-UNPACKED = frozenset(
-    {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA}
-)
+# The methods a cbz is written with. zipfile's bzip2 and lzma decoders take no output limit,
+# so a small file could unpack without bound; those are refused before a decoder is asked.
+UNPACKED = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 # Where the platform has them: O_NOFOLLOW refuses a cbz swapped for a link after the check,
 # O_NONBLOCK keeps one swapped for a FIFO from holding a worker thread.
 _OPEN_FLAGS = (
@@ -94,10 +90,11 @@ def _first_page(archive: zipfile.ZipFile, gallery_id: int, size: int) -> tuple[s
             raise NoCoverError(f"gallery {gallery_id}'s first page uses an unknown compression")
         if not 0 <= info.header_offset < size:
             raise NoCoverError(f"gallery {gallery_id}'s first page lies outside the cbz")
-        if info.file_size > MAX_IMAGE_BYTES:
-            raise NoCoverError(f"gallery {gallery_id}'s first page is over {MAX_IMAGE_BYTES} bytes")
         with archive.open(info) as member:
-            data = member.read()
+            # Bounded by the read, not the declared size, which the archive can forge.
+            data = member.read(MAX_IMAGE_BYTES + 1)
+        if len(data) > MAX_IMAGE_BYTES:
+            raise NoCoverError(f"gallery {gallery_id}'s first page is over {MAX_IMAGE_BYTES} bytes")
         if not header_ok(ext)(data[:HEADER_BYTES]):
             raise NoCoverError(f"gallery {gallery_id}'s first page is not a {ext} image")
         return media_type, data
@@ -110,7 +107,7 @@ def read_cover(
     """The cover of gallery_id's cbz, or only its etag when if_none_match already names it.
 
     NotInLibraryError when the gallery has no cbz the library serves, NoCoverError when the
-    cbz has no first page to show. No request leaves the server.
+    cbz has no first page to show.
     """
     with engine.connect() as connection:
         item = library_items(connection, [gallery_id]).get(gallery_id)

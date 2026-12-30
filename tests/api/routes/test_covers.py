@@ -4,6 +4,7 @@ import io
 import logging
 import os
 import struct
+import tracemalloc
 import zipfile
 from pathlib import Path
 
@@ -22,9 +23,9 @@ NAME = f"{ID} A title.cbz"
 COVER = f"/api/galleries/{ID}/cover"
 
 
-def cbz(members: dict[str, bytes]) -> bytes:
+def cbz(members: dict[str, bytes], method: int = zipfile.ZIP_DEFLATED) -> bytes:
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(buffer, "w", method) as archive:
         for name, data in members.items():
             archive.writestr(name, data)
     return buffer.getvalue()
@@ -62,6 +63,13 @@ def test_the_cover_is_the_first_page_with_the_type_its_name_says(
     assert response.headers["etag"] == f'"{found.st_size}-{found.st_mtime_ns}"'
     assert response.headers["cache-control"] == "private, max-age=86400"
     assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_a_stored_first_page_is_served(server: Server) -> None:
+    put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}, zipfile.ZIP_STORED))
+    response = server.http.get(COVER)
+    assert response.status_code == 200
+    assert response.content == image_bytes("jpg")
 
 
 def test_a_cover_the_browser_has_is_a_304_without_a_body(server: Server) -> None:
@@ -189,6 +197,35 @@ def test_a_first_page_over_the_page_limit_is_not_read(
     assert_refused(server, "NO_COVER")
 
 
+def bomb(expanded: int) -> bytes:
+    """A first page of expanded zero bytes whose headers say it holds 100."""
+    buffer = io.BytesIO()
+    with (
+        zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive,
+        archive.open(f"{ID}-00001.jpg", "w") as member,
+    ):
+        for _ in range(expanded >> 20):
+            member.write(bytes(1 << 20))
+    data = bytearray(buffer.getvalue())
+    for size in (data.find(b"PK\x03\x04") + 22, data.rfind(b"PK\x01\x02") + 24):
+        struct.pack_into("<I", data, size, 100)
+    return bytes(data)
+
+
+def test_a_page_that_unpacks_past_its_declared_size_is_unpacked_no_further_than_the_limit(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cover, "MAX_IMAGE_BYTES", 1 << 20)
+    put(server, bomb(200 << 20))
+    tracemalloc.start()
+    try:
+        assert_refused(server, "NO_COVER")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 << 20
+
+
 def test_a_member_holding_more_than_it_declares_is_not_served(server: Server) -> None:
     data = bytearray(cbz({f"{ID}-00001.jpg": image_bytes("jpg", "x" * 5000)}))
     central = data.rfind(b"PK\x01\x02")
@@ -257,7 +294,7 @@ def member_start(data: bytearray) -> int:
 
 
 def broken(kind: str) -> bytes:
-    """A cbz whose first page cannot be read, in one of the ways zipfile reports."""
+    """A cbz whose first page is not read, in one of the ways zipfile or the reader refuses."""
     page = image_bytes("jpg", "".join(chr(65 + n % 26) * (n % 7) for n in range(2000)))
     method = {"lzma": zipfile.ZIP_LZMA, "bzip2": zipfile.ZIP_BZIP2}.get(kind, zipfile.ZIP_DEFLATED)
     buffer = io.BytesIO()
@@ -267,10 +304,7 @@ def broken(kind: str) -> bytes:
             archive.writestr("\u00e9.jpg", b"x")
     data = bytearray(buffer.getvalue())
     central = data.rfind(b"PK\x01\x02")
-    if kind == "lzma":
-        # The LZMA properties byte; lc + lp * 9 + pb * 45 must stay under 225.
-        data[member_start(data) + 4] = 0xFF
-    elif kind == "deflate":
+    if kind == "deflate":
         # The first block header with the reserved block type 3.
         data[member_start(data)] = 0x07
     elif kind == "truncated":
@@ -279,10 +313,6 @@ def broken(kind: str) -> bytes:
     elif kind == "unsupported":
         for offset in (8, central + 10):
             struct.pack_into("<H", data, offset, 99)
-    elif kind == "bzip2":
-        # Past the "BZh9" stream header, inside the first compressed block.
-        start = member_start(data) + 4
-        data[start : start + 16] = bytes(byte ^ 0x5A for byte in data[start : start + 16])
     elif kind == "name":
         # Flag bit 11 says UTF-8, but the name's bytes are not.
         data[:] = data.replace("\u00e9".encode(), b"\xff\xfe")
@@ -314,10 +344,10 @@ def zip64_offset(data: bytearray, central: int, offset: int | None) -> bytearray
 @pytest.mark.parametrize(
     ("kind", "logged"),
     [
-        ("lzma", "error_type=LZMAError "),
+        ("lzma", "reason=gallery 300000's first page uses an unknown compression"),
         ("deflate", "error_type=error "),
         ("truncated", "error_type=BadZipFile "),
-        ("bzip2", "error_type=OSError error=Invalid data stream"),
+        ("bzip2", "reason=gallery 300000's first page uses an unknown compression"),
         ("name", "error_type=UnicodeDecodeError "),
         ("unsupported", "reason=gallery 300000's first page uses an unknown compression"),
         ("encrypted", "error_type=RuntimeError "),
@@ -347,9 +377,9 @@ def test_a_cbz_cut_short_while_it_is_read_is_no_cover(
     assert "cover not read id=300000 error_type=EOFError" in caplog.text
 
 
-def failing(code: int) -> object:
+def failing(error: OSError) -> object:
     def read(*_args: object) -> bytes:
-        raise OSError(code, os.strerror(code))
+        raise error
 
     return read
 
@@ -359,11 +389,19 @@ class FailingDisk(io.BufferedReader):
         raise OSError(errno.EIO, os.strerror(errno.EIO))
 
 
-def test_a_seek_the_archive_asked_for_is_no_cover(
-    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "error",
+    [OSError(errno.EINVAL, os.strerror(errno.EINVAL)), OSError("Invalid data stream")],
+    ids=["seek", "decoder"],
+)
+def test_an_os_error_the_archive_caused_is_no_cover(
+    server: Server,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: OSError,
 ) -> None:
     put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
-    monkeypatch.setattr(zipfile.ZipExtFile, "read", failing(errno.EINVAL))
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", failing(error))
     assert_refused(server, "NO_COVER")
     assert "cover not read id=300000 error_type=OSError" in caplog.text
 
@@ -379,7 +417,9 @@ def test_a_disk_error_while_reading_a_cover_is_a_logged_500(
             os, "fdopen", lambda descriptor, _mode: FailingDisk(io.FileIO(descriptor, "rb"))
         )
     else:
-        monkeypatch.setattr(zipfile.ZipExtFile, "read", failing(errno.EIO))
+        monkeypatch.setattr(
+            zipfile.ZipExtFile, "read", failing(OSError(errno.EIO, os.strerror(errno.EIO)))
+        )
     # Its own client, so the 500 is answered instead of raised into the test.
     http = TestClient(server.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
     response = http.get(COVER, headers={"Authorization": f"Bearer {server.token}"})
