@@ -25,7 +25,7 @@ function isErrorBody(body: unknown): body is ErrorBody {
   return typeof body === "object" && body !== null && "detail" in body && typeof body.detail === "string";
 }
 
-// A 422 detail is a list and a refused Host name answers plain text, so neither has a code.
+// A request that breaks its schema gets a list as detail and a refused Host name gets plain text: neither has a code.
 export function toApiError(status: number, body: unknown): ApiError {
   if (!isErrorBody(body)) {
     return new ApiError(status, undefined, `HTTP ${String(status)}`);
