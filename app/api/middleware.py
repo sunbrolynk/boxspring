@@ -1,6 +1,7 @@
-"""Every HTTP exchange: a request id, a cross-site check, a body size cap, security headers,
-the optional access line, the Host check, the gate that refuses anything not public without a
-valid credential, and one operation around every write a route answers.
+"""Every HTTP exchange: a request id, a cross-site check, a body size cap, the security headers
+a response did not set itself, the optional access line, the Host check, the gate that refuses
+anything not public without a valid credential, and one operation around every write a route
+answers.
 """
 
 # Standard library
@@ -61,6 +62,11 @@ SECURITY_HEADERS = [
 ]
 TOO_LARGE = f"request body larger than {MAX_BODY_BYTES} bytes"
 API_PATHS = "/api/"
+LOGIN_PAGE = "/login"
+SETUP_PAGE = "/setup"
+FAVICON = "/favicon.ico"
+# The built web interface's hashed files, every one public: the sign-in page needs them.
+ASSETS = "/assets/"
 
 
 def _json(body: ErrorBody) -> bytes:
@@ -71,18 +77,23 @@ CROSS_SITE = _json({"detail": "cross-site request refused", "code": "CROSS_SITE"
 BODY_TOO_LARGE = _json({"detail": TOO_LARGE, "code": "TOO_LARGE"})
 NOT_SIGNED_IN = _json({"detail": UNAUTHENTICATED, "code": "UNAUTHENTICATED"})
 BUSY = _json(DATABASE_BUSY)
-# Every request not listed here needs a valid session or API token before any route sees it.
+# With GET under ASSETS, the only requests that reach a route without a session or API token.
 PUBLIC = frozenset(
     {
         ("GET", HEALTH_PATH),
+        ("GET", "/api/setup"),
         ("POST", "/api/setup"),
         ("POST", "/api/session"),
+        ("GET", LOGIN_PAGE),
+        ("GET", SETUP_PAGE),
+        ("GET", FAVICON),
     }
 )
 
 
 class Guard:
-    """Refuses cross-site writes and bodies over MAX_BODY_BYTES, counting what really arrives.
+    """Refuses cross-site writes and bodies over MAX_BODY_BYTES, counting what really arrives,
+    and adds each of SECURITY_HEADERS a response did not set itself.
 
     The first request whose forwarding headers go unused logs one warning: TRUSTED_PROXIES is
     unset, or the address that sent them is not in it.
@@ -115,7 +126,12 @@ class Guard:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
-                message["headers"] = [*message.get("headers", []), *SECURITY_HEADERS]
+                headers = message.get("headers", [])
+                present = {name for name, _value in headers}
+                message["headers"] = [
+                    *headers,
+                    *(header for header in SECURITY_HEADERS if header[0] not in present),
+                ]
             await send(message)
 
         received = 0
@@ -299,18 +315,17 @@ async def _refuse(
 
 
 class AuthGate:
-    """Default deny: a request off the PUBLIC list without a valid credential never reaches
-    the app. The API answers 401; any other path is sent to the setup or login page, and an
-    unknown path is refused the same way rather than answering 404.
+    """Default deny: a request neither on the PUBLIC list nor a GET under ASSETS never reaches
+    the app without a valid credential. The API answers 401; any other path is sent to the login page, or the
+    setup page before any account exists, and an unknown path is refused the same way rather
+    than answering 404.
     """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "lifespan" or (
-            scope["type"] == "http" and (scope["method"], scope["path"]) in PUBLIC
-        ):
+        if scope["type"] == "lifespan" or (scope["type"] == "http" and _public(scope)):
             await self.app(scope, receive, send)
             return
         if scope["type"] != "http":
@@ -325,9 +340,9 @@ class AuthGate:
                 request.headers.get("authorization"),
                 request.cookies.get(SESSION_COOKIE),
             )
-            page = None
+            page: str | None = None
             if caller is None and not scope["path"].startswith(API_PATHS):
-                page = b"/login" if await run_in_threadpool(has_account, engine) else b"/setup"
+                page = LOGIN_PAGE if await run_in_threadpool(has_account, engine) else SETUP_PAGE
         except SQLAlchemyError as error:
             log_failure(gate_log, "credential check failed on the database", error)
             await _refuse(send, 503, b"application/json", BUSY)
@@ -349,7 +364,12 @@ class AuthGate:
                 send, 401, b"application/json", NOT_SIGNED_IN, [(b"www-authenticate", b"Bearer")]
             )
         else:
-            await _refuse(send, 302, b"text/plain", b"", [(b"location", page)])
+            await _refuse(send, 302, b"text/plain", b"", [(b"location", page.encode())])
+
+
+def _public(scope: Scope) -> bool:
+    method, path = scope["method"], scope["path"]
+    return (method, path) in PUBLIC or (method == "GET" and path.startswith(ASSETS))
 
 
 class WriteOperation:

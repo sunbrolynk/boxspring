@@ -1,13 +1,25 @@
-"""POST /setup: create the first account with the one-time code from setup-code.txt."""
+"""GET /setup: is setup still to do; POST /setup: create the first account with the one-time
+code from setup-code.txt.
+"""
+
+# Standard library
+from typing import Any
 
 # Third party
 from fastapi import APIRouter, Request, Response
 
 # Internal
 from app.api.deps import RuntimeDep, client, set_session_cookie
-from app.api.routes.setup.schemas import SetupBody
+from app.api.routes.setup.schemas import SetupBody, SetupState
+from app.services.auth.accounts import has_account
 
 router = APIRouter()
+
+
+@router.get("/setup", response_model=SetupState)
+def setup_state(runtime: RuntimeDep) -> dict[str, Any]:
+    # Public: a signed-out page request is already sent to /setup or /login on the same fact.
+    return {"needed": not has_account(runtime.engine)}
 
 
 @router.post("/setup", status_code=204)

@@ -248,6 +248,8 @@ def serve(
         sleep=clock.sleep,
         start_worker=False,
         setup_digest=digest,
+        # Never the checkout's own build: tests that want the web interface build it here.
+        web_root=root / "web",
     )
     try:
         # A loopback name, which every Host setting accepts.

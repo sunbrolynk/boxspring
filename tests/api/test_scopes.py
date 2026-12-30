@@ -7,10 +7,11 @@ from fastapi.routing import APIRoute, iter_route_contexts
 
 # Internal
 from app.api.deps import Require
-from app.api.middleware import PUBLIC
+from app.api.middleware import ASSETS, PUBLIC
 from app.services.auth.scopes import Scope
 from tests.support import Server
 
+ASSET_ROUTE = "/assets/{name:path}"
 READ, RUN, ADMIN = (Scope.READ, False), (Scope.RUN, False), (Scope.ADMIN, False)
 SESSION, SESSION_ADMIN = (Scope.READ, True), (Scope.ADMIN, True)
 # Every route the app has and the one rule guarding it; None is public. A route added without
@@ -49,6 +50,12 @@ EXPECTED: dict[tuple[str, str], tuple[Scope, bool] | None] = {
     ("GET", "/api/tokens"): SESSION_ADMIN,
     ("POST", "/api/tokens"): SESSION_ADMIN,
     ("DELETE", "/api/tokens/{token_id}"): SESSION_ADMIN,
+    ("GET", "/api/setup"): None,
+    ("GET", "/login"): None,
+    ("GET", "/setup"): None,
+    ("GET", "/favicon.ico"): None,
+    ("GET", ASSET_ROUTE): None,
+    ("GET", "/{path:page}"): READ,
 }
 
 
@@ -78,4 +85,7 @@ def test_every_route_has_exactly_the_access_rule_in_the_table(server: Server) ->
 
 
 def test_the_gate_lets_through_exactly_the_public_routes_unauthenticated() -> None:
-    assert set(PUBLIC) == {key for key, rule in EXPECTED.items() if rule is None}
+    # The assets route is public by its path prefix, which tests/api/test_pages.py proves.
+    public = {key for key, rule in EXPECTED.items() if rule is None} - {("GET", ASSET_ROUTE)}
+    assert set(PUBLIC) == public
+    assert ASSET_ROUTE.startswith(ASSETS)

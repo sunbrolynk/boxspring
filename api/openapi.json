@@ -881,6 +881,20 @@
         "title": "SetupBody",
         "type": "object"
       },
+      "SetupState": {
+        "additionalProperties": false,
+        "properties": {
+          "needed": {
+            "title": "Needed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "needed"
+        ],
+        "title": "SetupState",
+        "type": "object"
+      },
       "SystemInfo": {
         "additionalProperties": false,
         "properties": {
@@ -2748,6 +2762,32 @@
       }
     },
     "/api/setup": {
+      "get": {
+        "operationId": "setup_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "summary": "Setup State"
+      },
       "post": {
         "operationId": "claim_setup",
         "requestBody": {

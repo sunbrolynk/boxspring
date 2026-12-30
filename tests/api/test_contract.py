@@ -135,6 +135,10 @@ def system(check: Check) -> None:
     check("system", check.server.http.get("/api/system", headers=as_token(check.server)))
 
 
+def setup(check: Check) -> None:
+    assert check("setup_state", check.server.http.get("/api/setup")) == {"needed": False}
+
+
 def accounts(check: Check) -> None:
     server, http = check.server, check.server.http
     secret = session_of(log_in(http))
@@ -171,7 +175,7 @@ def tokens(check: Check) -> None:
 
 
 # Accounts last: once two-factor is on, signing in needs a code.
-SCENARIOS = (runs, logs, settings, system, tokens, accounts)
+SCENARIOS = (runs, logs, settings, system, setup, tokens, accounts)
 
 
 def typed_routes() -> set[str]:
