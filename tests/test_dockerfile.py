@@ -1,4 +1,5 @@
-"""The Dockerfile's health check asks for a served route, and its volumes start writable."""
+"""The Dockerfile's health check asks for a served route, its volumes start writable, and the
+built web interface lands where the app serves it from."""
 
 # Standard library
 import json
@@ -10,8 +11,9 @@ from urllib.parse import urlsplit
 from fastapi.routing import iter_route_contexts
 
 # Internal
+from app.main import WEB_ROOT
 from tests.conftest import FakeClock
-from tests.dockerfile import instructions, text, volumes
+from tests.dockerfile import DOCKERFILE, instructions, text, volumes
 from tests.support import serve
 
 
@@ -71,3 +73,17 @@ def test_every_volume_is_made_before_it_and_owned_by_puid_and_pgid() -> None:
         line.startswith("ENV ") and {"PUID=1000", "PGID=1000"} <= set(line.split())
         for line in lines
     )
+
+
+def test_the_final_image_holds_only_the_built_web_interface_where_the_app_looks_for_it() -> None:
+    lines = instructions(text())
+    stages = [i for i, line in enumerate(lines) if line.startswith("FROM ")]
+    [web] = [lines[i] for i in stages if lines[i].endswith(" AS web")]
+    assert web.startswith("FROM node:")
+    final = lines[stages[-1] :]
+    assert not final[0].startswith("FROM node:")
+    # The app folder and the web folder share a parent in the image as in the checkout.
+    assert "COPY app/ app/" in final
+    copied = [line.split()[1:] for line in final if "--from=web" in line]
+    assert copied == [["--from=web", "/web/dist", "frontend/dist"]]
+    assert Path(copied[0][2]) == WEB_ROOT.relative_to(DOCKERFILE.parent)

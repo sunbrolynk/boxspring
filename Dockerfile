@@ -1,3 +1,11 @@
+FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS web
+WORKDIR /web
+COPY frontend/package.json frontend/package-lock.json ./
+# Lockfile integrity hashes checked, and no dependency runs code of its own at install.
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.12.15-slim-trixie@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704 AS build
 COPY requirements.txt /tmp/requirements.txt
 # Wheels only and every hash checked, so nothing is compiled or fetched unpinned.
@@ -23,6 +31,7 @@ WORKDIR /app
 COPY --from=build /opt/venv /opt/venv
 COPY migrations/ migrations/
 COPY app/ app/
+COPY --from=web /web/dist frontend/dist
 COPY --chmod=0755 packaging/entrypoint.sh /usr/local/bin/entrypoint.sh
 # A volume Docker makes itself (docker run with no mounts) copies this owner, so the default
 # PUID:PGID can write to it without a chown on the host.

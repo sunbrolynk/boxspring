@@ -15,6 +15,7 @@ docker-image.tar
 node_modules/
 __pycache__/
 dist/
+*.tsbuildinfo
 .env
 *.sqlite
 *.sqlite-wal
