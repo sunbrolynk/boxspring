@@ -15,7 +15,8 @@ import pytest
 # Internal
 from app.cli import main as cli
 from app.core.config import IGNORED_KEYS, SETTING_KEYS
-from tests.conftest import FakeClock
+from app.db.adopt import prepare_database
+from tests.conftest import BEHIND_KINDS, FakeClock, build_db_behind
 from tests.core.logging.test_format import SENTINEL_CONFIGURED, SENTINEL_TEXT
 from tests.services.logs.test_reader import plain_lines, write
 from tests.support import restored_logging, serve
@@ -76,6 +77,7 @@ def test_the_list_shows_path_kind_size_and_time_in_timezone(
 def test_the_settings_stored_in_the_database_are_the_ones_used(
     tmp_path: Path, log_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    prepare_database(tmp_path / "db" / "db.sqlite").dispose()
     assert logs("list") == 0
     with closing(sqlite3.connect(tmp_path / "db" / "db.sqlite")) as connection, connection:
         for key, value in (("TIMEZONE", '"Asia/Kolkata"'), ("LIBRARY_SPLIT", "1000")):
@@ -309,6 +311,7 @@ def test_bundle_writes_an_owner_only_zip_named_by_the_time_in_utc(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("NHENTAI_API_KEY", SENTINEL_CONFIGURED)
+    prepare_database(tmp_path / "db" / "db.sqlite").dispose()
     write(log_dir, "runs/3.log", f"[t] INFO    app.x: {SENTINEL_TEXT}\n")
     assert logs("bundle", "--include", "runs/3.log") == 0
     (out,) = tmp_path.glob("boxspring-logs-*.zip")
@@ -409,3 +412,26 @@ def test_a_bundle_without_the_database_says_what_it_could_not_know(
     assert "stored settings: not read;" in summary
     assert "api key set: unknown\n" in summary
     assert "accounts: unknown\n" in summary
+
+
+@pytest.mark.parametrize("kind", ["missing", *BEHIND_KINDS, "current"])
+def test_logs_open_only_a_current_database_and_never_change_one(
+    tmp_path: Path, log_dir: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    path = tmp_path / "db" / "db.sqlite"
+    if kind == "current":
+        assert cli.main(["token", "list"]) == 0  # as a server leaves it: seeded settings too
+    elif kind != "missing":
+        build_db_behind(path, kind)
+    before = path.read_bytes() if path.exists() else None
+    write(log_dir, "server.log", "[t] INFO    app.x: line\n")
+    assert logs("list") == 0
+    assert logs("bundle", "--out", "b.zip") == 0
+    assert (path.read_bytes() if path.exists() else None) == before
+    if kind == "missing":
+        assert not (tmp_path / "db").exists()
+    with zipfile.ZipFile(tmp_path / "b.zip") as archive:
+        summary = archive.read("summary.txt").decode()
+    read = "read" if kind == "current" else "not read; "
+    assert summary.startswith(f"stored settings: {read}")
+    assert ("database was not read" in capsys.readouterr().out) is (kind != "current")

@@ -70,7 +70,7 @@ def test_fresh_db_has_the_rust_schema_byte_for_byte_and_the_sqlx_row(tmp_path: P
     sqlx = "SELECT version, description, success, checksum FROM _sqlx_migrations"
     assert rows(fresh, sqlx) == rows(rust, sqlx) == [(1, "3.0.0", 1, SQLX_CHECKSUM)]
     assert rows(fresh, "SELECT count(*) FROM Hentai") == [(0,)]
-    assert inspect_database(fresh) == "alembic"
+    assert inspect_database(fresh) == "current"
 
 
 def test_fresh_db_is_one_the_rust_adoption_check_would_accept(tmp_path: Path) -> None:
@@ -94,7 +94,7 @@ def test_missing_or_empty_file_counts_as_fresh(
     make(path)
     assert inspect_database(path) == "fresh"
     prepare(path)
-    assert inspect_database(path) == "alembic"
+    assert inspect_database(path) == "current"
 
 
 def test_rust_db_is_stamped_and_no_table_or_row_changes(
@@ -214,7 +214,7 @@ def test_a_failing_baseline_leaves_no_half_built_schema(
     assert rows(path, "SELECT name FROM sqlite_master") == []
     monkeypatch.undo()
     prepare(path)
-    assert inspect_database(path) == "alembic"
+    assert inspect_database(path) == "current"
 
 
 @pytest.mark.parametrize(
@@ -228,7 +228,7 @@ def test_a_path_with_url_characters_is_used_literally_by_check_and_engine(
     path = tmp_path.joinpath(*dirs, "db.sqlite")
     prepare(path)
     assert path.is_file()
-    assert inspect_database(path) == "alembic"
+    assert inspect_database(path) == "current"
     execute(path, "INSERT INTO Tag VALUES (1, 'n', 'tag', '/tag/n/')")
     prepare(path)
     assert rows(path, "SELECT id FROM Tag") == [(1,)]

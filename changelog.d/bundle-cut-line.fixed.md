@@ -1,0 +1,1 @@
+- **A log bundle no longer lets the start of an API key through.** When a log file ended partway through a line, that line went into the zip cut short, and if the cut fell inside an old line that still held the API key, the part before the cut was not hidden. A last line with no line ending is now left out of the bundle.

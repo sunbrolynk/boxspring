@@ -161,7 +161,8 @@ def sized(folder: Path, relpath: str, size: int) -> None:
     path = folder / relpath
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as file:
-        file.truncate(size)
+        file.seek(size - 1)
+        file.write(b"\n")
 
 
 def test_logs_over_50_mib_are_refused_before_anything_is_written(
@@ -229,7 +230,7 @@ def test_old_unredacted_lines_lose_their_secrets_on_the_way_in(logs: Path, tmp_p
 def test_lines_without_secrets_and_bytes_that_are_not_utf8_go_in_unchanged(
     logs: Path, tmp_path: Path
 ) -> None:
-    body = b"[t] INFO    app.x: caf\xe9 \xff\xfe and \\x1b kept\n\tsecond\r\nno newline at the end"
+    body = b"[t] INFO    app.x: caf\xe9 \xff\xfe and \\x1b kept\n\tsecond\r\n"
     (logs / "server.log").write_bytes(body)
     out = tmp_path / "out.zip"
     write_bundle(logs, out, chosen([], False), "facts\n")
@@ -250,7 +251,20 @@ def test_only_the_bytes_there_when_opened_go_in(
 
     monkeypatch.setattr(bundle, "_copy_redacted", grows)
     write_bundle(logs, out, chosen([], False), "facts\n")
-    assert entries(out)["server.log"] == b"[t] INFO    app.x: whole\n[t] INFO    app.x: half"
+    assert entries(out)["server.log"] == b"[t] INFO    app.x: whole\n"
+
+
+@pytest.mark.parametrize(
+    "cut", [len("[t] INFO    app.old: SENTINELconf"), None], ids=["mid", "end"]
+)
+def test_a_line_cut_inside_a_secret_never_goes_in(cut: int | None) -> None:
+    set_redacted_values([SENTINEL_CONFIGURED])
+    whole = b"[t] INFO    app.x: before\n"
+    secret = f"[t] INFO    app.old: {SENTINEL_CONFIGURED}".encode()
+    size = len(whole) + (len(secret) if cut is None else cut)
+    entry = io.BytesIO()
+    bundle._copy_redacted(io.BytesIO(whole + secret + b" tail\n"), size, entry)
+    assert entry.getvalue() == whole
 
 
 @pytest.mark.parametrize(

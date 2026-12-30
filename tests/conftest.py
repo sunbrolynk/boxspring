@@ -13,11 +13,14 @@ from typing import Any
 # Third party
 import httpx
 import pytest
+from alembic import command
 
 # Internal
 from app.core.config import SecretStr
 from app.core.logging import budget, handlers
 from app.core.logging import format as log_format
+from app.db.adopt import _alembic_config
+from app.db.session import make_engine
 from app.services.auth import passwords, second_factor, totp
 from app.services.nhentai.client import ImageClient, NhentaiClient
 
@@ -158,6 +161,24 @@ def build_rust_db(path: Path) -> Path:
     with closing(sqlite3.connect(path)) as conn:
         conn.executescript(BASELINE_DUMP.read_text(encoding="utf-8"))
     return path
+
+
+def build_db_behind(path: Path, kind: str) -> Path:
+    """A database this build must change before use: the Rust one, or one an older version
+    left at revision 0003."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "rust":
+        return build_rust_db(path)
+    engine = make_engine(path)
+    try:
+        with engine.begin() as connection:
+            command.upgrade(_alembic_config(connection), "0003")
+    finally:
+        engine.dispose()
+    return path
+
+
+BEHIND_KINDS = ("rust", "0003")
 
 
 def rows(path: Path, sql: str) -> list[tuple[Any, ...]]:
