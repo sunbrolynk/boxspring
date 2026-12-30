@@ -240,7 +240,8 @@ def _folder(library: Path, entry: os.DirEntry[str]) -> list[os.DirEntry[str]]:
     """The entries of a split folder; ScanRefusedError when it cannot be read, or is a link
     leading nowhere, as an unmounted disk behind it would be, so its rows are never pruned.
     """
-    linked = entry.is_symlink()
+    # A Windows junction is not a symlink to Python, but leads elsewhere just the same.
+    linked = entry.is_symlink() or entry.is_junction()
     try:
         with os.scandir(library / entry.name) as inside:
             return list(inside)

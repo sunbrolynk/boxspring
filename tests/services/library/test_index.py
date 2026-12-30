@@ -2,6 +2,7 @@
 import logging
 import os
 import sqlite3
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -330,6 +331,33 @@ def test_a_work_folder_removed_while_the_scan_walks_is_nothing_there(library: Li
         [entry] = list(listing)
     (library.path / "300000").rmdir()
     assert index._folder(library.path, entry) == []
+
+
+def test_a_cbz_removed_while_the_scan_walks_is_nothing_there(library: Library) -> None:
+    library.put(LAYOUTS[0])
+    with os.scandir(library.path) as listing:
+        [entry] = list(listing)
+    (library.path / LAYOUTS[0]).unlink()
+    found: Counter[str] = Counter()
+    assert index._file(entry, entry.name, found) is None
+    assert found["skipped"] == 0
+
+
+class Junction:
+    """A directory entry as Windows shows a junction: not a symlink, but a junction."""
+
+    name = "300000~300999"
+
+    def is_symlink(self) -> bool:
+        return False
+
+    def is_junction(self) -> bool:
+        return True
+
+
+def test_a_split_folder_junction_leading_nowhere_is_refused(library: Library) -> None:
+    with pytest.raises(ScanRefusedError, match="'300000~300999' is a link leading nowhere"):
+        index._folder(library.path, Junction())  # type: ignore[arg-type]
 
 
 def test_a_library_that_cannot_be_read_fails_before_any_row_is_removed(library: Library) -> None:

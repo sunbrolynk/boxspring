@@ -246,3 +246,53 @@ def test_a_split_folder_linked_out_is_not_served_when_links_are_not_followed(
 
 def test_the_cover_types_are_the_page_types_a_download_saves() -> None:
     assert set(cover.MEDIA_TYPES) == set(IMAGE_LETTERS)
+
+
+def member_start(data: bytearray) -> int:
+    name_length, extra_length = struct.unpack_from("<HH", data, 26)
+    return 30 + name_length + extra_length
+
+
+def broken(kind: str) -> bytes:
+    """A cbz whose first page cannot be read, in one of the ways zipfile reports."""
+    page = image_bytes("jpg", "".join(chr(65 + n % 26) * (n % 7) for n in range(2000)))
+    method = zipfile.ZIP_LZMA if kind == "lzma" else zipfile.ZIP_DEFLATED
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", method) as archive:
+        archive.writestr(f"{ID}-00001.jpg", page)
+    data = bytearray(buffer.getvalue())
+    central = data.rfind(b"PK\x01\x02")
+    if kind == "lzma":
+        # The LZMA properties byte; lc + lp * 9 + pb * 45 must stay under 225.
+        data[member_start(data) + 4] = 0xFF
+    elif kind == "deflate":
+        # The first block header with the reserved block type 3.
+        data[member_start(data)] = 0x07
+    elif kind == "truncated":
+        for offset in (18, central + 20):
+            struct.pack_into("<I", data, offset, 10)
+    elif kind == "unsupported":
+        for offset in (8, central + 10):
+            struct.pack_into("<H", data, offset, 99)
+    elif kind == "encrypted":
+        for offset in (6, central + 8):
+            struct.pack_into("<H", data, offset, 1)
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("kind", "error_type"),
+    [
+        ("lzma", "LZMAError"),
+        ("deflate", "error"),
+        ("truncated", "BadZipFile"),
+        ("unsupported", "NotImplementedError"),
+        ("encrypted", "RuntimeError"),
+    ],
+)
+def test_a_first_page_that_cannot_be_unpacked_is_no_cover_and_a_warning(
+    server: Server, caplog: pytest.LogCaptureFixture, kind: str, error_type: str
+) -> None:
+    put(server, broken(kind))
+    assert_refused(server, "NO_COVER")
+    assert f"cover not read id=300000 error_type={error_type} " in caplog.text

@@ -124,8 +124,6 @@ def read_cover(
             zipfile.BadZipFile,
             zlib.error,
             lzma.LZMAError,
-            EOFError,
-            NotImplementedError,
             RuntimeError,
         ) as error:
             budgeted(
