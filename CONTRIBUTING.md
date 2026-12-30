@@ -4,7 +4,7 @@ Thanks for helping out. A few rules keep main releasable.
 
 ## Setup
 
-Branch off `main` and open a pull request into `main`. The gate needs Python 3.12, and Node with npm on the PATH at the version in `frontend/.nvmrc`. Once per clone, run:
+Branch off `main` and open a pull request into `main`. The gate needs Python 3.12, and Node 22.18 or newer (`frontend/.nvmrc` names the major version) with npm on the PATH. Once per clone, run:
 
 ```sh
 bash scripts/install-tools.sh

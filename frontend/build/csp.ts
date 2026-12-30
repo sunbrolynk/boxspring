@@ -1,12 +1,14 @@
 import type { Plugin } from "vite";
 
 // The server's Content-Security-Policy allows scripts and styles only from files, never inline.
-const INLINE_SCRIPT = /<script\b(?![^>]*\bsrc\s*=)[^>]*>/i;
-const INLINE_STYLE = /<style\b|\sstyle\s*=/i;
+const INLINE_SCRIPT = /<script\b(?![^>]*\ssrc\s*=)[^>]*>/i;
+const INLINE_HANDLER = /<[^>]*\son[a-z]+\s*=/i;
+const INLINE_STYLE = /<style\b|<[^>]*[\s/]style\s*=/i;
 
 export function inlineCode(html: string): string[] {
   const found: string[] = [];
   if (INLINE_SCRIPT.test(html)) found.push("an inline script");
+  if (INLINE_HANDLER.test(html)) found.push("an inline event handler");
   if (INLINE_STYLE.test(html)) found.push("an inline style");
   return found;
 }

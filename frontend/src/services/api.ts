@@ -2,10 +2,11 @@ import createClient from "openapi-fetch";
 
 import type { components, paths } from "./schema";
 
-export type ErrorBody = components["schemas"]["ErrorBody"];
+type ErrorBody = components["schemas"]["ErrorBody"];
 
-export const LOGIN_PAGE = "/login";
+const LOGIN_PAGE = "/login";
 // The pages a signed-out browser is meant to be on, so a 401 there is no reason to leave.
+// Keep in step with LOGIN_PAGE and SETUP_PAGE in app/api/middleware.py.
 const PUBLIC_PAGES = new Set([LOGIN_PAGE, "/setup"]);
 
 export class ApiError extends Error {
@@ -24,7 +25,7 @@ function isErrorBody(body: unknown): body is ErrorBody {
   return typeof body === "object" && body !== null && "detail" in body && typeof body.detail === "string";
 }
 
-// A 422 lists its problems instead, and a refused Host name answers plain text: neither has a code.
+// A 422 detail is a list and a refused Host name answers plain text, so neither has a code.
 export function toApiError(status: number, body: unknown): ApiError {
   if (!isErrorBody(body)) {
     return new ApiError(status, undefined, `HTTP ${String(status)}`);

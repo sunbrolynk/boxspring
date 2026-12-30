@@ -9,6 +9,9 @@ function json(status: number, body: unknown): Response {
   });
 }
 
+const UNAUTHENTICATED = "sign in, or send a valid API token as a Bearer token";
+const CODE_MISSING = "this account needs its two-factor code";
+
 let sent: Request[] = [];
 
 function answer(response: Response) {
@@ -33,7 +36,7 @@ afterEach(() => {
 describe("a 401", () => {
   it("sends a signed-in page to the sign-in page", async () => {
     window.history.replaceState(null, "", "/runs/5");
-    answer(json(401, { detail: "not signed in", code: "UNAUTHENTICATED" }));
+    answer(json(401, { detail: UNAUTHENTICATED, code: "UNAUTHENTICATED" }));
     const navigate = vi.fn();
     await createApi(navigate).GET("/api/session");
     expect(navigate).toHaveBeenCalledExactlyOnceWith("/login");
@@ -41,7 +44,7 @@ describe("a 401", () => {
 
   it.each(["/login", "/setup"])("leaves %s where it is", async (page) => {
     window.history.replaceState(null, "", page);
-    answer(json(401, { detail: "wrong username or password" }));
+    answer(json(401, { detail: UNAUTHENTICATED, code: "UNAUTHENTICATED" }));
     const navigate = vi.fn();
     await createApi(navigate).GET("/api/session");
     expect(navigate).not.toHaveBeenCalled();
@@ -58,10 +61,13 @@ describe("a 401", () => {
 
 describe("a refusal", () => {
   it("carries the ErrorBody code and detail", async () => {
-    answer(json(409, { detail: "a run is already queued", code: "QUEUE_FULL" }));
-    const thrown = await unwrap(createApi(vi.fn()).GET("/api/session")).catch((e: unknown) => e);
+    answer(json(401, { detail: CODE_MISSING, code: "CODE_REQUIRED" }));
+    const body = { username: "reader", password: "correct horse", remember: false };
+    const thrown = await unwrap(createApi(vi.fn()).POST("/api/session", { body })).catch(
+      (e: unknown) => e,
+    );
     expect(thrown).toBeInstanceOf(ApiError);
-    expect(thrown).toMatchObject({ status: 409, code: "QUEUE_FULL", message: "a run is already queued" });
+    expect(thrown).toMatchObject({ status: 401, code: "CODE_REQUIRED", message: CODE_MISSING });
   });
 
   it.each([

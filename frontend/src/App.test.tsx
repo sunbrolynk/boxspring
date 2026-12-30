@@ -7,6 +7,12 @@ import { App } from "./App";
 
 type Answers = Record<string, Response>;
 
+const UNAUTHENTICATED = "sign in, or send a valid API token as a Bearer token";
+const DATABASE_BUSY = {
+  detail: "the database is busy or unavailable; try again",
+  code: "DATABASE_BUSY",
+};
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -52,7 +58,7 @@ it("says signed out when the session is refused", async () => {
   window.history.replaceState(null, "", "/login");
   serve({
     "/api/setup": json(200, { needed: false }),
-    "/api/session": json(401, { detail: "not signed in", code: "UNAUTHENTICATED" }),
+    "/api/session": json(401, { detail: UNAUTHENTICATED, code: "UNAUTHENTICATED" }),
   });
   await shows("Signed out");
 });
@@ -66,8 +72,14 @@ it("names the signed-in account", async () => {
 });
 
 it("names the code of a refusal it cannot read past", async () => {
+  serve({ "/api/setup": json(503, DATABASE_BUSY) });
+  await shows("The server did not answer as expected (DATABASE_BUSY)");
+});
+
+it("names the code when only the session check fails", async () => {
   serve({
-    "/api/setup": json(503, { detail: "the database is busy", code: "DATABASE_BUSY" }),
+    "/api/setup": json(200, { needed: false }),
+    "/api/session": json(503, DATABASE_BUSY),
   });
   await shows("The server did not answer as expected (DATABASE_BUSY)");
 });

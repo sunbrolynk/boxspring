@@ -1,7 +1,7 @@
 FROM node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS web
 WORKDIR /web
 COPY frontend/package.json frontend/package-lock.json ./
-# Every package from the lockfile with its integrity hash checked, and no install script run.
+# Lockfile integrity hashes checked, and no dependency runs code of its own at install.
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build

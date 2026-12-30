@@ -21,15 +21,17 @@ FAKE_NPM = """#!/usr/bin/env bash
 echo "npm $*" >> "$FAKE_TOOL_LOG"
 if [[ -n "${FAKE_NPM_FAILS:-}" && " $* " == *" $FAKE_NPM_FAILS "* ]]; then exit 1; fi
 """
+# Each step with the word FAKE_NPM_FAILS names to make it fail.
 NPM_STEPS = [
-    "npm --prefix frontend ci --ignore-scripts --no-audit --no-fund",
-    "npm --prefix frontend run --silent typecheck",
-    "npm --prefix frontend run --silent lint",
-    "npm --prefix frontend run --silent test",
-    "npm --prefix frontend run --silent api:check",
-    "npm --prefix frontend run --silent build",
-    "npm --prefix frontend audit --omit=dev --audit-level=high",
+    ("ci", "npm --prefix frontend ci --ignore-scripts --no-audit --no-fund"),
+    ("typecheck", "npm --prefix frontend run --silent typecheck"),
+    ("lint", "npm --prefix frontend run --silent lint"),
+    ("test", "npm --prefix frontend run --silent test"),
+    ("api:check", "npm --prefix frontend run --silent api:check"),
+    ("build", "npm --prefix frontend run --silent build"),
+    ("audit", "npm --prefix frontend audit --omit=dev --audit-level=high"),
 ]
+NPM_COMMANDS = [command for _word, command in NPM_STEPS]
 # python3.12 stand-in: `-m venv` builds a venv of logging fakes, anything else is real python3.
 FAKE_PYTHON312 = """#!/usr/bin/env bash
 if [[ "$1 $2" == "-m venv" ]]; then
@@ -200,18 +202,17 @@ class LocalCiTests(unittest.TestCase):
         self.assertIn("frontend: n/a", self.ci().stdout)
         write_executable(self.bin / "npm", FAKE_NPM)
         self.repo.commit("add frontend\n\nChangelog: none", {"frontend/package.json": "{}\n"})
-        for index, step in enumerate(NPM_STEPS):
-            word = step.split()[-1] if "run" in step else step.split()[3]
+        for index, (word, _command) in enumerate(NPM_STEPS):
             with self.subTest(failing=word):
                 self.log.write_text("")
                 done = self.ci(FAKE_NPM_FAILS=word)
                 self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                 self.assertNotIn("ALL LOCAL CI GREEN", done.stdout)
                 self.assertNotIn(self.repo.head(), " ".join(p.name for p in self.receipt_files()))
-                self.assertEqual(self.npm_calls(), NPM_STEPS[: index + 1])
+                self.assertEqual(self.npm_calls(), NPM_COMMANDS[: index + 1])
         self.log.write_text("")
         self.assertGreen(self.ci())
-        self.assertEqual(self.npm_calls(), NPM_STEPS)
+        self.assertEqual(self.npm_calls(), NPM_COMMANDS)
 
     def test_pyproject_without_any_requirements_in_stops_before_installing(self):
         self.assertIn("python: n/a", self.ci().stdout)
