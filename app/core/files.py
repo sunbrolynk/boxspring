@@ -1,5 +1,5 @@
 """The one rule for files the app writes or removes: a plain entry of the kind wanted, or
-nothing at all."""
+nothing at all; and the one for files it serves: inside their folder once links are followed."""
 
 # Standard library
 import errno
@@ -44,6 +44,19 @@ def resolves_inside(path: Path, folder: Path) -> bool:
         return path.resolve().is_relative_to(folder.resolve())
     except RuntimeError:
         raise LinkLoopError(f"{path} goes through a symlink loop") from None
+
+
+def file_inside(folder: Path, relative: str) -> Path | None:
+    """folder/relative with every link followed, when that is a regular file in folder or below;
+    None for anything else, a name the system cannot even look up included.
+    """
+    path = folder / relative
+    try:
+        if resolves_inside(path, folder) and path.is_file():
+            return path.resolve()
+    except (LinkLoopError, OSError, ValueError):
+        pass
+    return None
 
 
 def regular_or_absent(path: Path) -> bool:

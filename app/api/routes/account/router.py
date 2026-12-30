@@ -1,7 +1,8 @@
 """The account: password, two-factor sign-in and recovery codes.
 
 Password changes, turning two-factor on or off and new codes end every session and hand back a
-new one. Guard marks every answer no-store, so secrets and codes shown once are never cached.
+new one. None of these answers sets a Cache-Control, so Guard marks each no-store, and secrets
+and codes shown once are never cached.
 """
 
 # Standard library

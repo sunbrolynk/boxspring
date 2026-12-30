@@ -11,6 +11,7 @@ Shutdown stops the worker before its run's next page or gallery, then closes the
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 # Third party
@@ -26,6 +27,7 @@ from app.api.middleware import AuthGate, Guard, HostCheck, WriteOperation
 from app.api.routes.account.router import router as account_router
 from app.api.routes.health.router import router as health_router
 from app.api.routes.logs.router import router as logs_router
+from app.api.routes.pages.router import router as pages_router
 from app.api.routes.runs.router import router as runs_router
 from app.api.routes.session.router import router as session_router
 from app.api.routes.settings.router import router as settings_router
@@ -40,6 +42,9 @@ from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
 API_PREFIX = "/api"
+# Fixed beside the app package rather than a setting, so no configuration can point the public
+# file routes at another folder.
+WEB_ROOT = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 ROUTERS = (
     health_router,
     system_router,
@@ -83,6 +88,8 @@ def build_api(lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
     errors.install(app)
     for router in ROUTERS:
         app.include_router(router, prefix=API_PREFIX)
+    # Last, so its catch-all page answers only what no API route matched.
+    app.include_router(pages_router)
     return app
 
 
@@ -96,12 +103,14 @@ def create_app(
     sleep: Callable[[float], None] = time.sleep,
     start_worker: bool = True,
     setup_digest: bytes | None = None,
+    web_root: Path = WEB_ROOT,
 ) -> FastAPI:
     """Build the app on an open database whose instance lock the caller holds.
 
     setup_digest is the SHA-256 of the setup code written for this start, None once an
     account exists. The Host names it answers to and the proxies it trusts come from the
-    settings' ALLOWED_HOSTS, HOST and TRUSTED_PROXIES.
+    settings' ALLOWED_HOSTS, HOST and TRUSTED_PROXIES. The web interface is served from
+    web_root, when it has been built there.
     """
 
     def start(stack: ExitStack) -> Runtime:
@@ -140,6 +149,7 @@ def create_app(
             stack.close()
 
     app = build_api(lifespan)
+    app.state.web_root = web_root
     app.add_middleware(WriteOperation)
     app.add_middleware(AuthGate)
     current = settings.current

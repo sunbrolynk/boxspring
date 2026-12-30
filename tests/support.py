@@ -225,7 +225,8 @@ def serve(
     """The app under TestClient with its worker not started; drive runtime.worker.run_next().
 
     With auth the account OWNER exists and every request carries its admin API token; without,
-    there is no account and setup-code.txt holds this start's setup code.
+    there is no account and setup-code.txt holds this start's setup code. The web interface is
+    served from root/web, which nothing builds until a test does.
     """
     env = env or {}
     loaded = settings_for(root, ACCESS_LOG=str(access_log).lower(), **env, **values)
@@ -248,6 +249,8 @@ def serve(
         sleep=clock.sleep,
         start_worker=False,
         setup_digest=digest,
+        # Never the checkout's own build: tests that want the web interface build it here.
+        web_root=root / "web",
     )
     try:
         # A loopback name, which every Host setting accepts.

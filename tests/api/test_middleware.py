@@ -126,9 +126,16 @@ UNAUTHENTICATED = {
     "detail": "sign in, or send a valid API token as a Bearer token",
     "code": "UNAUTHENTICATED",
 }
-PRIVATE_ROUTES = [key for key, rule in EXPECTED.items() if rule is not None]
+PRIVATE_ROUTES = [
+    key for key, rule in EXPECTED.items() if rule is not None and key[1].startswith("/api/")
+]
 UNKNOWN_API = ["/api/nope", "/api/runs/1/nope", "/api/v2/runs", "/api/", "/api/health/"]
-PAGES = ["/", "/login", "/setup", "/index.html", "/favicon.ico", "/assets/app.js", "/api"]
+PAGES = ["/", "/runs/5", "/index.html", "/api", "/login/", "/assets", "/favicon.ico/x"]
+PUBLIC_PAGES = ["/login", "/setup", "/favicon.ico", "/assets/app.js"]
+# Every page off the public list, by any method, and the public pages by any method but GET.
+REDIRECTED = [(method, path) for method in ("GET", "POST", "HEAD") for path in PAGES] + [
+    (method, path) for method in ("POST", "HEAD") for path in PUBLIC_PAGES
+]
 
 
 def assert_unauthenticated(response: object) -> None:
@@ -163,8 +170,7 @@ def test_an_unknown_api_path_is_404_once_signed_in(browser: Server) -> None:
     assert browser.http.get("/api/nope", headers=cookie(secret)).status_code == 404
 
 
-@pytest.mark.parametrize("method", ["GET", "POST", "HEAD"])
-@pytest.mark.parametrize("path", PAGES)
+@pytest.mark.parametrize(("method", "path"), REDIRECTED)
 def test_a_page_without_a_credential_goes_to_login_with_no_next(
     browser: Server, method: str, path: str
 ) -> None:
@@ -178,14 +184,19 @@ def test_a_page_before_any_account_exists_goes_to_setup(
     tmp_path: object, clock: FakeClock, cheap_scrypt: None
 ) -> None:
     with restored_logging(), serve(tmp_path, clock, auth=False) as server:  # type: ignore[arg-type]
-        for path in ("/", "/login", "/anything"):
+        for path in ("/", "/runs/5", "/anything"):
             response = server.http.get(path, follow_redirects=False)
             assert (response.status_code, response.headers["location"]) == (302, "/setup")
 
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("GET", "/api/health"), ("POST", "/api/session"), ("POST", "/api/setup")],
+    [
+        ("GET", "/api/health"),
+        ("GET", "/api/setup"),
+        ("POST", "/api/session"),
+        ("POST", "/api/setup"),
+    ],
 )
 def test_the_public_routes_answer_without_a_credential(
     browser: Server, method: str, path: str
