@@ -19,7 +19,7 @@ from app.core.config import ConfigError, Settings
 from app.core.logging import current_actor
 from app.db.adopt import prepare_database
 from app.services.runs import store
-from app.services.runs.spec import RunSpec
+from app.services.runs.spec import RunKind, RunSpec
 from tests.conftest import rows
 from tests.support import RUN_ROW, settings_for
 
@@ -346,3 +346,33 @@ def test_recovery_logs_one_start_and_one_end_with_how_many_runs_it_found(
 def test_each_loop_outcome_word_is_counted_under_its_own_column() -> None:
     counts = Counter({"saved": 1, "skipped": 2, "not found": 3, "failed": 4, "other": 9})
     assert store.counted(counts) == {"saved": 1, "skipped": 2, "not_found": 3, "failed": 4}
+
+
+def test_the_store_filters_the_run_list_by_status_and_kind(
+    engine: Engine, settings: Settings
+) -> None:
+    for kind, status in (("metadata", "queued"), ("download", "failed"), ("download", "queued")):
+        sql(
+            settings,
+            RUN_ROW,
+            "api",
+            kind,
+            status,
+            "{}",
+            "{}",
+            "2026-12-26T00:00:00+00:00",
+            None,
+            None,
+            None,
+        )
+
+    def ids(statuses: list[str] | None = None, kind: RunKind | None = None) -> list[int]:
+        page = store.list_runs(engine, 10, None, statuses, kind)
+        assert page["next_before"] is None
+        return [run["id"] for run in page["runs"]]
+
+    assert ids() == [3, 2, 1]
+    assert ids(statuses=["queued"]) == [3, 1]
+    assert ids(statuses=["queued", "failed"], kind="download") == [3, 2]
+    assert ids(statuses=[]) == []
+    assert ids(kind="metadata") == [1]

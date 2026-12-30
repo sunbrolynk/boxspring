@@ -5,6 +5,7 @@ valid credential, and one operation around every write a route answers.
 
 # Standard library
 import ipaddress
+import json
 import logging
 import time
 from urllib.parse import parse_qs
@@ -21,6 +22,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 # Internal
 from app.api.deps import UNAUTHENTICATED, actor
+from app.api.errors import DATABASE_BUSY
+from app.api.schemas import ErrorBody
 from app.core.logging import (
     SLOW_HTTP_WRITE_SECONDS,
     budgeted,
@@ -57,9 +60,17 @@ SECURITY_HEADERS = [
     (b"cross-origin-resource-policy", b"same-origin"),
 ]
 TOO_LARGE = f"request body larger than {MAX_BODY_BYTES} bytes"
-CROSS_SITE = b'{"detail":"cross-site request refused"}'
 API_PATHS = "/api/"
-DATABASE_BUSY = b'{"detail":"the database is busy or unavailable; try again"}'
+
+
+def _json(body: ErrorBody) -> bytes:
+    return json.dumps(body, separators=(",", ":")).encode()
+
+
+CROSS_SITE = _json({"detail": "cross-site request refused", "code": "CROSS_SITE"})
+BODY_TOO_LARGE = _json({"detail": TOO_LARGE, "code": "TOO_LARGE"})
+NOT_SIGNED_IN = _json({"detail": UNAUTHENTICATED, "code": "UNAUTHENTICATED"})
+BUSY = _json(DATABASE_BUSY)
 # Every request not listed here needs a valid session or API token before any route sees it.
 PUBLIC = frozenset(
     {
@@ -122,8 +133,7 @@ class Guard:
             if _cross_site(scope):
                 await _refuse(send_guarded, 403, b"application/json", CROSS_SITE)
             elif _declared_length(scope) > MAX_BODY_BYTES:
-                body = b'{"detail":"' + TOO_LARGE.encode() + b'"}'
-                await _refuse(send_guarded, 413, b"application/json", body)
+                await _refuse(send_guarded, 413, b"application/json", BODY_TOO_LARGE)
             else:
                 await self.app(scope, receive_capped, send_guarded)
         finally:
@@ -320,7 +330,7 @@ class AuthGate:
                 page = b"/login" if await run_in_threadpool(has_account, engine) else b"/setup"
         except SQLAlchemyError as error:
             log_failure(gate_log, "credential check failed on the database", error)
-            await _refuse(send, 503, b"application/json", DATABASE_BUSY)
+            await _refuse(send, 503, b"application/json", BUSY)
             return
         if caller is not None:
             scope.setdefault("state", {})["caller"] = caller
@@ -335,8 +345,9 @@ class AuthGate:
                 scope["path"],
             )
         if page is None:
-            body = b'{"detail":"' + UNAUTHENTICATED.encode() + b'"}'
-            await _refuse(send, 401, b"application/json", body, [(b"www-authenticate", b"Bearer")])
+            await _refuse(
+                send, 401, b"application/json", NOT_SIGNED_IN, [(b"www-authenticate", b"Bearer")]
+            )
         else:
             await _refuse(send, 302, b"text/plain", b"", [(b"location", page)])
 

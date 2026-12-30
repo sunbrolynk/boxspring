@@ -8,22 +8,30 @@ from typing import Any
 
 # Third party
 from fastapi import APIRouter
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 
 # Internal
 from app.api.deps import AdminSessionCaller, ReadCaller, RuntimeDep
-from app.api.routes.logs.schemas import Cursor, Level, LogPath, Search, TailBytes
+from app.api.routes.logs.schemas import (
+    Cursor,
+    Level,
+    LogLines,
+    LogList,
+    LogPath,
+    Search,
+    TailBytes,
+)
 from app.services.logs import reader, retention
 
 router = APIRouter(prefix="/logs")
 
 
-@router.get("")
+@router.get("", response_model=LogList)
 def list_logs(runtime: RuntimeDep, _caller: ReadCaller) -> dict[str, Any]:
     return reader.list_logs(runtime.settings.current.log_path, runtime.active_runs())
 
 
-@router.get("/file")
+@router.get("/file", response_model=LogLines)
 def read_log(
     runtime: RuntimeDep,
     _caller: ReadCaller,
@@ -43,7 +51,7 @@ def read_log(
     )
 
 
-@router.get("/download")
+@router.get("/download", response_class=PlainTextResponse)
 def download_log(runtime: RuntimeDep, _caller: ReadCaller, path: LogPath) -> StreamingResponse:
     filename, pieces = reader.download(runtime.settings.current.log_path, path)
     return StreamingResponse(

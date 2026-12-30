@@ -107,6 +107,72 @@ def test_runs_list_newest_first_and_page_back_with_before(server: Server) -> Non
         assert server.http.get(f"/api/runs{query}").status_code == 422
 
 
+def test_next_before_pages_on_while_runs_remain_and_is_null_on_a_last_page_that_is_full(
+    server: Server,
+) -> None:
+    for _ in range(4):
+        post(server, {"kind": "metadata", "ids": [1]})
+
+    def page(query: str) -> tuple[list[int], int | None]:
+        body = server.http.get(f"/api/runs{query}").json()
+        return [run["id"] for run in body["runs"]], body["next_before"]
+
+    assert page("?limit=2") == ([4, 3], 3)
+    assert page("?limit=2&before=3") == ([2, 1], None)
+    assert page("?limit=3&before=3") == ([2, 1], None)
+    assert page("?limit=4") == ([4, 3, 2, 1], None)
+    assert page("?limit=3") == ([4, 3, 2], 2)
+    assert page("?before=1") == ([], None)
+
+
+def test_the_run_list_keeps_only_the_statuses_and_kind_asked_for(server: Server) -> None:
+    queued = server.add_run("queued", kind="metadata")
+    failed = server.add_run("failed", kind="download")
+    cancelled = server.add_run("cancelled", kind="metadata")
+    interrupted = server.add_run("interrupted", kind="download")
+
+    def ids(query: str) -> list[int]:
+        response = server.http.get(f"/api/runs{query}")
+        assert response.status_code == 200
+        return [run["id"] for run in response.json()["runs"]]
+
+    assert ids("") == [interrupted, cancelled, failed, queued]
+    assert ids("?status=failed") == [failed]
+    assert ids("?status=queued,cancelled") == [cancelled, queued]
+    assert ids("?status=running") == []
+    assert ids("?kind=download") == [interrupted, failed]
+    assert ids("?kind=metadata&status=failed,cancelled") == [cancelled]
+    body = server.http.get("/api/runs?status=queued,failed,interrupted&limit=1").json()
+    assert body["next_before"] == interrupted
+    rest = server.http.get(f"/api/runs?status=queued,failed,interrupted&before={interrupted}")
+    assert [run["id"] for run in rest.json()["runs"]] == [failed, queued]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "status=done",
+        "status=",
+        "status=queued,",
+        "status=,queued",
+        "status=queued,,failed",
+        "status=QUEUED",
+        "status=queued%20",
+        "status=queued;failed",
+        "kind=scan",
+        "kind=",
+    ],
+)
+def test_a_status_or_kind_the_runs_do_not_have_is_a_422_listing_the_problem(
+    server: Server, query: str
+) -> None:
+    response = server.http.get(f"/api/runs?{query}")
+    assert response.status_code == 422
+    [problem] = response.json()["detail"]
+    assert set(problem) == {"loc", "msg", "type"}
+    assert problem["loc"] == ["query", query.split("=")[0]]
+
+
 @pytest.mark.parametrize(
     ("method", "path"),
     [("GET", "/api/runs/9"), ("POST", "/api/runs/9/cancel"), ("GET", "/api/runs/9/log")],

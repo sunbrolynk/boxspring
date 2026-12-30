@@ -167,7 +167,10 @@ def test_a_failed_key_write_is_a_503_and_the_key_reaches_no_log_or_answer(
         logged_server.sql(statement)
     response = logged_server.http.put("/api/settings/nhentai-api-key", json={"key": SENTINEL})
     assert response.status_code == 503
-    assert response.json() == {"detail": "the database is busy or unavailable; try again"}
+    assert response.json() == {
+        "detail": "the database is busy or unavailable; try again",
+        "code": "DATABASE_BUSY",
+    }
     assert SENTINEL not in response.text
     messages = [r.getMessage() for r in caplog.records]
     assert any(m.startswith("settings update failed keys=NHENTAI_API_KEY") for m in messages)
@@ -191,7 +194,10 @@ def test_a_database_error_on_any_route_is_a_503_with_one_log_line(
     monkeypatch.setattr(store, "list_runs", locked)
     response = server.http.get("/api/runs")
     assert response.status_code == 503
-    assert response.json() == {"detail": "the database is busy or unavailable; try again"}
+    assert response.json() == {
+        "detail": "the database is busy or unavailable; try again",
+        "code": "DATABASE_BUSY",
+    }
     lines = [
         r.getMessage() for r in caplog.records if "request failed on the database" in r.getMessage()
     ]

@@ -7,7 +7,7 @@ the API calls.
 import logging
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
 # Third party
@@ -241,8 +241,14 @@ class Runtime:
         self.worker.wake()
         return self.run(run_id)
 
-    def runs(self, limit: int, before: int | None) -> list[dict[str, Any]]:
-        return store.list_runs(self.engine, limit, before)
+    def runs(
+        self,
+        limit: int,
+        before: int | None,
+        statuses: Collection[str] | None = None,
+        kind: RunKind | None = None,
+    ) -> dict[str, Any]:
+        return store.list_runs(self.engine, limit, before, statuses, kind)
 
     def run(self, run_id: int) -> dict[str, Any]:
         found = store.get_run(self.engine, run_id)
