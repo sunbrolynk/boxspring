@@ -22,14 +22,12 @@ from app.db.adopt import (
     BASELINE_REVISION,
     MIGRATIONS_DIR,
     DatabaseError,
-    _alembic_config,
     inspect_database,
     prepare_database,
     protect_database,
 )
 from app.db.rust_schema import SQLX_CHECKSUM, TABLE_NAMES
-from app.db.session import make_engine
-from tests.conftest import build_rust_db, rows, schema
+from tests.conftest import build_rust_db, rows, schema, upgrade
 
 ALL_ROWS = [f"SELECT * FROM {table} ORDER BY rowid" for table in ("_sqlx_migrations", *TABLE_NAMES)]
 
@@ -76,12 +74,7 @@ def test_fresh_db_has_the_rust_schema_byte_for_byte_and_the_sqlx_row(tmp_path: P
 def test_fresh_db_is_one_the_rust_adoption_check_would_accept(tmp_path: Path) -> None:
     # The baseline without alembic_version is what Rust would see: it must pass as a clean Rust DB.
     fresh = tmp_path / "db.sqlite"
-    engine = make_engine(fresh)
-    try:
-        with engine.begin() as connection:
-            command.upgrade(_alembic_config(connection), BASELINE_REVISION)
-    finally:
-        engine.dispose()
+    upgrade(fresh, BASELINE_REVISION)
     execute(fresh, "DROP TABLE alembic_version")
     assert inspect_database(fresh) == "rust"
 

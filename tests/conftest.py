@@ -169,13 +169,17 @@ def build_db_behind(path: Path, kind: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if kind == "rust":
         return build_rust_db(path)
+    upgrade(path, "0003")
+    return path
+
+
+def upgrade(path: Path, revision: str) -> None:
     engine = make_engine(path)
     try:
         with engine.begin() as connection:
-            command.upgrade(_alembic_config(connection), "0003")
+            command.upgrade(_alembic_config(connection), revision)
     finally:
         engine.dispose()
-    return path
 
 
 BEHIND_KINDS = ("rust", "0003")

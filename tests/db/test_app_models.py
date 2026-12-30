@@ -20,7 +20,7 @@ from app.db.models import Base
 from app.db.rust_schema import TABLE_NAMES
 from app.db.session import make_engine
 from app.services.auth.accounts import username_key
-from tests.conftest import build_rust_db, rows
+from tests.conftest import build_rust_db, rows, upgrade
 
 RUST_TABLES = ("_sqlx_migrations", *TABLE_NAMES)
 BOOKKEEPING = {"alembic_version", "sqlite_sequence"}
@@ -48,15 +48,6 @@ def rust_state(path: Path) -> dict[str, Any]:
 
 def table_names(path: Path) -> set[str]:
     return {name for (name,) in rows(path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
-
-
-def upgrade(path: Path, revision: str) -> None:
-    engine = make_engine(path)
-    try:
-        with engine.begin() as connection:
-            command.upgrade(_alembic_config(connection), revision)
-    finally:
-        engine.dispose()
 
 
 def test_a_populated_rust_db_upgraded_to_head_keeps_its_tables_rows_and_one_sqlx_row(

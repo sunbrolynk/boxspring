@@ -24,9 +24,8 @@ SETUP_ERRORS = (InstanceLockedError, DatabaseError, ConfigError, SQLAlchemyError
 def open_store(
     loaded: Settings, *, lock: bool, change: bool = True
 ) -> Iterator[tuple[Engine, SettingsService]]:
-    """The instance lock when asked, the prepared database and its stored settings.
-
-    Without the lock the database is opened by prepare_unlocked, which takes change.
+    """The instance lock when asked, the prepared database and its stored settings; without the
+    lock, change=False never creates or upgrades the database.
 
     Raises one of SETUP_ERRORS; the engine is disposed and the lock released on the way out.
     """
