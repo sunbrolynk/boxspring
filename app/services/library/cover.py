@@ -20,7 +20,7 @@ from sqlalchemy import Engine
 
 # Internal
 from app.core.config import Settings
-from app.core.logging import budgeted
+from app.core.logging import budgeted, log_failure
 from app.services.library.index import library_file, library_items
 from app.services.library.pages import header_ok, page_name
 from app.services.nhentai.client import HEADER_BYTES, MAX_IMAGE_BYTES
@@ -30,6 +30,22 @@ log = logging.getLogger(__name__)
 # The types a page can be, from its extension; never guessed from the bytes or the platform.
 MEDIA_TYPES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
 UNREADABLE = "cover not read"
+# What zipfile and its decoders raise for a damaged archive. RuntimeError covers
+# NotImplementedError and ValueError covers UnicodeDecodeError; EOFError comes from a cbz cut
+# short while it is read.
+UNREADABLE_ERRORS = (
+    zipfile.BadZipFile,
+    zlib.error,
+    lzma.LZMAError,
+    RuntimeError,
+    ValueError,
+    EOFError,
+    OSError,
+)
+# The methods zipfile has a decoder for; any other is refused before a decoder is asked.
+UNPACKED = frozenset(
+    {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA}
+)
 # Where the platform has them: O_NOFOLLOW refuses a cbz swapped for a link after the check,
 # O_NONBLOCK keeps one swapped for a FIFO from holding a worker thread.
 _OPEN_FLAGS = (
@@ -74,6 +90,8 @@ def _first_page(archive: zipfile.ZipFile, gallery_id: int) -> tuple[str, bytes]:
             info = archive.getinfo(page_name(gallery_id, 1, ext))
         except KeyError:
             continue
+        if info.compress_type not in UNPACKED:
+            raise NoCoverError(f"gallery {gallery_id}'s first page uses an unknown compression")
         if info.file_size > MAX_IMAGE_BYTES:
             raise NoCoverError(f"gallery {gallery_id}'s first page is over {MAX_IMAGE_BYTES} bytes")
         with archive.open(info) as member:
@@ -120,12 +138,11 @@ def read_cover(
         except NoCoverError as error:
             budgeted(log, UNREADABLE, "%s id=%d reason=%s", UNREADABLE, gallery_id, error)
             raise
-        except (
-            zipfile.BadZipFile,
-            zlib.error,
-            lzma.LZMAError,
-            RuntimeError,
-        ) as error:
+        except UNREADABLE_ERRORS as error:
+            # A decoder's OSError has no errno; one from the disk has, and stays a logged 500.
+            if isinstance(error, OSError) and error.errno is not None:
+                log_failure(log, "cover read failed", error, id=gallery_id)
+                raise
             budgeted(
                 log,
                 UNREADABLE,

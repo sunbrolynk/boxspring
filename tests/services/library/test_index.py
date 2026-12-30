@@ -465,7 +465,7 @@ def test_library_file_is_none_for_a_file_gone_or_a_link(library: Library, tmp_pa
 
 
 def test_library_items_gives_the_rows_asked_for_and_leaves_out_malformed_ones(
-    library: Library, monkeypatch: pytest.MonkeyPatch
+    library: Library, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(index, "BATCH", 2)
     library.sql("INSERT INTO app_library_item VALUES (1, '1 a.cbz', 3, 4, 7, 't')")
@@ -478,6 +478,41 @@ def test_library_items_gives_the_rows_asked_for_and_leaves_out_malformed_ones(
         1: LibraryItem(1, "1 a.cbz", 3, 4, 7, "t"),
         4: LibraryItem(4, "4 d.cbz", 3, 4, None, "t"),
     }
+    left_out = [r for r in caplog.records if "library row malformed" in r.getMessage()]
+    assert [r.getMessage() for r in left_out] == [
+        "library row malformed id=2, left out",
+        "library row malformed id=3, left out",
+    ]
+    assert all(r.levelno == logging.WARNING for r in left_out)
+
+
+def test_an_empty_split_folder_with_indexed_galleries_is_pruned_with_a_warning(
+    library: Library, caplog: pytest.LogCaptureFixture
+) -> None:
+    library.put("1 kept.cbz")
+    library.put(LAYOUTS[1000])
+    library.put("300000~300999/300001 other.cbz")
+    library.scan()
+    for name in (LAYOUTS[1000], "300000~300999/300001 other.cbz"):
+        (library.path / name).unlink()
+    assert library.scan() == counts(found=1, unchanged=1, removed=2)
+    [line] = [r for r in caplog.records if "library folder empty" in r.getMessage()]
+    assert line.levelno == logging.WARNING
+    assert line.getMessage() == (
+        "library folder empty folder='300000~300999' indexed=2; check that its disk is "
+        "mounted, its galleries are forgotten"
+    )
+
+
+def test_an_empty_split_folder_without_indexed_galleries_is_not_warned_about(
+    library: Library, caplog: pytest.LogCaptureFixture
+) -> None:
+    library.put("1 kept.cbz")
+    (library.path / "300000~300999").mkdir()
+    (library.path / "500000~500999").mkdir()
+    library.put("500000~500999/500000 b.cbz")
+    library.scan()
+    assert "library folder empty" not in caplog.text
 
 
 def test_a_save_records_its_run_and_time_and_a_skip_keeps_them(library: Library) -> None:

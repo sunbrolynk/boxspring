@@ -1,5 +1,7 @@
 # Standard library
+import errno
 import io
+import logging
 import os
 import struct
 import zipfile
@@ -7,6 +9,7 @@ from pathlib import Path
 
 # Third party
 import pytest
+from fastapi.testclient import TestClient
 
 # Internal
 from app.services.library import cover
@@ -256,10 +259,12 @@ def member_start(data: bytearray) -> int:
 def broken(kind: str) -> bytes:
     """A cbz whose first page cannot be read, in one of the ways zipfile reports."""
     page = image_bytes("jpg", "".join(chr(65 + n % 26) * (n % 7) for n in range(2000)))
-    method = zipfile.ZIP_LZMA if kind == "lzma" else zipfile.ZIP_DEFLATED
+    method = {"lzma": zipfile.ZIP_LZMA, "bzip2": zipfile.ZIP_BZIP2}.get(kind, zipfile.ZIP_DEFLATED)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", method) as archive:
         archive.writestr(f"{ID}-00001.jpg", page)
+        if kind == "name":
+            archive.writestr("\u00e9.jpg", b"x")
     data = bytearray(buffer.getvalue())
     central = data.rfind(b"PK\x01\x02")
     if kind == "lzma":
@@ -274,6 +279,13 @@ def broken(kind: str) -> bytes:
     elif kind == "unsupported":
         for offset in (8, central + 10):
             struct.pack_into("<H", data, offset, 99)
+    elif kind == "bzip2":
+        # Past the "BZh9" stream header, inside the first compressed block.
+        start = member_start(data) + 4
+        data[start : start + 16] = bytes(byte ^ 0x5A for byte in data[start : start + 16])
+    elif kind == "name":
+        # Flag bit 11 still says UTF-8, but the name's bytes no longer are.
+        data[:] = data.replace("\u00e9".encode(), b"\xff\xfe")
     elif kind == "encrypted":
         for offset in (6, central + 8):
             struct.pack_into("<H", data, offset, 1)
@@ -281,18 +293,52 @@ def broken(kind: str) -> bytes:
 
 
 @pytest.mark.parametrize(
-    ("kind", "error_type"),
+    ("kind", "logged"),
     [
-        ("lzma", "LZMAError"),
-        ("deflate", "error"),
-        ("truncated", "BadZipFile"),
-        ("unsupported", "NotImplementedError"),
-        ("encrypted", "RuntimeError"),
+        ("lzma", "error_type=LZMAError "),
+        ("deflate", "error_type=error "),
+        ("truncated", "error_type=BadZipFile "),
+        ("bzip2", "error_type=OSError error=Invalid data stream"),
+        ("name", "error_type=UnicodeDecodeError "),
+        ("unsupported", "reason=gallery 300000's first page uses an unknown compression"),
+        ("encrypted", "error_type=RuntimeError "),
     ],
 )
 def test_a_first_page_that_cannot_be_unpacked_is_no_cover_and_a_warning(
-    server: Server, caplog: pytest.LogCaptureFixture, kind: str, error_type: str
+    server: Server, caplog: pytest.LogCaptureFixture, kind: str, logged: str
 ) -> None:
     put(server, broken(kind))
     assert_refused(server, "NO_COVER")
-    assert f"cover not read id=300000 error_type={error_type} " in caplog.text
+    assert f"cover not read id=300000 {logged}" in caplog.text
+
+
+def test_a_cbz_cut_short_while_it_is_read_is_no_cover(
+    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
+
+    def cut_short(*_args: object) -> bytes:
+        raise EOFError
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", cut_short)
+    assert_refused(server, "NO_COVER")
+    assert "cover not read id=300000 error_type=EOFError" in caplog.text
+
+
+def test_a_disk_error_while_reading_a_cover_is_a_logged_500(
+    server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    put(server, cbz({f"{ID}-00001.jpg": image_bytes("jpg")}))
+
+    def failing(*_args: object) -> bytes:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", failing)
+    # Its own client, so the 500 is answered instead of raised into the test.
+    http = TestClient(server.app, base_url="http://127.0.0.1", raise_server_exceptions=False)
+    response = http.get(COVER, headers={"Authorization": f"Bearer {server.token}"})
+    assert response.status_code == 500
+    [line] = [r for r in caplog.records if "cover read failed" in r.getMessage()]
+    assert line.levelno == logging.ERROR
+    assert "id=300000 error_type=OSError" in line.getMessage()
+    assert "cover not read" not in caplog.text

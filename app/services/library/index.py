@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 
 BATCH = 500
 REFUSED = "library file refused"
+EMPTY_FOLDER = "library folder empty"
+MALFORMED = "library row malformed"
 _COLUMNS = AppLibraryItem.__table__.c
 _FOLDER = re.compile(rf"(0|[1-9][0-9]{{0,{MAX_DIGITS - 1}}})(?:~([1-9][0-9]{{0,{MAX_DIGITS}}}))?")
 
@@ -117,7 +119,9 @@ def library_items(connection: Connection, ids: Iterable[int]) -> dict[int, Libra
         )
         for row in rows.mappings():
             item = _item(dict(row))
-            if item is not None:
+            if item is None:
+                budgeted(log, MALFORMED, "%s id=%r, left out", MALFORMED, row["gallery_id"])
+            else:
                 found[item.gallery_id] = item
     return found
 
@@ -256,10 +260,12 @@ def _folder(library: Path, entry: os.DirEntry[str]) -> list[os.DirEntry[str]]:
     )
 
 
-def _walk(library: Path, follow_symlinks: bool, counts: Counter[str]) -> Iterator[_Found]:
+def _walk(
+    library: Path, follow_symlinks: bool, counts: Counter[str], empty: list[str]
+) -> Iterator[_Found]:
     """Every regular `{id} *.cbz` where some LIBRARY_SPLIT layout puts it: in the library, in
     `{id}` or in a `{lo}~{hi}` holding its id. A cbz that is a link, or a folder the download
-    code would refuse, is skipped.
+    code would refuse, is skipped. The split folders with nothing in them go in empty.
     """
     with os.scandir(library) as top:
         for entry in top:
@@ -277,7 +283,10 @@ def _walk(library: Path, follow_symlinks: bool, counts: Counter[str]) -> Iterato
                 counts["skipped"] += 1
                 budgeted(log, REFUSED, "%s folder=%r reason=%s", REFUSED, entry.name, error)
                 continue
-            for file in _folder(library, entry):
+            entries = _folder(library, entry)
+            if not entries:
+                empty.append(entry.name)
+            for file in entries:
                 match = CBZ_NAME.fullmatch(file.name)
                 if match is None or int(match[1]) not in ids:
                     continue
@@ -395,6 +404,28 @@ def _indexed(engine: Engine) -> int:
         return connection.execute(select(func.count()).select_from(AppLibraryItem)).scalar_one()
 
 
+def _warn_empty(engine: Engine, folders: list[str]) -> None:
+    """Warn for each empty split folder that indexed galleries are in; its rows are pruned."""
+    with engine.connect() as connection:
+        for folder in folders:
+            prefix = f"{folder}/"
+            indexed = connection.execute(
+                select(func.count())
+                .select_from(AppLibraryItem)
+                .where(func.substr(_COLUMNS.relpath, 1, len(prefix)) == prefix)
+            ).scalar_one()
+            if indexed:
+                budgeted(
+                    log,
+                    EMPTY_FOLDER,
+                    "%s folder=%r indexed=%d; check that its disk is mounted, its galleries are "
+                    "forgotten",
+                    EMPTY_FOLDER,
+                    folder,
+                    indexed,
+                )
+
+
 def scan_library(
     engine: Engine, settings: Settings, counts: Counter[str] | None = None
 ) -> Counter[str]:
@@ -409,7 +440,8 @@ def scan_library(
     counts = Counter() if counts is None else counts
     counts.update({name: 0 for name in SCAN_COUNTS})
     batch: list[_Found] = []
-    for found in _walk(settings.library_path, settings.follow_folder_symlinks, counts):
+    empty: list[str] = []
+    for found in _walk(settings.library_path, settings.follow_folder_symlinks, counts, empty):
         batch.append(found)
         if len(batch) == BATCH:
             _index(engine, settings, batch, counts)
@@ -421,5 +453,6 @@ def scan_library(
             f"found no galleries in the library but {indexed} are indexed; is the drive "
             "mounted? Nothing was forgotten"
         )
+    _warn_empty(engine, empty)
     _prune(engine, settings, counts)
     return counts
