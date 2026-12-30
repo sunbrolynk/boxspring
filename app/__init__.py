@@ -1,3 +1,3 @@
 """Boxspring: archive nhentai galleries into a library Komga can read."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

@@ -1,1 +1,0 @@
-- **`docker run` with no folders mounted starts.** It used to stop right away with "/app/config is not writable", because the volumes Docker makes itself belonged to root. They now start owned by the default `PUID`:`PGID` (1000:1000). With other ids, or with folders you mount yourself, the folders still need to belong to your `PUID`:`PGID`.
