@@ -203,7 +203,7 @@
       },
       "LogLine": {
         "additionalProperties": false,
-        "description": "One numbered line with the time, level, logger and context of the record it belongs to;\nthey are null when that record does not start in the log's own format.",
+        "description": "One numbered line with its record's time, level, logger and context; for a record not in\nthe log's own format the first three are null and context is empty.",
         "properties": {
           "context": {
             "additionalProperties": {

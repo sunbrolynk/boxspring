@@ -230,7 +230,7 @@ def test_a_read_carries_its_caller_down_to_the_endpoint_with_no_operation(
     calls: list[str | None] = []
     real = server.runtime.runs
 
-    def watched(*args: Any) -> list[dict[str, Any]]:
+    def watched(*args: Any) -> dict[str, Any]:
         calls.append(current_actor.get())
         return real(*args)
 

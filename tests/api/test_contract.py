@@ -18,8 +18,8 @@ from tests.api.routes.test_logs import SERVER_LINES, make
 from tests.conftest import code
 from tests.support import OWNER_PASSWORD, Server, cookie, log_in, session_of
 
-# How every one of these routes serialised what it returned before it had a response model.
-BEFORE = TypeAdapter(dict[str, Any])
+# The untyped serialisation of a returned dict, which a response model must leave unchanged.
+UNTYPED = TypeAdapter(dict[str, Any])
 Seen = list[tuple[str, Any]]
 # A queued run as the API shows it, written by Server.add_run.
 RUN = {
@@ -68,7 +68,7 @@ class Check:
         assert response.is_success, response.text
         returned_by, returned = self.seen[-1]
         assert returned_by == name
-        assert response.content == BEFORE.dump_json(returned)
+        assert response.content == UNTYPED.dump_json(returned)
         self.names.add(name)
         return response.json()
 
@@ -178,7 +178,9 @@ def typed_routes() -> set[str]:
     return {
         route.name
         for route in routing.iter_route_contexts(build_api().routes)
-        if isinstance(route.response_model, type) and issubclass(route.response_model, Answer)
+        if route.name
+        and isinstance(route.response_model, type)
+        and issubclass(route.response_model, Answer)
     }
 
 

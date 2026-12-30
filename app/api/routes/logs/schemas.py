@@ -39,8 +39,8 @@ class LogList(Answer):
 
 
 class LogLine(Answer):
-    """One numbered line with the time, level, logger and context of the record it belongs to;
-    they are null when that record does not start in the log's own format.
+    """One numbered line with its record's time, level, logger and context; for a record not in
+    the log's own format the first three are null and context is empty.
     """
 
     n: int
