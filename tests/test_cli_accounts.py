@@ -393,6 +393,6 @@ def test_a_database_to_change_is_upgraded_when_the_lock_is_free_and_the_lock_fre
         build_db_behind(path, kind)
     assert create(monkeypatch) == 0
     assert users(tmp_path) == [("owner",)]
-    assert rows(path, "SELECT version_num FROM alembic_version") == [("0004",)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0005",)]
     with held_elsewhere(path):
         assert cli.main(["token", "list"]) == 0

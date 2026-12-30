@@ -135,6 +135,15 @@ def system(check: Check) -> None:
     check("system", check.server.http.get("/api/system", headers=as_token(check.server)))
 
 
+def storage(check: Check) -> None:
+    server = check.server
+    server.settings.library_path.mkdir(parents=True, exist_ok=True)
+    server.sql("INSERT INTO app_library_item VALUES (300000, '300000 a.cbz', 5, 0, NULL, 't')")
+    answer = check("read_storage", server.http.get("/api/storage", headers=as_token(server)))
+    assert answer["library"] == {"galleries": 1, "bytes": 5}
+    assert [root["name"] for root in answer["roots"]] == ["library", "database", "logs"]
+
+
 def setup(check: Check) -> None:
     assert check("setup_state", check.server.http.get("/api/setup")) == {"needed": False}
 
@@ -175,7 +184,7 @@ def tokens(check: Check) -> None:
 
 
 # Accounts last: once two-factor is on, signing in needs a code.
-SCENARIOS = (runs, logs, settings, system, setup, tokens, accounts)
+SCENARIOS = (runs, logs, settings, system, storage, setup, tokens, accounts)
 
 
 def typed_routes() -> set[str]:

@@ -145,6 +145,7 @@ def _processor(
     pause: Pause | None,
     stop: threading.Event | None,
     tools: Tools,
+    run_id: int | None,
 ) -> Callable[[int], str]:
     """One gallery per call, returning saved, skipped or not found."""
     if kind == "metadata":
@@ -166,6 +167,7 @@ def _processor(
             settings=settings,
             pause=shared_pause,
             stop=stop,
+            run_id=run_id,
         ).value
 
     return download
@@ -194,7 +196,7 @@ def _loop(
                 store.add_items(engine, run_id, result.ids, result.truncated)
             # A download with nothing to fetch asks for no image servers.
             mode = "download" if kind == "download" and result.ids else "metadata"
-            process = _processor(mode, settings, client, engine, stack, pause, stop, tools)
+            process = _processor(mode, settings, client, engine, stack, pause, stop, tools, run_id)
         except OSError as error:
             _stopped(kind, error, f" file={error.filename}")
             result.outcome, result.error = RunOutcome.SETUP_FAILED, str(error)

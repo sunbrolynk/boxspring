@@ -144,6 +144,26 @@
         "title": "KeyState",
         "type": "string"
       },
+      "LibraryTotals": {
+        "additionalProperties": false,
+        "description": "What the library index holds: galleries with a cbz and their bytes.",
+        "properties": {
+          "bytes": {
+            "title": "Bytes",
+            "type": "integer"
+          },
+          "galleries": {
+            "title": "Galleries",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "galleries",
+          "bytes"
+        ],
+        "title": "LibraryTotals",
+        "type": "object"
+      },
       "LogFile": {
         "additionalProperties": false,
         "description": "A file in the log folder; run_id is set for a run's log only.",
@@ -531,6 +551,79 @@
         "title": "RecoveryCodes",
         "type": "object"
       },
+      "Root": {
+        "additionalProperties": false,
+        "description": "One folder's disk; the sizes are null when it could not be read.",
+        "properties": {
+          "free": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Free"
+          },
+          "name": {
+            "enum": [
+              "library",
+              "database",
+              "logs"
+            ],
+            "title": "Name",
+            "type": "string"
+          },
+          "same_as": {
+            "anyOf": [
+              {
+                "enum": [
+                  "library",
+                  "database",
+                  "logs"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Same As"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total"
+          },
+          "used": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used"
+          }
+        },
+        "required": [
+          "name",
+          "total",
+          "used",
+          "free",
+          "same_as"
+        ],
+        "title": "Root",
+        "type": "object"
+      },
       "Run": {
         "additionalProperties": false,
         "description": "A run with its counts so far; source and options are its stored JSON, null when that\nis unreadable.",
@@ -893,6 +986,27 @@
           "needed"
         ],
         "title": "SetupState",
+        "type": "object"
+      },
+      "Storage": {
+        "additionalProperties": false,
+        "properties": {
+          "library": {
+            "$ref": "#/components/schemas/LibraryTotals"
+          },
+          "roots": {
+            "items": {
+              "$ref": "#/components/schemas/Root"
+            },
+            "title": "Roots",
+            "type": "array"
+          }
+        },
+        "required": [
+          "roots",
+          "library"
+        ],
+        "title": "Storage",
         "type": "object"
       },
       "SystemInfo": {
@@ -1571,6 +1685,110 @@
           }
         ],
         "summary": "Disable Two Factor"
+      }
+    },
+    "/api/galleries/{gallery_id}/cover": {
+      "get": {
+        "operationId": "read_cover",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gallery_id",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Gallery Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "if-none-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/gif": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The first page of the gallery's cbz."
+          },
+          "304": {
+            "description": "The If-None-Match header already names this cover."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorBody"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Read Cover"
       }
     },
     "/api/health": {
@@ -2833,6 +3051,42 @@
           }
         },
         "summary": "Claim Setup"
+      }
+    },
+    "/api/storage": {
+      "get": {
+        "operationId": "read_storage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Storage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Refused. Every 4xx answer has this body, a 422 for a request that does not match its schema excepted; not every route can answer every 4xx status. A Host name the server does not answer to gets a plain-text 400 instead."
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Read Storage"
       }
     },
     "/api/system": {

@@ -59,7 +59,7 @@ def test_a_populated_rust_db_upgraded_to_head_keeps_its_tables_rows_and_one_sqlx
     prepare_database(path).dispose()
     assert rust_state(path) == rust_state(reference)
     assert len(rows(path, "SELECT * FROM _sqlx_migrations")) == 1
-    assert {"app_setting", "app_run", "app_run_item"} <= table_names(path)
+    assert {"app_setting", "app_run", "app_run_item", "app_library_item"} <= table_names(path)
 
 
 def test_the_rust_state_comparison_notices_an_index_on_a_rust_table(tmp_path: Path) -> None:
@@ -138,8 +138,9 @@ def test_downgrading_from_head_raises_and_leaves_the_app_tables(tmp_path: Path) 
         "app_user",
         "app_token",
         "app_recovery_code",
+        "app_library_item",
     }
-    assert rows(path, "SELECT version_num FROM alembic_version") == [("0004",)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0005",)]
 
 
 APP_ROWS = {
@@ -222,6 +223,55 @@ def test_upgrading_from_0003_to_0004_keeps_every_row_and_leaves_two_factor_off(
     ) == [(None, None, None, 0)]
     assert rows(path, "SELECT count(*) FROM app_recovery_code") == [(0,)]
     assert rows(path, "SELECT version_num FROM alembic_version") == [("0004",)]
+
+
+def test_upgrading_from_0004_to_0005_keeps_every_row_and_starts_an_empty_library_index(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "db.sqlite"
+    upgrade(path, BASELINE_REVISION)
+    rust = build_rust_db(tmp_path / "rust.sqlite")
+    upgrade(path, "0004")
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("ATTACH DATABASE ? AS rust", (str(rust),))
+        for table in TABLE_NAMES:
+            conn.execute(f"INSERT INTO {table} SELECT * FROM rust.{table}")
+        conn.execute("INSERT INTO app_setting (key, value, updated_at) VALUES ('X', '1', 't')")
+        conn.execute(
+            "INSERT INTO app_user (username, username_key, password_hash, password_changed_at, "
+            "created_at, updated_at, totp_secret) VALUES ('Owner', 'owner', 'h', 't', 't', 't', 'S')"
+        )
+        conn.execute(
+            "INSERT INTO app_recovery_code (user_id, code_hash, created_at) VALUES (1, 'c', 't')"
+        )
+    every = {
+        **APP_ROWS,
+        **AUTH_ROWS,
+        "app_user_totp": "SELECT id, totp_secret, totp_failures FROM app_user ORDER BY id",
+        "app_recovery_code": "SELECT * FROM app_recovery_code ORDER BY id",
+    }
+    rust_before = rust_state(path)
+    app_before = {table: rows(path, query) for table, query in every.items()}
+    assert all(app_before[table] for table in ("app_setting", "app_user", "app_recovery_code"))
+    upgrade(path, "0005")
+    assert rust_state(path) == rust_before
+    assert {table: rows(path, query) for table, query in every.items()} == app_before
+    assert rows(path, "SELECT count(*) FROM app_library_item") == [(0,)]
+    assert rows(path, "SELECT version_num FROM alembic_version") == [("0005",)]
+
+
+def test_two_rows_for_one_gallery_cannot_both_exist_in_the_library_index(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    prepare_database(path).dispose()
+    insert = (
+        "INSERT INTO app_library_item (gallery_id, relpath, bytes, mtime_ns, saved_at) "
+        "VALUES (300000, ?, 1, 1, 't')"
+    )
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(insert, ("300000 a.cbz",))
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"), conn:
+            conn.execute(insert, ("300000 b.cbz",))
 
 
 def test_two_recovery_codes_with_the_same_hash_cannot_both_exist(tmp_path: Path) -> None:

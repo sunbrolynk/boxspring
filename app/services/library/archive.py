@@ -21,6 +21,7 @@ from app.core.validation import is_int_in
 from app.db.models import Hentai, HentaiTag, Tag
 from app.services.library import LibraryError
 from app.services.library.comicinfo import comicinfo_xml
+from app.services.library.index import record_file
 from app.services.library.package import build_cbz, keep_or_clean
 from app.services.library.pages import Pause, download_pages
 from app.services.library.paths import (
@@ -234,10 +235,12 @@ def archive_gallery(
     settings: Settings,
     pause: Pause,
     stop: threading.Event | None = None,
+    run_id: int | None = None,
 ) -> Outcome:
     """Download one gallery into the library unless a `{id} *.cbz` is already there.
 
-    The library is checked first, so a gallery already in it costs no API call. Raises
+    The library is checked first, so a gallery already in it costs no API call. A saved or
+    skipped cbz is indexed, a save under run_id; failing to index it is only a warning. Raises
     NhentaiError or StoreError from the metadata step and LibraryError for everything
     after it, file system errors included, and RunCancelledError when stop is set while
     pages download; every start gets one done or failed line. pause is the shared CDN pause.
@@ -256,5 +259,13 @@ def archive_gallery(
     if path is None:
         log.info("gallery download done id=%d outcome=%s", gallery_id, outcome.value)
     else:
+        record_file(
+            engine,
+            settings.library_path,
+            path,
+            gallery_id,
+            run_id,
+            saved=outcome is Outcome.SAVED,
+        )
         log.info("gallery download done id=%d outcome=%s path=%s", gallery_id, outcome.value, path)
     return outcome

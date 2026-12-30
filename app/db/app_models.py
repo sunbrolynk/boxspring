@@ -88,6 +88,24 @@ class AppRunItem(AppBase):
     finished_at: Mapped[str | None] = mapped_column(Text)
 
 
+class AppLibraryItem(AppBase):
+    """A gallery's cbz as last seen in the library; the file itself is the truth.
+
+    relpath is relative to LIBRARY_PATH with / between parts. saved_run_id has no foreign key:
+    runs are pruned, the row stays. saved_at is when a run saved it, or the file's own time for
+    a file found already there.
+    """
+
+    __tablename__ = "app_library_item"
+
+    gallery_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    relpath: Mapped[str] = mapped_column(Text)
+    bytes: Mapped[int] = mapped_column(Integer)
+    mtime_ns: Mapped[int] = mapped_column(Integer)
+    saved_run_id: Mapped[int | None] = mapped_column(Integer)
+    saved_at: Mapped[str] = mapped_column(Text)
+
+
 class AppUser(AppBase):
     """An account. username_key, the casefolded NFC name, is what logins match on.
 

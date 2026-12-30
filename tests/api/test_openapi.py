@@ -19,6 +19,8 @@ COMMITTED = Path(__file__).parents[2] / "api" / "openapi.json"
 REGENERATE = "python -m app.cli openapi --out api/openapi.json"
 OPERATION_ID = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 TEXT_ROUTES = {"read_run_log", "download_log"}
+IMAGE_ROUTES = {"read_cover"}
+IMAGE = {"schema": {"type": "string", "format": "binary"}}
 METHODS = ("get", "put", "post", "delete", "patch")
 
 
@@ -70,6 +72,10 @@ def test_every_answer_is_a_named_schema_text_or_empty() -> None:
             assert "content" not in answer, name
         elif name in TEXT_ROUTES:
             assert answer["content"] == {"text/plain": {"schema": {"type": "string"}}}, name
+        elif name in IMAGE_ROUTES:
+            assert answer["content"] == {
+                f"image/{kind}": IMAGE for kind in ("jpeg", "png", "gif", "webp")
+            }, name
         else:
             ref = answer["content"]["application/json"]["schema"]["$ref"]
             assert ref.removeprefix("#/components/schemas/") in schema["components"]["schemas"]
