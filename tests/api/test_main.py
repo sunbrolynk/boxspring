@@ -69,7 +69,10 @@ def test_a_declared_body_over_the_cap_is_refused_before_it_is_read(server: Serve
         "/api/settings", content=oversize, headers={"content-type": "application/json"}
     )
     assert response.status_code == 413
-    assert response.json() == {"detail": f"request body larger than {MAX_BODY_BYTES} bytes"}
+    assert response.json() == {
+        "detail": f"request body larger than {MAX_BODY_BYTES} bytes",
+        "code": "TOO_LARGE",
+    }
     assert {k: response.headers.get(k) for k in SECURITY} == SECURITY
     unreadable = server.http.patch(
         "/api/settings", content=b"{}", headers={"content-length": "abc"}

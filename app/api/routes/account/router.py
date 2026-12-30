@@ -12,7 +12,13 @@ from fastapi import APIRouter, Request, Response
 
 # Internal
 from app.api.deps import RuntimeDep, SessionCaller, client, set_session_cookie
-from app.api.routes.account.schemas import PasswordBody, TwoFactorBody
+from app.api.routes.account.schemas import (
+    PasswordBody,
+    RecoveryCodes,
+    TwoFactorBody,
+    TwoFactorSecret,
+    TwoFactorState,
+)
 from app.services.auth import accounts
 
 router = APIRouter(prefix="/account")
@@ -36,18 +42,18 @@ def change_password(
     return response
 
 
-@router.get("/totp")
+@router.get("/totp", response_model=TwoFactorState)
 def two_factor_state(runtime: RuntimeDep, caller: SessionCaller) -> dict[str, Any]:
     return accounts.two_factor_state(runtime.engine, caller)
 
 
-@router.post("/totp")
+@router.post("/totp", response_model=TwoFactorSecret)
 def start_two_factor(runtime: RuntimeDep, caller: SessionCaller) -> dict[str, str]:
     secret, uri = accounts.start_two_factor(runtime.engine, caller)
     return {"secret": secret, "otpauth_uri": uri}
 
 
-@router.post("/totp/confirm")
+@router.post("/totp/confirm", response_model=RecoveryCodes)
 def confirm_two_factor(
     runtime: RuntimeDep,
     request: Request,
@@ -84,7 +90,7 @@ def disable_two_factor(
     return response
 
 
-@router.post("/recovery-codes")
+@router.post("/recovery-codes", response_model=RecoveryCodes)
 def replace_recovery_codes(
     runtime: RuntimeDep,
     request: Request,

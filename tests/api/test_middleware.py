@@ -90,7 +90,7 @@ def test_a_write_from_another_site_is_refused_with_403(
     else:
         assert response.status_code == 403
         assert response.headers["content-type"] == "application/json"
-        assert response.json() == {"detail": "cross-site request refused"}
+        assert response.json() == {"detail": "cross-site request refused", "code": "CROSS_SITE"}
         assert security(response) == SECURITY
 
 
@@ -122,7 +122,10 @@ def test_the_origin_matches_the_host_with_its_port(server: Server) -> None:
     assert other.status_code == 403
 
 
-UNAUTHENTICATED = {"detail": "sign in, or send a valid API token as a Bearer token"}
+UNAUTHENTICATED = {
+    "detail": "sign in, or send a valid API token as a Bearer token",
+    "code": "UNAUTHENTICATED",
+}
 PRIVATE_ROUTES = [key for key, rule in EXPECTED.items() if rule is not None]
 UNKNOWN_API = ["/api/nope", "/api/runs/1/nope", "/api/v2/runs", "/api/", "/api/health/"]
 PAGES = ["/", "/login", "/setup", "/index.html", "/favicon.ico", "/assets/app.js", "/api"]
@@ -215,7 +218,10 @@ def test_a_database_failure_in_the_gate_is_503_with_one_log_line(
             continue
         response = browser.http.get(path, follow_redirects=False)
         assert response.status_code == 503
-        assert response.json() == {"detail": "the database is busy or unavailable; try again"}
+        assert response.json() == {
+            "detail": "the database is busy or unavailable; try again",
+            "code": "DATABASE_BUSY",
+        }
     lines = [
         r for r in caplog.records if "credential check failed on the database" in r.getMessage()
     ]

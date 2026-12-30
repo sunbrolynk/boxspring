@@ -11,7 +11,7 @@ from fastapi import APIRouter, Request, Response
 
 # Internal
 from app.api.deps import AdminSessionCaller, RuntimeDep, client
-from app.api.routes.tokens.schemas import TokenBody
+from app.api.routes.tokens.schemas import NewToken, TokenBody, TokenList
 from app.api.schemas import RowId
 from app.services.auth import accounts, credentials
 from app.services.runtime import NotFoundError
@@ -19,12 +19,12 @@ from app.services.runtime import NotFoundError
 router = APIRouter(prefix="/tokens")
 
 
-@router.get("")
+@router.get("", response_model=TokenList)
 def list_tokens(runtime: RuntimeDep, caller: AdminSessionCaller) -> dict[str, Any]:
     return {"tokens": credentials.list_tokens(runtime.engine, caller.user_id)}
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, response_model=NewToken)
 def create_token(
     runtime: RuntimeDep, request: Request, caller: AdminSessionCaller, body: TokenBody
 ) -> dict[str, Any]:

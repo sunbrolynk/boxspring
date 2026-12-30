@@ -11,10 +11,13 @@ Shutdown stops the worker before its run's next page or gallery, then closes the
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
+from typing import Any
 
 # Third party
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from sqlalchemy import Engine
+from starlette.types import Lifespan
 
 # Internal
 from app import __version__
@@ -37,6 +40,50 @@ from app.services.runtime import ClientFactory, Runtime, default_client
 from app.services.settings import SettingsService
 
 API_PREFIX = "/api"
+ROUTERS = (
+    health_router,
+    system_router,
+    settings_router,
+    runs_router,
+    logs_router,
+    setup_router,
+    session_router,
+    account_router,
+    tokens_router,
+)
+
+
+class Api(FastAPI):
+    """FastAPI with the refusals described in its OpenAPI document."""
+
+    def openapi(self) -> dict[str, Any]:
+        if self.openapi_schema is None:
+            self.openapi_schema = errors.document(super().openapi())
+        return self.openapi_schema
+
+
+def _operation_id(route: APIRoute) -> str:
+    return route.name
+
+
+def build_api(lifespan: Lifespan[FastAPI] | None = None) -> FastAPI:
+    """The routes, their error answers and the OpenAPI document, with no middleware and nothing
+    opened: create_app builds the server on this, and `python -m app.cli openapi` reads it.
+    """
+    app = Api(
+        title="Boxspring",
+        version=__version__,
+        lifespan=lifespan,
+        # Served by a route that needs a credential instead.
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        generate_unique_id_function=_operation_id,
+    )
+    errors.install(app)
+    for router in ROUTERS:
+        app.include_router(router, prefix=API_PREFIX)
+    return app
 
 
 def create_app(
@@ -92,29 +139,7 @@ def create_app(
         finally:
             stack.close()
 
-    app = FastAPI(
-        title="Boxspring",
-        version=__version__,
-        lifespan=lifespan,
-        # Served by a route that needs a credential instead.
-        openapi_url=None,
-        docs_url=None,
-        redoc_url=None,
-    )
-    errors.install(app)
-    routers = (
-        health_router,
-        system_router,
-        settings_router,
-        runs_router,
-        logs_router,
-        setup_router,
-        session_router,
-        account_router,
-        tokens_router,
-    )
-    for router in routers:
-        app.include_router(router, prefix=API_PREFIX)
+    app = build_api(lifespan)
     app.add_middleware(WriteOperation)
     app.add_middleware(AuthGate)
     current = settings.current

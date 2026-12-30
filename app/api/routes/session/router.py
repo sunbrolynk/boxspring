@@ -15,7 +15,7 @@ from app.api.deps import (
     client,
     set_session_cookie,
 )
-from app.api.routes.session.schemas import LoginBody
+from app.api.routes.session.schemas import CallerInfo, LoginBody, SessionList
 from app.api.schemas import RowId
 from app.services.auth import accounts, credentials
 from app.services.runtime import NotFoundError
@@ -39,7 +39,7 @@ def log_in(runtime: RuntimeDep, request: Request, body: LoginBody) -> Response:
     return response
 
 
-@router.get("/session")
+@router.get("/session", response_model=CallerInfo)
 def who_am_i(caller: ReadCaller) -> dict[str, Any]:
     return {
         "user_id": caller.user_id,
@@ -57,7 +57,7 @@ def log_out(runtime: RuntimeDep, request: Request, caller: SessionCaller) -> Res
     return response
 
 
-@router.get("/sessions")
+@router.get("/sessions", response_model=SessionList)
 def list_sessions(runtime: RuntimeDep, caller: SessionCaller) -> dict[str, Any]:
     return {
         "sessions": credentials.list_sessions(runtime.engine, caller.user_id, caller.credential_id)

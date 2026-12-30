@@ -1,4 +1,4 @@
-"""The query values the log routes read."""
+"""The query values the log routes read and the answers they give."""
 
 # Standard library
 from typing import Annotated
@@ -7,7 +7,9 @@ from typing import Annotated
 from fastapi import Query
 
 # Internal
+from app.api.schemas import Answer
 from app.core.logging import LevelName
+from app.services.logs.names import Kind
 from app.services.logs.reader import MAX_READ_BYTES
 
 # Longer than any allowlisted name (`runs/` and a 19-digit id), so nothing longer is read.
@@ -16,3 +18,46 @@ TailBytes = Annotated[int, Query(ge=1, le=MAX_READ_BYTES)]
 Level = Annotated[LevelName | None, Query()]
 Search = Annotated[str | None, Query(min_length=1, max_length=200)]
 Cursor = Annotated[str | None, Query(pattern=r"^[0-9]{1,20}:[0-9]{1,20}$")]
+
+
+class LogFile(Answer):
+    """A file in the log folder; run_id is set for a run's log only."""
+
+    path: str
+    kind: Kind
+    run_id: int | None
+    bytes: int
+    modified: str
+    active: bool
+    deletable: bool
+
+
+class LogList(Answer):
+    folder: str
+    total_bytes: int
+    files: list[LogFile]
+
+
+class LogLine(Answer):
+    """One numbered line with its record's time, level, logger and context; for a record not in
+    the log's own format the first three are null and context is empty.
+    """
+
+    n: int
+    time: str | None
+    level: LevelName | None
+    logger: str | None
+    context: dict[str, str]
+    text: str
+
+
+class LogLines(Answer):
+    """Whole lines from start_line; cursor reads on from the end of these as after=."""
+
+    path: str
+    cursor: str
+    start_line: int
+    lines: list[LogLine]
+    truncated: bool
+    scanned_bytes: int
+    reset: bool

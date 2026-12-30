@@ -9,6 +9,7 @@ options_json holds the overrides it was queued with and the effective options it
 import json
 import logging
 from collections import Counter
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -35,6 +36,7 @@ ITEM_STATUS = {"saved": "saved", "skipped": "skipped", "not found": "not_found"}
 # The item statuses app_run keeps a count of, named as its columns.
 COUNTED = ("saved", "skipped", "not_found", "failed")
 FINISHED = ("succeeded", "failed", "cancelled", "interrupted")
+STATUSES = ("queued", "running", *FINISHED)
 
 
 def _options(spec: RunSpec, effective: Settings) -> str:
@@ -236,13 +238,30 @@ def get_run(engine: Engine, run_id: int) -> dict[str, Any] | None:
         return None if row is None else _public(connection, row)
 
 
-def list_runs(engine: Engine, limit: int, before: int | None) -> list[dict[str, Any]]:
-    """Newest first; before pages back from a run id."""
-    query = select(AppRun).order_by(AppRun.id.desc()).limit(limit)
+def list_runs(
+    engine: Engine,
+    limit: int,
+    before: int | None,
+    statuses: Collection[str] | None = None,
+    kind: RunKind | None = None,
+) -> dict[str, Any]:
+    """A page of runs, newest first, with any of statuses and of kind when given.
+
+    before pages back from a run id; next_before is the before for the next page, None when
+    this page is the last.
+    """
+    # One row past the page shows whether another page follows.
+    query = select(AppRun).order_by(AppRun.id.desc()).limit(limit + 1)
     if before is not None:
         query = query.where(AppRun.id < before)
+    if statuses is not None:
+        query = query.where(AppRun.status.in_(statuses))
+    if kind is not None:
+        query = query.where(AppRun.kind == kind)
     with engine.connect() as connection:
-        return [_public(connection, row) for row in connection.execute(query).all()]
+        rows = connection.execute(query).all()
+        runs = [_public(connection, row) for row in rows[:limit]]
+    return {"runs": runs, "next_before": rows[limit - 1].id if len(rows) > limit else None}
 
 
 def requeue_unstarted(engine: Engine, run_id: int) -> None:

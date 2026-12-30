@@ -1,28 +1,20 @@
-"""The token creation body; the scope is read as one of its words."""
+"""The token creation body, the scope read as one of its words, and the token answers."""
 
 # Standard library
 from typing import Annotated
 
 # Third party
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    PlainValidator,
-    StrictInt,
-    StrictStr,
-    WithJsonSchema,
-)
+from pydantic import BaseModel, ConfigDict, Field, PlainValidator, StrictInt, StrictStr
 
 # Internal
-from app.api.schemas import CODE_MAX, PASSWORD_BODY_MAX
+from app.api.schemas import CODE_MAX, PASSWORD_BODY_MAX, SCOPE_SCHEMA, Answer
 from app.services.auth import credentials
-from app.services.auth.scopes import SCOPE_WORDS, Scope
+from app.services.auth.scopes import Scope
 
 ScopeWord = Annotated[
     Scope,
     PlainValidator(Scope.from_word),
-    WithJsonSchema({"type": "string", "enum": list(SCOPE_WORDS)}),
+    SCOPE_SCHEMA,
 ]
 
 
@@ -36,3 +28,27 @@ class TokenBody(BaseModel):
     )
     current_password: StrictStr | None = Field(default=None, max_length=PASSWORD_BODY_MAX)
     code: StrictStr | None = Field(default=None, max_length=CODE_MAX)
+
+
+class TokenInfo(Answer):
+    """A token as listed; scope is the stored word, never the secret."""
+
+    id: int
+    user_id: int
+    name: str | None
+    scope: str
+    display_prefix: str | None
+    created_at: str
+    last_used_at: str | None
+    expires_at: str | None
+    revoked_at: str | None
+
+
+class TokenList(Answer):
+    tokens: list[TokenInfo]
+
+
+class NewToken(TokenInfo):
+    """A token just made, with its secret, shown this once."""
+
+    token: str

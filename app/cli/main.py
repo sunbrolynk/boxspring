@@ -13,6 +13,7 @@
                                 [--grep TEXT] [--tail BYTES] [--no-numbers]
     python -m app.cli logs follow [PATH]
     python -m app.cli logs bundle [--out FILE] [--include PATH ...] [--include-security]
+    python -m app.cli openapi [--out FILE]
 
 metadata fills the database with gallery metadata; download also builds each gallery's
 cbz in the library, fetching metadata first when it is not in the database. Both print
@@ -27,7 +28,8 @@ never from the command line or the environment. logs reads the log folder direct
 no server needed: show numbers lines as the API does, follow prints new lines until
 Ctrl+C, and bundle writes a redacted zip for a bug report, owner-only and never over an
 existing file. A download that logged a warning or error ends with where the last one is,
-for example `see runs/12.log:340`.
+for example `see runs/12.log:340`. openapi prints the web API's OpenAPI document, or writes
+it to FILE, built from the code alone without settings, a database or the network.
 Exit codes:
 
     0  no gallery failed (a gallery nhentai does not have is not a failure),
@@ -40,12 +42,13 @@ Exit codes:
        a download while another download or the server uses the same database,
        for serve a HOST or PORT it cannot listen on or something other than a regular
        file where the setup code goes, or for user no terminal to ask
-       the password on without --password-stdin
+       the password on without --password-stdin, or for openapi a FILE it cannot write
     3  an unexpected error, including a server whose app failed to start
     130  stopped with Ctrl+C before it was done; queued page downloads are dropped;
        also how logs follow is stopped
 
-serve exits 0 when it is stopped, Ctrl+C included. user, token and logs exit 0 when done.
+serve exits 0 when it is stopped, Ctrl+C included. user, token, logs and openapi exit 0 when
+done.
 """
 
 # Standard library
@@ -53,7 +56,7 @@ import argparse
 from collections.abc import Sequence
 
 # Internal
-from app.cli import accounts, logs, runs, serve
+from app.cli import accounts, logs, openapi, runs, serve
 from app.core.config import ConfigError, load_settings
 from app.core.logging import Op, bound, configure_logging
 from app.services.runs.execute import RunOutcome
@@ -68,6 +71,7 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_parser(commands)
     accounts.add_parsers(commands)
     logs.add_parser(commands)
+    openapi.add_parser(commands)
     return parser
 
 
@@ -97,6 +101,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"argument {'--tags' if args.tags else '--ids'}: {error}")
     if args.command in logs.COMMANDS and (problem := logs.usage_error(args)):
         parser.error(problem)
+    if args.command in openapi.COMMANDS:
+        # Nothing to log or load: the document comes from the code alone.
+        return openapi.openapi_command(args)
     # The command's own start and end lines are this op's pair. Not for serve: every request
     # would inherit the actor and op.
     if args.command == "serve":

@@ -10,11 +10,12 @@ from fastapi import APIRouter, Request
 
 # Internal
 from app.api.deps import ReadCaller, RuntimeDep
+from app.api.routes.system.schemas import SystemInfo
 
 router = APIRouter()
 
 
-@router.get("/system")
+@router.get("/system", response_model=SystemInfo)
 def system(runtime: RuntimeDep, _caller: ReadCaller) -> dict[str, Any]:
     return runtime.system()
 
