@@ -24,7 +24,7 @@ each start writes a one-time setup code to setup-code.txt beside the database. u
 token manage the account and its API tokens and work while the server runs; a password is
 asked twice on the terminal, or read as one line from standard input with --password-stdin,
 never from the command line or the environment. logs reads the log folder directly, with
-no server needed: show numbers lines as the web app does, follow prints new lines until
+no server needed: show numbers lines as the API does, follow prints new lines until
 Ctrl+C, and bundle writes a redacted zip for a bug report, owner-only and never over an
 existing file. A download that logged a warning or error ends with where the last one is,
 for example `see runs/12.log:340`.
